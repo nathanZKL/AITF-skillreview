@@ -13,19 +13,28 @@ const AuthContext = createContext<Auth | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<Me | null>(null);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let active = true;
     apiGet<Me>("/auth/me")
       .then((me) => active && setUser(me))
       .catch((e: unknown) => {
-        if (!(e instanceof ApiError && e.status === 401)) throw e;
+        // Only 401 means signed out; anything else is a service failure, not a sign-in prompt.
+        if (active && !(e instanceof ApiError && e.status === 401)) setFailed(true);
       })
       .finally(() => active && setLoading(false));
     return () => {
       active = false;
     };
-  }, []);
+  }, [attempt]);
+
+  const retry = () => {
+    setFailed(false);
+    setLoading(true);
+    setAttempt((n) => n + 1);
+  };
 
   const signIn = async (username: string, password: string) => {
     setUser(await apiPost<Me>("/auth/login", { username, password }));
@@ -34,6 +43,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     await apiPost("/auth/logout");
     setUser(null);
   };
+
+  if (failed) {
+    return (
+      <main>
+        <p role="alert">The service is unavailable right now.</p>
+        <button type="button" onClick={retry}>Try again</button>
+      </main>
+    );
+  }
 
   return <AuthContext value={{ user, loading, signIn, signOut }}>{children}</AuthContext>;
 }

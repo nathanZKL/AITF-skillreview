@@ -110,6 +110,37 @@ describe("App routing and sign-in", () => {
     expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
   });
 
+  test("a 503 from /auth/me shows an alert, not the sign-in screen, and retry recovers", async () => {
+    const user = userEvent.setup();
+    let calls = 0;
+    stubApi({
+      "/api/v2/auth/me": () =>
+        ++calls === 1 ? new Response("<html>down</html>", { status: 503 }) : json(me),
+    });
+    renderAt("/settings");
+
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+
+    expect(await screen.findByRole("heading", { name: "Settings" })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("a network error on /auth/me shows an alert, not the sign-in screen", async () => {
+    stubApi({
+      "/api/v2/auth/me": () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    renderAt("/settings");
+
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
+  });
+
   test("signed-in user on / sees Departments with their department names", async () => {
     stubApi({ "/api/v2/auth/me": () => json(me) });
 
