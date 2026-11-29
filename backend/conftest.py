@@ -1,5 +1,12 @@
+import os
+
+import django
 import pytest
 from django.db import connection
+
+os.environ.setdefault("SECRET_KEY", "synthetic-pytest-only-secret-key")
+os.environ.setdefault("DJANGO_SETTINGS_MODULE", "aitf.settings")
+django.setup()
 
 
 @pytest.fixture(scope="session", autouse=True)

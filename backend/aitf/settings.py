@@ -6,7 +6,7 @@ from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 SECRET_KEY = os.environ.get("SECRET_KEY", "change-me-development-only")
-DEBUG = os.environ.get("DEBUG", "true").lower() in {"1", "true", "yes"}
+DEBUG = os.environ.get("DEBUG", "false").lower() in {"1", "true", "yes"}
 if not DEBUG and SECRET_KEY == "change-me-development-only":
     raise ImproperlyConfigured("SECRET_KEY must be configured when DEBUG is false")
 ALLOWED_HOSTS = os.environ.get("ALLOWED_HOSTS", "localhost,127.0.0.1,[::1]").split(",")

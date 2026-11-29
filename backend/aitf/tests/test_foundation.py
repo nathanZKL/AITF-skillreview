@@ -2,15 +2,34 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from runpy import run_path
 from types import ModuleType, SimpleNamespace
 
 import pytest
 from django.apps import apps
+from django.core.exceptions import ImproperlyConfigured
 from django.core.management import call_command, get_commands
 from django.core.management.base import CommandError
 from django.db import connection
 
 BACKEND = Path(__file__).resolve().parents[2]
+
+
+def test_debug_defaults_to_false(monkeypatch):
+    monkeypatch.delenv("DEBUG", raising=False)
+    monkeypatch.setenv("SECRET_KEY", "synthetic-settings-test-key")
+    assert run_path(BACKEND / "aitf" / "settings.py")["DEBUG"] is False
+
+
+@pytest.mark.parametrize("debug", [None, "false"])
+def test_non_debug_requires_secret_key(monkeypatch, debug):
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    if debug is None:
+        monkeypatch.delenv("DEBUG", raising=False)
+    else:
+        monkeypatch.setenv("DEBUG", debug)
+    with pytest.raises(ImproperlyConfigured, match="SECRET_KEY must be configured"):
+        run_path(BACKEND / "aitf" / "settings.py")
 
 
 @pytest.mark.django_db

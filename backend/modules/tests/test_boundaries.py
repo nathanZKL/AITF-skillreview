@@ -1,3 +1,8 @@
+"""Enforce static import boundaries without binding the shared modules namespace.
+
+Dynamic importlib.import_module and apps.get_model calls are not covered.
+"""
+
 import ast
 from importlib.util import resolve_name
 from pathlib import Path
@@ -21,7 +26,7 @@ def boundary_violations(root):
         package = "modules." + ".".join(relative.parts[:-1])
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
-                imports = [(alias.name, None) for alias in node.names]
+                imports = [(alias.name, alias.asname) for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
                 base = node.module or ""
                 if node.level:
@@ -37,12 +42,20 @@ def boundary_violations(root):
                 continue
             for target, binding in imports:
                 parts = target.split(".")
+                if isinstance(node, ast.Import) and (
+                    target == "modules" or (parts[0] == "modules" and binding is None)
+                ):
+                    violations.append(
+                        f"{relative}:{node.lineno}: forbidden namespace import {target}"
+                    )
+                    continue
                 if len(parts) < 2 or parts[0] != "modules" or parts[1] == owner:
                     continue
                 if len(parts) == 3 and parts[2] == "services":
                     continue
                 if (
-                    len(parts) == 3
+                    isinstance(node, ast.ImportFrom)
+                    and len(parts) == 3
                     and parts[2] == "models"
                     and path.name == "models.py"
                     and binding
@@ -87,6 +100,11 @@ def test_module_boundaries():
 @pytest.mark.parametrize(
     "source",
     [
+        "import modules\n",
+        "import modules as namespace\n",
+        "import modules.identity.services\n"
+        "modules.identity.models.User.objects.all()\n",
+        "import modules.skills.services\nmodules.identity.models.User.objects.all()\n",
         "from modules.identity.models import UserDepartment\n",
         "import modules.identity.api\n",
         "from modules.identity import api\n",
@@ -110,6 +128,7 @@ def test_rejects_cross_module_internals(tmp_path, source):
         "from modules.identity import services\n",
         "from ..identity.services import scope\n",
         "from modules.skills.models import Skill\n",
+        "import modules.skills.models as skill_models\n",
         "from .models import Skill\n",
         "from django.db import models\n",
     ],
