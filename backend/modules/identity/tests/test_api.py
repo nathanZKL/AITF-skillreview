@@ -177,7 +177,12 @@ def test_auth_endpoints_accept_sessions_only(client, user):
     assert client.get("/api/v2/auth/logout").status_code in (401, 405)
 
 
-def test_login_is_throttled_even_when_forwarded_header_changes(client, user):
+def test_login_is_throttled_even_when_forwarded_header_changes(
+    client, user, monkeypatch
+):
+    from modules.identity.api import LoginThrottle
+
+    monkeypatch.setattr(LoginThrottle, "rate", "5/min")
     token = csrf(client)
     for attempt in range(5):
         response = client.post(
@@ -198,3 +203,73 @@ def test_login_is_throttled_even_when_forwarded_header_changes(client, user):
     assert response.status_code == 429
     assert response.headers["Retry-After"]
     assert response.json()["error"]["code"] == "throttled"
+
+
+def test_account_throttle_follows_normalized_username_across_ips(client, user):
+    token = csrf(client)
+    for attempt, username in enumerate(
+        ("faculty-cs", "FACULTY-CS", " faculty-cs ", "ｆａｃｕｌｔｙ-cs", "faculty-cs")
+    ):
+        response = client.post(
+            "/api/v2/auth/login",
+            {"username": username, "password": "wrong"},
+            format="json",
+            HTTP_X_CSRFTOKEN=token,
+            REMOTE_ADDR=f"192.0.2.{attempt + 1}",
+        )
+        assert response.status_code == 400
+    assert login(client, REMOTE_ADDR="192.0.2.20").status_code == 429
+    other = APIClient(enforce_csrf_checks=True)
+    other_token = csrf(other)
+    response = other.post(
+        "/api/v2/auth/login",
+        {"username": "another-account", "password": "wrong"},
+        format="json",
+        HTTP_X_CSRFTOKEN=other_token,
+        REMOTE_ADDR="192.0.2.30",
+    )
+    assert response.status_code == 400
+
+
+def test_account_failures_do_not_block_another_user_on_shared_proxy(client, user):
+    token = csrf(client)
+    for _ in range(5):
+        response = client.post(
+            "/api/v2/auth/login",
+            {"username": "another-account", "password": "wrong"},
+            format="json",
+            HTTP_X_CSRFTOKEN=token,
+        )
+        assert response.status_code == 400
+    response = client.post(
+        "/api/v2/auth/login",
+        {"username": "another-account", "password": "wrong"},
+        format="json",
+        HTTP_X_CSRFTOKEN=token,
+    )
+    assert response.status_code == 429
+    assert login(client).status_code == 200
+
+
+def test_login_rotates_existing_anonymous_session_key(client, user):
+    session = client.session
+    session["synthetic"] = "preserved"
+    session.save()
+    original_key = session.session_key
+    assert login(client).status_code == 200
+    assert client.session.session_key != original_key
+    assert client.session["synthetic"] == "preserved"
+    from django.contrib.sessions.models import Session
+
+    assert not Session.objects.filter(session_key=original_key).exists()
+
+
+def test_superuser_without_admin_group_has_no_admin_role(client, department_config):
+    superuser = get_user_model().objects.create_superuser(
+        "unconfigured", password=PASSWORD
+    )
+    client.force_login(superuser)
+    response = client.get("/api/v2/auth/me")
+    assert response.status_code == 200
+    assert response.json()["role"] == "faculty"
+    assert response.json()["departments"] == []

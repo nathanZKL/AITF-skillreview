@@ -39,8 +39,8 @@ def test_scope_filters_default_and_custom_field(access, department_config):
     }
     assert services.scope(rows, admin).count() == 3
     assert set(
-        services.scope(department_config.departments(), multi, field="pk").values_list(
-            "code", flat=True
+        services.scope(rows, multi, field="department_id").values_list(
+            "department__code", flat=True
         )
     ) == {"CS", "ME"}
     assert services.is_admin(admin) is True
@@ -114,3 +114,20 @@ def test_permission_denies_unscoped_lists_unless_view_filters(access):
     assert not permission.has_permission(
         SimpleNamespace(user=get_user_model().objects.create_user("unknown")), view
     )
+
+
+@pytest.mark.parametrize(
+    "field", ["user", "user_id", "pk", "missing", "department__parent"]
+)
+def test_scope_rejects_fields_that_are_not_department_foreign_keys(access, field):
+    _, _, faculty, _, _ = access
+    with pytest.raises(ValueError, match="department ForeignKey"):
+        services.scope(models.UserDepartment.objects.all(), faculty, field=field)
+
+
+def test_superuser_without_admin_group_gets_no_implicit_access(department_config):
+    superuser = get_user_model().objects.create_superuser(
+        "unconfigured", password="synthetic-password"
+    )
+    assert not services.is_admin(superuser)
+    assert list(services.department_ids_for(superuser)) == []

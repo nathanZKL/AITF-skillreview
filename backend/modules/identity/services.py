@@ -4,8 +4,13 @@ import yaml
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
-from django.core.exceptions import ObjectDoesNotExist, ValidationError
+from django.core.exceptions import (
+    FieldDoesNotExist,
+    ObjectDoesNotExist,
+    ValidationError,
+)
 from django.db import transaction
+from django.db.models import ForeignKey
 from rest_framework.permissions import BasePermission
 
 from modules.departments.services import department_by_code, departments
@@ -98,9 +103,12 @@ def load_config(config_dir: Path) -> None:
                 UserDepartment.objects.get_or_create(
                     user=user, department_id=department_id
                 )
-        User.objects.filter(groups__name__in=groups).exclude(username__in=users).update(
-            is_active=False
-        )
+        for user in User.objects.exclude(username__in=users):
+            if user.is_active or user.has_usable_password():
+                user.is_active = False
+                if user.has_usable_password():
+                    user.set_unusable_password()
+                user.save(update_fields=["is_active", "password"])
 
 
 def _active_user(user):
@@ -113,9 +121,7 @@ def _active_user(user):
 
 
 def is_admin(user):
-    return _active_user(user) and (
-        user.is_superuser or user.groups.filter(name="Admin").exists()
-    )
+    return _active_user(user) and user.groups.filter(name="Admin").exists()
 
 
 def department_ids_for(user):
@@ -131,6 +137,16 @@ def department_ids_for(user):
 
 def scope(qs, user, field="department"):
     """Apply to every list and object lookup, including admin requests."""
+    try:
+        relation = qs.model._meta.get_field(field)
+    except FieldDoesNotExist as exc:
+        raise ValueError(f"{field} must be a department ForeignKey.") from exc
+    department_model = UserDepartment._meta.get_field("department").related_model
+    if (
+        not isinstance(relation, ForeignKey)
+        or relation.related_model is not department_model
+    ):
+        raise ValueError(f"{field} must be a department ForeignKey.")
     return qs.filter(**{f"{field}__in": department_ids_for(user)})
 
 

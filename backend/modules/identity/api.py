@@ -1,5 +1,7 @@
+from hashlib import sha256
+
 from django.conf import settings
-from django.contrib.auth import authenticate, login, logout
+from django.contrib.auth import authenticate, get_user_model, login, logout
 from django.core.cache.backends.redis import RedisCache
 from django.http import HttpResponseForbidden, JsonResponse
 from django.utils.decorators import method_decorator
@@ -19,7 +21,8 @@ from .services import department_ids_for, is_admin
 class LoginThrottle(SimpleRateThrottle):
     # shortcut: DRF limits can race; use an atomic limiter if a strict cap is needed.
     scope = "identity_login"
-    rate = "5/min"
+    # Shared proxies need a broader IP budget than the per-account limit.
+    rate = "100/min"
     cache = RedisCache(settings.REDIS_URL, {"KEY_PREFIX": "aitf:identity"})
 
     def get_cache_key(self, request, view):
@@ -27,6 +30,25 @@ class LoginThrottle(SimpleRateThrottle):
         return self.cache_format % {
             "scope": self.scope,
             "ident": request.META.get("REMOTE_ADDR", "unknown"),
+        }
+
+
+class UsernameLoginThrottle(LoginThrottle):
+    scope = "identity_login_username"
+    rate = "5/min"
+
+    def get_cache_key(self, request, view):
+        credentials = LoginSerializer(data=request.data)
+        if not credentials.is_valid():
+            return None
+        username = (
+            get_user_model()
+            .normalize_username(credentials.validated_data["username"])
+            .casefold()
+        )
+        return self.cache_format % {
+            "scope": self.scope,
+            "ident": sha256(username.encode()).hexdigest(),
         }
 
 
@@ -74,7 +96,7 @@ class LoginSerializer(serializers.Serializer):
 
 class LoginView(AuthView):
     permission_classes = [AllowAny]
-    throttle_classes = [LoginThrottle]
+    throttle_classes = [LoginThrottle, UsernameLoginThrottle]
 
     def dispatch(self, request, *args, **kwargs):
         response = csrf_protect(super().dispatch)(request, *args, **kwargs)

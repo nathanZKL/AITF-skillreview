@@ -5,6 +5,7 @@ import yaml
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.core.management import call_command
+from rest_framework.test import APIClient
 
 from modules.identity import models, services
 
@@ -81,13 +82,17 @@ def test_unknown_department_writes_nothing(tmp_path, department_config):
 
 
 def test_removed_user_is_deactivated_and_can_be_reactivated(
-    tmp_path, department_config
+    tmp_path, department_config, settings
 ):
+    settings.DEBUG = True
+    settings.AITF_DEV_PASSWORD = "synthetic-config-password"
     services.load_config(write_config(tmp_path, users()))
     user = get_user_model().objects.get(username="faculty-me")
+    assert user.has_usable_password()
     services.load_config(write_config(tmp_path, users()[:2]))
     user.refresh_from_db()
     assert user.is_active is False
+    assert not user.has_usable_password()
     assert list(services.department_ids_for(user)) == []
     services.load_config(write_config(tmp_path, users()))
     user.refresh_from_db()
@@ -171,3 +176,31 @@ def test_duplicate_username_writes_nothing(tmp_path, department_config):
 def test_missing_file_has_clear_error(tmp_path):
     with pytest.raises(ValueError, match="users.yaml"):
         services.load_config(tmp_path)
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_config_disables_unlisted_users_including_superusers(
+    tmp_path, department_config, settings, debug
+):
+    settings.DEBUG = debug
+    settings.AITF_DEV_PASSWORD = "synthetic-config-password"
+    superuser = get_user_model().objects.create_superuser(
+        "unconfigured-admin", password="synthetic-old-password"
+    )
+    ordinary = get_user_model().objects.create_user(
+        "unconfigured-faculty", password="synthetic-old-password"
+    )
+    client = APIClient(enforce_csrf_checks=True)
+    client.force_login(superuser)
+    services.load_config(write_config(tmp_path, users()))
+    for user in (superuser, ordinary):
+        user.refresh_from_db()
+        assert not user.is_active
+        assert not user.has_usable_password()
+        assert not services.is_admin(user)
+        assert list(services.department_ids_for(user)) == []
+    assert client.get("/api/v2/auth/me").status_code == 401
+    assert client.get("/admin/").status_code == 302
+    before = snapshot()
+    services.load_config(tmp_path)
+    assert snapshot() == before
