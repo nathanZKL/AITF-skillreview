@@ -8,13 +8,17 @@ Callers must not call put() or delete() inside their own transaction.
 import hashlib
 import os
 import re
+import time
 from pathlib import Path
 from posixpath import dirname, join
 from uuid import uuid4
 
+from botocore.exceptions import ClientError
+from botocore.exceptions import ConnectionError as StoreConnectionError
 from django.core.files.base import ContentFile
 from django.core.files.storage import FileSystemStorage, default_storage
 from django.db import transaction
+from storages.backends.s3 import S3Storage
 
 from .models import StoredFile
 
@@ -111,3 +115,36 @@ def delete(key: str):
     if stored is not None:
         stored.delete()
     transaction.on_commit(lambda: default_storage.delete(key))
+
+
+def load_config(config_dir: Path) -> None:
+    """Create the S3 bucket if it is missing; other stores need nothing."""
+    if not isinstance(default_storage, S3Storage):
+        return
+    client = default_storage.connection.meta.client
+    bucket = default_storage.bucket_name
+    attempts = 15
+    for attempt in range(1, attempts + 1):
+        try:
+            try:
+                client.head_bucket(Bucket=bucket)
+            except ClientError as error:
+                if error.response["Error"]["Code"] not in {"404", "NoSuchBucket"}:
+                    raise
+                # shortcut: no LocationConstraint, fine for MinIO and us-east-1 only.
+                client.create_bucket(Bucket=bucket)
+            return
+        except (StoreConnectionError, ClientError) as error:
+            # Retry only while the store is still starting; refuse anything else.
+            status = (
+                error.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+                if isinstance(error, ClientError)
+                else 503
+            )
+            if status < 500:
+                raise
+            if attempt == attempts:
+                raise RuntimeError(
+                    f"File store is not reachable after {attempts} attempts: {error}"
+                ) from error
+            time.sleep(1)

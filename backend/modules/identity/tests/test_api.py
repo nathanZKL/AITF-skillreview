@@ -3,7 +3,7 @@ import base64
 import pytest
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
-from django.core.cache.backends.locmem import LocMemCache
+from django.core.cache import cache
 from rest_framework.test import APIClient
 
 from modules.identity import models
@@ -18,12 +18,12 @@ def client():
 
 
 @pytest.fixture(autouse=True)
-def isolated_throttle(monkeypatch):
+def isolated_throttle(settings):
     # Keep test attempts out of the shared Redis throttle used by other builders.
-    from modules.identity import api
-
-    monkeypatch.setattr(api.LoginThrottle, "cache", LocMemCache("identity-tests", {}))
-    api.LoginThrottle.cache.clear()
+    settings.CACHES = {
+        "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"}
+    }
+    cache.clear()
 
 
 @pytest.fixture
@@ -177,6 +177,9 @@ def test_auth_endpoints_accept_sessions_only(client, user):
     assert client.get("/api/v2/auth/logout").status_code in (401, 405)
 
 
+PROXY = "172.18.0.5"
+
+
 def test_login_is_throttled_even_when_forwarded_header_changes(
     client, user, monkeypatch
 ):
@@ -184,13 +187,15 @@ def test_login_is_throttled_even_when_forwarded_header_changes(
 
     monkeypatch.setattr(LoginThrottle, "rate", "5/min")
     token = csrf(client)
+    # Forged entries come first; the last one is the address the proxy saw.
     for attempt in range(5):
         response = client.post(
             "/api/v2/auth/login",
-            {"username": "missing", "password": PASSWORD},
+            {"username": f"missing-{attempt}", "password": PASSWORD},
             format="json",
             HTTP_X_CSRFTOKEN=token,
-            HTTP_X_FORWARDED_FOR=f"192.0.2.{attempt}",
+            HTTP_X_FORWARDED_FOR=f"192.0.2.{attempt}, 198.51.100.7",
+            REMOTE_ADDR=PROXY,
         )
         assert response.status_code == 400
     response = client.post(
@@ -198,11 +203,34 @@ def test_login_is_throttled_even_when_forwarded_header_changes(
         {"username": user.username, "password": PASSWORD},
         format="json",
         HTTP_X_CSRFTOKEN=token,
-        HTTP_X_FORWARDED_FOR="192.0.2.99",
+        HTTP_X_FORWARDED_FOR="192.0.2.99, 198.51.100.7",
+        REMOTE_ADDR=PROXY,
     )
     assert response.status_code == 429
     assert response.headers["Retry-After"]
     assert response.json()["error"]["code"] == "throttled"
+
+
+def test_clients_behind_the_proxy_have_separate_ip_budgets(client, user, monkeypatch):
+    from modules.identity.api import LoginThrottle
+
+    monkeypatch.setattr(LoginThrottle, "rate", "5/min")
+    token = csrf(client)
+
+    def attempt(username, forwarded_for):
+        return client.post(
+            "/api/v2/auth/login",
+            {"username": username, "password": "wrong"},
+            format="json",
+            HTTP_X_CSRFTOKEN=token,
+            HTTP_X_FORWARDED_FOR=forwarded_for,
+            REMOTE_ADDR=PROXY,
+        )
+
+    for number in range(5):
+        assert attempt(f"missing-{number}", "198.51.100.1").status_code == 400
+    assert attempt("missing-5", "198.51.100.1").status_code == 429
+    assert attempt("missing-6", "198.51.100.2").status_code == 400
 
 
 def test_account_throttle_follows_normalized_username_across_ips(client, user):

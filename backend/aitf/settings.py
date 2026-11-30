@@ -86,6 +86,26 @@ DATABASES = {
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 CELERY_BROKER_URL = REDIS_URL
 CELERY_RESULT_BACKEND = REDIS_URL
+# Cache (login throttle) on DB 1, apart from the Celery broker's DB.
+cache_redis = urlsplit(REDIS_URL)
+if (
+    cache_redis.scheme not in {"redis", "rediss"}
+    or "db" in dict(parse_qsl(cache_redis.query))
+    or int(cache_redis.path.strip("/") or 0) == 1
+):
+    raise ImproperlyConfigured(
+        "REDIS_URL must be redis:// or rediss://, name its DB in the path, "
+        "and not use DB 1; the cache uses it"
+    )
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.redis.RedisCache",
+        "LOCATION": cache_redis._replace(path="/1").geturl(),
+        "KEY_PREFIX": "aitf",
+    }
+}
+# The project's own nginx is the only proxy in front of the API.
+REST_FRAMEWORK = {"NUM_PROXIES": 1}
 AITF_CONFIG_DIR = Path(os.environ.get("AITF_CONFIG_DIR", BASE_DIR.parent / "config"))
 AITF_DEV_PASSWORD = os.environ.get("AITF_DEV_PASSWORD", "")
 

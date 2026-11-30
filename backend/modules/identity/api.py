@@ -1,8 +1,6 @@
 from hashlib import sha256
 
-from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model, login, logout
-from django.core.cache.backends.redis import RedisCache
 from django.http import HttpResponseForbidden, JsonResponse
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
@@ -23,13 +21,12 @@ class LoginThrottle(SimpleRateThrottle):
     scope = "identity_login"
     # Shared proxies need a broader IP budget than the per-account limit.
     rate = "100/min"
-    cache = RedisCache(settings.REDIS_URL, {"KEY_PREFIX": "aitf:identity"})
 
     def get_cache_key(self, request, view):
-        # Do not let a client-supplied forwarded header evade the limit.
+        # NUM_PROXIES makes this the address nginx saw, not a client-supplied one.
         return self.cache_format % {
             "scope": self.scope,
-            "ident": request.META.get("REMOTE_ADDR", "unknown"),
+            "ident": self.get_ident(request),
         }
 
 
