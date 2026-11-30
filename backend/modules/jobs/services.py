@@ -1,0 +1,150 @@
+import inspect
+import json
+from contextlib import contextmanager
+from uuid import uuid4
+
+from celery import current_app
+from django.core.exceptions import PermissionDenied
+from django.db import IntegrityError, connection, transaction
+from django.utils import timezone
+from rest_framework.generics import get_object_or_404
+
+from modules.identity.services import department_ids_for, scope
+
+from .models import Job
+
+ACTIVE_STATUSES = (Job.Status.QUEUED, Job.Status.RUNNING)
+
+
+def enqueue(kind, department_id, params, user, idempotency_key=None):
+    """Publish a registered task accepting (job_id, **params) after commit."""
+    if department_id not in department_ids_for(user):
+        raise PermissionDenied("You cannot queue jobs for this department.")
+    if not isinstance(kind, str) or not kind or len(kind) > 255:
+        raise ValueError("kind must name a registered Celery task.")
+    task = current_app.tasks.get(kind)
+    if task is None:
+        raise ValueError(f"Unknown job kind: {kind}.")
+    if not isinstance(params, dict):
+        raise ValueError("params must be a JSON object.")
+    try:
+        params = json.loads(json.dumps(params, allow_nan=False))
+        inspect.signature(task.run).bind(None, **params)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid job params: {exc}") from exc
+    if idempotency_key is not None and (
+        not isinstance(idempotency_key, str)
+        or not idempotency_key.strip()
+        or len(idempotency_key) > 255
+    ):
+        raise ValueError("idempotency_key must contain 1 to 255 characters.")
+
+    with transaction.atomic():
+        while True:
+            try:
+                with transaction.atomic():
+                    job = Job.objects.create(
+                        kind=kind,
+                        department_id=department_id,
+                        params=params,
+                        created_by=user,
+                        idempotency_key=idempotency_key,
+                        celery_id=str(uuid4()),
+                    )
+                break
+            except IntegrityError as exc:
+                if exc.__cause__.diag.constraint_name != "jobs_active_idempotency":
+                    raise
+                existing = Job.objects.filter(
+                    department_id=department_id,
+                    kind=kind,
+                    idempotency_key=idempotency_key,
+                    status__in=ACTIVE_STATUSES,
+                ).first()
+                if existing is not None:
+                    return existing
+                # The conflicting job may have finished since the constraint fired.
+        transaction.on_commit(
+            lambda: task.apply_async(
+                args=(job.pk,), kwargs=job.params, task_id=job.celery_id
+            )
+        )
+    return job
+
+
+def cancel(job_id, user):
+    job = get_object_or_404(scope(Job.objects.all(), user), pk=job_id)
+    Job.objects.filter(pk=job.pk, status__in=ACTIVE_STATUSES).update(
+        cancel_requested=True
+    )
+    job.refresh_from_db()
+    return job
+
+
+class JobCancelled(Exception):
+    pass
+
+
+class JobExecution:
+    def __init__(self, job):
+        self.job = job
+
+    def progress(self, pct, message):
+        if type(pct) is not int or not 0 <= pct <= 100:
+            raise ValueError("progress must be an integer from 0 to 100.")
+        if not isinstance(message, str):
+            raise ValueError("progress message must be a string.")
+        Job.objects.filter(pk=self.job.pk).update(progress=pct, message=message)
+
+    def check_cancelled(self):
+        if Job.objects.values_list("cancel_requested", flat=True).get(pk=self.job.pk):
+            raise JobCancelled
+
+
+@contextmanager
+def job_context(job_id):
+    """Yield None to skip a delivery; otherwise hold the session lock for its body."""
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_try_advisory_lock(%s)", [job_id])
+        acquired = cursor.fetchone()[0]
+    if not acquired:
+        yield None
+        return
+    try:
+        job = Job.objects.get(pk=job_id)
+        if job.status not in ACTIVE_STATUSES:
+            yield None
+            return
+        if job.cancel_requested:
+            Job.objects.filter(pk=job_id).update(
+                status=Job.Status.CANCELLED,
+                message="Cancelled",
+                finished_at=timezone.now(),
+            )
+            yield None
+            return
+        Job.objects.filter(pk=job_id).update(
+            status=Job.Status.RUNNING, started_at=timezone.now(), finished_at=None
+        )
+        execution = JobExecution(job)
+        try:
+            yield execution
+            execution.check_cancelled()
+        except JobCancelled:
+            Job.objects.filter(pk=job_id).update(
+                status=Job.Status.CANCELLED,
+                message="Cancelled",
+                finished_at=timezone.now(),
+            )
+        except Exception as exc:
+            Job.objects.filter(pk=job_id).update(
+                status=Job.Status.FAILED, message=str(exc), finished_at=timezone.now()
+            )
+            raise
+        else:
+            Job.objects.filter(pk=job_id).update(
+                status=Job.Status.SUCCEEDED, progress=100, finished_at=timezone.now()
+            )
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_unlock(%s)", [job_id])
