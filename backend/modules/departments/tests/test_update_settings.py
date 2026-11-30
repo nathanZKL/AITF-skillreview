@@ -158,8 +158,24 @@ def test_unknown_change_key_is_rejected_keyed_by_field(access):
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("field", ["thresholds", "sources"])
-@pytest.mark.parametrize("value", [[], "x", 3, None])
-def test_thresholds_and_sources_must_be_dicts(access, field, value):
+@pytest.mark.parametrize(
+    "value",
+    [
+        [],
+        "x",
+        3,
+        None,
+        {"x": "\x00"},
+        {"\x00": 1},
+        {"x": {"y": ["ok", "a\x00b"]}},
+        {"x": float("nan")},
+        {"x": float("inf")},
+        {"x": {1, 2}},
+        {1: "x"},
+        {"x": ("a",)},
+    ],
+)
+def test_thresholds_and_sources_must_be_plain_json_dicts(access, field, value):
     cs = access["cs"]
     with pytest.raises(ValidationError) as exc:
         departments.update_settings(cs.pk, 1, {field: value}, access["faculty"])
@@ -262,3 +278,17 @@ def test_concurrent_updates_with_same_version_one_wins_other_conflicts(access):
     assert final["version"] == 2
     assert final["thresholds"] == {"by": "a"}
     assert events().count() == 1
+
+
+@pytest.mark.django_db
+def test_nested_plain_json_thresholds_and_sources_are_saved(access):
+    cs = access["cs"]
+    changes = {
+        "thresholds": {"min": 0.5, "tiers": [1, 2, {"top": None, "on": True}]},
+        "sources": {"jobs": {"name": "Synthetic board", "weight": 2}},
+    }
+
+    result = departments.update_settings(cs.pk, 1, changes, access["faculty"])
+
+    assert {key: result[key] for key in changes} == changes
+    assert departments.get_settings(cs.pk)["version"] == 2

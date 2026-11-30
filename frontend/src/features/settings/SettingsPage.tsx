@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { ApiError, VersionConflictError, apiGet, apiPatch } from "../../api/client";
 import { useAuth } from "../../app/auth";
@@ -24,10 +24,13 @@ export function SettingsPage() {
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [conflict, setConflict] = useState(false);
+  // Bumped on every load, so a save that finishes after a switch or reload is ignored.
+  const loadCount = useRef(0);
 
   useEffect(() => {
     if (departmentId === undefined) return;
     let active = true;
+    loadCount.current += 1;
     setLoaded(false);
     apiGet<Settings>(`/departments/${departmentId}/settings`)
       .then((settings) => {
@@ -55,15 +58,18 @@ export function SettingsPage() {
   const save = async (event: FormEvent) => {
     event.preventDefault();
     reset();
+    const load = loadCount.current;
     const weights = Object.fromEntries(WEIGHTS.map(([key]) => [key, Number(values[key])]));
     try {
       const settings = await apiPatch<Settings>(`/departments/${departmentId}/settings`, {
         version,
         weights,
       });
+      if (load !== loadCount.current) return;
       setVersion(settings.version);
       setSaved(true);
     } catch (e) {
+      if (load !== loadCount.current) return;
       if (e instanceof VersionConflictError) setConflict(true);
       else if (e instanceof ApiError) {
         // Field errors (e.g. the weight sum) arrive in details, not in message.

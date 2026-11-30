@@ -1,3 +1,4 @@
+import math
 from pathlib import Path
 
 import yaml
@@ -110,6 +111,22 @@ def _settings_dict(settings) -> dict:
     }
 
 
+def _plain_json(value) -> bool:
+    # PostgreSQL jsonb rejects NUL characters and non-finite numbers.
+    if isinstance(value, str):
+        return "\x00" not in value
+    if isinstance(value, dict):
+        return all(
+            isinstance(key, str) and _plain_json(key) and _plain_json(item)
+            for key, item in value.items()
+        )
+    if isinstance(value, list):
+        return all(_plain_json(item) for item in value)
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return value is None or isinstance(value, (bool, int))
+
+
 def update_settings(department_id, expected_version, changes, actor, note="") -> dict:
     with transaction.atomic():
         settings = DepartmentSettings.objects.select_for_update(of=("self",)).get(
@@ -126,8 +143,17 @@ def update_settings(department_id, expected_version, changes, actor, note="") ->
                 {key: ["Unknown setting."] for key in sorted(unknown)}
             )
         for field in ("thresholds", "sources"):
-            if field in changes and not isinstance(changes[field], dict):
-                raise ValidationError({field: [f"{field} must be an object."]})
+            if field in changes and not (
+                isinstance(changes[field], dict) and _plain_json(changes[field])
+            ):
+                raise ValidationError(
+                    {
+                        field: [
+                            f"{field} must be an object of JSON values "
+                            "with string keys and no NUL characters."
+                        ]
+                    }
+                )
         if "weights" in changes:
             try:
                 validate_weights(changes["weights"])

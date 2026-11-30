@@ -207,6 +207,9 @@ def test_patch_unknown_department_is_404(client, access):
             "weights",
         ),
         ({"version": 1, "thresholds": []}, "thresholds"),
+        ({"version": 1, "thresholds": {"x": "\u0000"}}, "thresholds"),
+        ({"version": 1, "sources": {"x": "\u0000"}}, "sources"),
+        ({"version": 1, "sources": {"a": [{"\u0000": 1}]}}, "sources"),
     ],
 )
 def test_invalid_patch_is_400_with_field_details_and_saves_nothing(
