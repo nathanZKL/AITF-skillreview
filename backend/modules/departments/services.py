@@ -1,0 +1,98 @@
+from pathlib import Path
+
+import yaml
+from django.core.exceptions import ValidationError
+from django.db import transaction
+
+from .models import DepartmentSettings, Unit
+
+
+def load_config(config_dir: Path) -> None:
+    path = config_dir / "departments.yaml"
+    try:
+        config = yaml.safe_load(path.read_text())
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"Cannot load {path}: {exc}") from exc
+    if not isinstance(config, dict) or not isinstance(config.get("units"), list):
+        raise ValueError("departments.yaml must contain a units list.")
+    units = {}
+    for row in config["units"]:
+        if not isinstance(row, dict) or row.keys() - {"code", "name", "kind", "parent"}:
+            raise ValueError("Each unit needs code, name, kind and optional parent.")
+        for field in ("code", "name", "kind"):
+            if not isinstance(row.get(field), str) or not row[field].strip():
+                raise ValueError(f"Unit {field} must be a non-empty string.")
+        code = row["code"]
+        if code in units:
+            raise ValueError(f"Duplicate unit code: {code}.")
+        if row.get("parent") is not None and not isinstance(row["parent"], str):
+            raise ValueError(f"Unit {code} parent must be a unit code.")
+        unit = Unit(code=code, name=row["name"], kind=row["kind"])
+        try:
+            unit.full_clean(exclude=["parent"], validate_unique=False)
+        except ValidationError as exc:
+            raise ValueError(f"Unit {code}: {exc}") from exc
+        units[code] = row
+
+    parent_kinds = {"campus": None, "college": "campus", "department": "college"}
+    for code, row in units.items():
+        parent = row.get("parent")
+        required_kind = parent_kinds[row["kind"]]
+        if required_kind is None:
+            if parent is not None:
+                raise ValueError(f"Unit {code}: campus cannot have a parent.")
+        elif parent not in units or units[parent]["kind"] != required_kind:
+            raise ValueError(
+                f"Unit {code}: parent must name a {required_kind} in the file."
+            )
+
+    with transaction.atomic():
+        loaded = {}
+        for row in sorted(
+            units.values(), key=lambda row: list(parent_kinds).index(row["kind"])
+        ):
+            values = {
+                "name": row["name"],
+                "kind": row["kind"],
+                "parent": loaded.get(row.get("parent")),
+                "active": True,
+            }
+            unit, created = Unit.objects.get_or_create(
+                code=row["code"], defaults=values
+            )
+            changed = [
+                field
+                for field, value in values.items()
+                if getattr(unit, field) != value
+            ]
+            if not created and changed:
+                for field in changed:
+                    setattr(unit, field, values[field])
+                unit.save(update_fields=changed)
+            loaded[unit.code] = unit
+            if unit.kind == Unit.Kind.DEPARTMENT:
+                DepartmentSettings.objects.get_or_create(department=unit)
+        Unit.objects.filter(active=True).exclude(code__in=units).update(active=False)
+
+
+def departments():
+    return Unit.objects.filter(kind=Unit.Kind.DEPARTMENT, active=True).order_by("code")
+
+
+def department_by_code(code):
+    return departments().get(code=code)
+
+
+def get_settings(department_id) -> dict:
+    settings = DepartmentSettings.objects.get(
+        department_id=department_id,
+        department__kind=Unit.Kind.DEPARTMENT,
+        department__active=True,
+    )
+    return {
+        "department": settings.department_id,
+        "weights": settings.weights,
+        "thresholds": settings.thresholds,
+        "sources": settings.sources,
+        "version": settings.version,
+    }

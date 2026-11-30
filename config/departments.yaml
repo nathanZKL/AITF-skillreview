@@ -1,1 +1,29 @@
-# Placeholder; the departments module will define and validate this file.
+# Config-owned units are read-only in the app; removal makes a unit inactive.
+units:
+  - code: CU-DENVER
+    name: CU Denver
+    kind: campus
+  - code: CEDC
+    name: College of Engineering, Design and Computing
+    kind: college
+    parent: CU-DENVER
+  - code: CS
+    name: Computer Science
+    kind: department
+    parent: CEDC
+  - code: ME
+    name: Mechanical Engineering
+    kind: department
+    parent: CEDC
+  - code: EE
+    name: Electrical Engineering
+    kind: department
+    parent: CEDC
+  - code: Civil
+    name: Civil Engineering
+    kind: department
+    parent: CEDC
+  - code: BioE
+    name: Bioengineering
+    kind: department
+    parent: CEDC
