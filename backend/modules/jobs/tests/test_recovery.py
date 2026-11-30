@@ -1,6 +1,7 @@
 from datetime import timedelta
 from io import StringIO
 from threading import Barrier, Event
+from time import monotonic, sleep
 
 import pytest
 from django.core.management import call_command
@@ -205,8 +206,21 @@ def test_unlock_failure_closes_owner_before_reuse(
         assert holders(observer, job.pk) == set()
 
         def observe_close():
+            owner_pid = connection.connection.info.backend_pid
             close()
             assert connection.connection is None
+            deadline = monotonic() + 5
+            while True:
+                with observer.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT EXISTS(SELECT 1 FROM pg_locks WHERE pid = %s)",
+                        [owner_pid],
+                    )
+                    has_locks = cursor.fetchone()[0]
+                if not has_locks or monotonic() >= deadline:
+                    break
+                sleep(0.05)
+            assert not has_locks
             assert holders(observer, job.pk) == set()
             closed.append(True)
 
@@ -310,6 +324,11 @@ def test_sweep_rechecks_started_at_after_taking_lock(stale_job):
                         "UPDATE jobs_job SET started_at = %s WHERE id = %s",
                         [timezone.now(), job.pk],
                     )
+                    cursor.execute(
+                        "SELECT pg_advisory_unlock(%s, %s)",
+                        [services.JOBS_LOCK_NS, job.pk],
+                    )
+                    assert cursor.fetchone() == (True,)
                 redelivery.close()
                 refreshed.append(True)
             result = execute(sql, params, many, context)
