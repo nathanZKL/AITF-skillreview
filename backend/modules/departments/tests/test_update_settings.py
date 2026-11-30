@@ -168,6 +168,8 @@ def test_unknown_change_key_is_rejected_keyed_by_field(access):
         {"x": "\x00"},
         {"\x00": 1},
         {"x": {"y": ["ok", "a\x00b"]}},
+        {"x": "\ud800"},
+        {"\udfff": 1},
         {"x": float("nan")},
         {"x": float("inf")},
         {"x": {1, 2}},

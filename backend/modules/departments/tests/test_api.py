@@ -228,6 +228,52 @@ def test_invalid_patch_is_400_with_field_details_and_saves_nothing(
     assert events().count() == 0
 
 
+# Raw JSON strings, so the \ud800 escapes reach the server as lone surrogates.
+@pytest.mark.parametrize(
+    "body,field",
+    [
+        (r'{"version": 1, "thresholds": {"x": "\ud800"}}', "thresholds"),
+        (r'{"version": 1, "thresholds": {"\ud800": 1}}', "thresholds"),
+        (r'{"version": 1, "thresholds": {"a": [{"b": "x\udfff"}]}}', "thresholds"),
+        (r'{"version": 1, "sources": {"x": "\ud800"}}', "sources"),
+        (r'{"version": 1, "sources": {"\ud800": 1}}', "sources"),
+        (r'{"version": 1, "sources": {"a": {"b\ud800": [1]}}}', "sources"),
+    ],
+)
+def test_lone_surrogate_in_raw_json_is_400_and_saves_nothing(
+    client, access, body, field
+):
+    client.force_authenticate(access["faculty"])
+    old = departments.get_settings(access["cs"].pk)
+
+    response = client.patch(
+        settings_url(access["cs"]), body, content_type="application/json"
+    )
+
+    assert response.status_code == 400
+    assert field in response.json()["error"]["details"]
+    assert departments.get_settings(access["cs"].pk) == old
+    assert events().count() == 0
+
+
+def test_non_ascii_text_in_raw_json_is_saved(client, access):
+    client.force_authenticate(access["faculty"])
+    # A literal emoji and an escaped surrogate pair (U+1F393) are both valid.
+    body = (
+        r'{"version": 1, "thresholds": {"café": "☕ 🎓"}, "sources": {"naïve": ["🎓"]}}'
+    )
+
+    response = client.patch(
+        settings_url(access["cs"]), body, content_type="application/json"
+    )
+
+    assert response.status_code == 200
+    saved = departments.get_settings(access["cs"].pk)
+    assert saved["thresholds"] == {"café": "☕ 🎓"}
+    assert saved["sources"] == {"naïve": ["🎓"]}
+    assert events().count() == 1
+
+
 def test_stale_version_is_409_with_current_settings_and_no_event(client, access):
     client.force_authenticate(access["faculty"])
     first = client.patch(

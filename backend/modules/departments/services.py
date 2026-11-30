@@ -112,8 +112,12 @@ def _settings_dict(settings) -> dict:
 
 
 def _plain_json(value) -> bool:
-    # PostgreSQL jsonb rejects NUL characters and non-finite numbers.
+    # PostgreSQL jsonb rejects NUL, lone surrogates and non-finite numbers.
     if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            return False
         return "\x00" not in value
     if isinstance(value, dict):
         return all(
@@ -150,7 +154,7 @@ def update_settings(department_id, expected_version, changes, actor, note="") ->
                     {
                         field: [
                             f"{field} must be an object of JSON values "
-                            "with string keys and no NUL characters."
+                            "with string keys, valid UTF-8 text and no NUL characters."
                         ]
                     }
                 )
