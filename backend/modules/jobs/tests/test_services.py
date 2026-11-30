@@ -219,3 +219,31 @@ def test_celery_uses_late_acknowledgement_and_rejects_worker_loss():
     assert app.conf.task_reject_on_worker_lost is True
     assert noop.acks_late is True
     assert noop.reject_on_worker_lost is True
+
+
+def test_publish_failure_marks_job_failed(
+    access, django_capture_on_commit_callbacks, monkeypatch
+):
+    from modules.jobs.models import Job
+    from modules.jobs.tasks import noop
+
+    cs, _, faculty, _, _ = access
+
+    def fail_publish(**kwargs):
+        raise OSError("synthetic broker unavailable")
+
+    monkeypatch.setattr(noop, "apply_async", fail_publish)
+    with pytest.raises(OSError, match="synthetic broker unavailable"):
+        with django_capture_on_commit_callbacks(execute=True):
+            services.enqueue(
+                "jobs.noop", cs.pk, {"steps": 1}, faculty, "publish-failure"
+            )
+    job = Job.objects.get(idempotency_key="publish-failure")
+    assert job.status == "failed"
+    assert job.message == "synthetic broker unavailable"
+    assert job.finished_at is not None
+    replacement = services.enqueue(
+        "jobs.noop", cs.pk, {"steps": 1}, faculty, "publish-failure"
+    )
+    assert replacement.pk != job.pk
+    assert replacement.status == "queued"

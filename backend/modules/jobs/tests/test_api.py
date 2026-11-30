@@ -111,7 +111,7 @@ def test_signed_out_requests_cannot_read_or_cancel(jobs):
         client.get(f"/api/v2/jobs/{jobs[0].pk}"),
         client.post(f"/api/v2/jobs/{jobs[0].pk}/cancel"),
     ):
-        assert response.status_code in (401, 403)
+        assert response.status_code == 401
         assert response.json()["error"]["code"] == "not_authenticated"
     jobs[0].refresh_from_db()
     assert not jobs[0].cancel_requested

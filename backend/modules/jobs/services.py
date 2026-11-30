@@ -14,6 +14,7 @@ from modules.identity.services import department_ids_for, scope
 from .models import Job
 
 ACTIVE_STATUSES = (Job.Status.QUEUED, Job.Status.RUNNING)
+JOBS_LOCK_NS = 0x4A4F4253
 
 
 def enqueue(kind, department_id, params, user, idempotency_key=None):
@@ -64,12 +65,18 @@ def enqueue(kind, department_id, params, user, idempotency_key=None):
                 if existing is not None:
                     return existing
                 # The conflicting job may have finished since the constraint fired.
-        transaction.on_commit(
-            lambda: task.apply_async(
-                args=(job.pk,), kwargs=job.params, task_id=job.celery_id
-            )
-        )
+        transaction.on_commit(lambda: _publish(task, job))
     return job
+
+
+def _publish(task, job):
+    try:
+        task.apply_async(args=(job.pk,), kwargs=job.params, task_id=job.celery_id)
+    except Exception as exc:
+        Job.objects.filter(pk=job.pk, status=Job.Status.QUEUED).update(
+            status=Job.Status.FAILED, message=str(exc), finished_at=timezone.now()
+        )
+        raise
 
 
 def cancel(job_id, user):
@@ -85,11 +92,23 @@ class JobCancelled(Exception):
     pass
 
 
+class JobLockLost(RuntimeError):
+    pass
+
+
 class JobExecution:
-    def __init__(self, job):
+    def __init__(self, job, backend_pid):
         self.job = job
+        self.backend_pid = backend_pid
+
+    def check_lock(self):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_backend_pid()")
+            if cursor.fetchone()[0] != self.backend_pid:
+                raise JobLockLost("Job advisory lock lost with database connection.")
 
     def progress(self, pct, message):
+        self.check_lock()
         if type(pct) is not int or not 0 <= pct <= 100:
             raise ValueError("progress must be an integer from 0 to 100.")
         if not isinstance(message, str):
@@ -97,6 +116,7 @@ class JobExecution:
         Job.objects.filter(pk=self.job.pk).update(progress=pct, message=message)
 
     def check_cancelled(self):
+        self.check_lock()
         if Job.objects.values_list("cancel_requested", flat=True).get(pk=self.job.pk):
             raise JobCancelled
 
@@ -105,17 +125,24 @@ class JobExecution:
 def job_context(job_id):
     """Yield None to skip a delivery; otherwise hold the session lock for its body."""
     with connection.cursor() as cursor:
-        cursor.execute("SELECT pg_try_advisory_lock(%s)", [job_id])
-        acquired = cursor.fetchone()[0]
+        if not -(2**31) <= job_id < 2**31:
+            raise ValueError("job id does not fit advisory lock key.")
+        cursor.execute(
+            "SELECT pg_try_advisory_lock(%s, %s), pg_backend_pid()",
+            [JOBS_LOCK_NS, job_id],
+        )
+        acquired, backend_pid = cursor.fetchone()
     if not acquired:
         yield None
         return
     try:
         job = Job.objects.get(pk=job_id)
+        execution = JobExecution(job, backend_pid)
         if job.status not in ACTIVE_STATUSES:
             yield None
             return
         if job.cancel_requested:
+            execution.check_lock()
             Job.objects.filter(pk=job_id).update(
                 status=Job.Status.CANCELLED,
                 message="Cancelled",
@@ -126,25 +153,31 @@ def job_context(job_id):
         Job.objects.filter(pk=job_id).update(
             status=Job.Status.RUNNING, started_at=timezone.now(), finished_at=None
         )
-        execution = JobExecution(job)
         try:
             yield execution
             execution.check_cancelled()
+        except JobLockLost:
+            raise
         except JobCancelled:
+            execution.check_lock()
             Job.objects.filter(pk=job_id).update(
                 status=Job.Status.CANCELLED,
                 message="Cancelled",
                 finished_at=timezone.now(),
             )
         except Exception as exc:
+            execution.check_lock()
             Job.objects.filter(pk=job_id).update(
                 status=Job.Status.FAILED, message=str(exc), finished_at=timezone.now()
             )
             raise
         else:
+            execution.check_lock()
             Job.objects.filter(pk=job_id).update(
                 status=Job.Status.SUCCEEDED, progress=100, finished_at=timezone.now()
             )
     finally:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT pg_advisory_unlock(%s)", [job_id])
+            cursor.execute("SELECT pg_advisory_unlock(%s, %s)", [JOBS_LOCK_NS, job_id])
+            if not cursor.fetchone()[0]:
+                raise JobLockLost("Job advisory lock was not held at release.")

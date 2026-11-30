@@ -1,4 +1,6 @@
-from rest_framework.authentication import SessionAuthentication
+from rest_framework.authentication import (
+    SessionAuthentication as DRFSessionAuthentication,
+)
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
@@ -10,6 +12,11 @@ from modules.identity.services import scope
 from .models import Job
 from .serializers import JobSerializer
 from .services import cancel as cancel_job
+
+
+class SessionAuthentication(DRFSessionAuthentication):
+    def authenticate_header(self, request):
+        return "Session"
 
 
 class JobPagination(PageNumberPagination):
