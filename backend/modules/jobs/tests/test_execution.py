@@ -300,11 +300,11 @@ def test_connection_loss_stops_execution_without_final_status(checkpoint, job_fa
     assert calls == (["body returned"] if checkpoint == "success" else [])
     job.refresh_from_db()
     assert (job.status, job.progress, job.message) == (
-        "running",
+        "failed",
         25,
-        "before connection loss",
+        "Job lost its database lock; it can be re-run.",
     )
-    assert job.finished_at is None
+    assert job.finished_at is not None
     assert lock_holders(job.pk) == set()
 
 

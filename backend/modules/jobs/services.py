@@ -1,6 +1,8 @@
 import inspect
 import json
+import logging
 from contextlib import contextmanager
+from datetime import timedelta
 from uuid import uuid4
 
 from celery import current_app
@@ -15,6 +17,7 @@ from .models import Job
 
 ACTIVE_STATUSES = (Job.Status.QUEUED, Job.Status.RUNNING)
 JOBS_LOCK_NS = 0x4A4F4253
+logger = logging.getLogger(__name__)
 
 
 def enqueue(kind, department_id, params, user, idempotency_key=None):
@@ -121,6 +124,69 @@ class JobExecution:
             raise JobCancelled
 
 
+def _unlock_job(job_id):
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_unlock(%s, %s)", [JOBS_LOCK_NS, job_id])
+            if not cursor.fetchone()[0]:
+                raise JobLockLost("Job advisory lock was not held at release.")
+    except Exception:
+        # An unconfirmed unlock must end the owning session before it is reused.
+        connection.close()
+        raise
+
+
+def _recover_lost_lock(job_id):
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_try_advisory_lock(%s, %s)", [JOBS_LOCK_NS, job_id]
+            )
+            acquired = cursor.fetchone()[0]
+        if not acquired:
+            return
+        try:
+            Job.objects.filter(pk=job_id, status=Job.Status.RUNNING).update(
+                status=Job.Status.FAILED,
+                message="Job lost its database lock; it can be re-run.",
+                finished_at=timezone.now(),
+            )
+        finally:
+            _unlock_job(job_id)
+    except Exception:
+        logger.exception("Could not recover job %s after lock loss", job_id)
+
+
+def sweep_stale_jobs(older_than: timedelta = timedelta(hours=2)) -> int:
+    cutoff = timezone.now() - older_than
+    candidates = Job.objects.filter(
+        status=Job.Status.RUNNING, started_at__lt=cutoff
+    ).order_by("pk")
+    swept = 0
+    for job_id in candidates.values_list("pk", flat=True):
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT pg_try_advisory_lock(%s, %s)", [JOBS_LOCK_NS, job_id]
+                )
+                acquired = cursor.fetchone()[0]
+            if not acquired:
+                continue
+            try:
+                swept += Job.objects.filter(
+                    pk=job_id, status=Job.Status.RUNNING, started_at__lt=cutoff
+                ).update(
+                    status=Job.Status.FAILED,
+                    message="Worker lost; it can be re-run.",
+                    finished_at=timezone.now(),
+                )
+            finally:
+                _unlock_job(job_id)
+        except Exception:
+            logger.exception("Could not sweep job %s", job_id)
+    return swept
+
+
 @contextmanager
 def job_context(job_id):
     """Yield None to skip a delivery; otherwise hold the session lock for its body."""
@@ -135,6 +201,7 @@ def job_context(job_id):
     if not acquired:
         yield None
         return
+    lock_lost = False
     try:
         job = Job.objects.get(pk=job_id)
         execution = JobExecution(job, backend_pid)
@@ -176,8 +243,10 @@ def job_context(job_id):
             Job.objects.filter(pk=job_id).update(
                 status=Job.Status.SUCCEEDED, progress=100, finished_at=timezone.now()
             )
+    except JobLockLost:
+        lock_lost = True
+        _recover_lost_lock(job_id)
+        raise
     finally:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT pg_advisory_unlock(%s, %s)", [JOBS_LOCK_NS, job_id])
-            if not cursor.fetchone()[0]:
-                raise JobLockLost("Job advisory lock was not held at release.")
+        if not lock_lost:
+            _unlock_job(job_id)
