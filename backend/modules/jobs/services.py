@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from celery import current_app
 from django.core.exceptions import PermissionDenied
-from django.db import IntegrityError, connection, transaction
+from django.db import DatabaseError, IntegrityError, connection, transaction
 from django.utils import timezone
 from rest_framework.generics import get_object_or_404
 
@@ -105,10 +105,18 @@ class JobExecution:
         self.backend_pid = backend_pid
 
     def check_lock(self):
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT pg_backend_pid()")
-            if cursor.fetchone()[0] != self.backend_pid:
-                raise JobLockLost("Job advisory lock lost with database connection.")
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                if cursor.fetchone()[0] != self.backend_pid:
+                    raise JobLockLost(
+                        "Job advisory lock lost with database connection."
+                    )
+        except DatabaseError as exc:
+            connection.close()
+            raise JobLockLost(
+                "Job advisory lock lost with database connection."
+            ) from exc
 
     def progress(self, pct, message):
         self.check_lock()
@@ -243,9 +251,16 @@ def job_context(job_id):
             Job.objects.filter(pk=job_id).update(
                 status=Job.Status.SUCCEEDED, progress=100, finished_at=timezone.now()
             )
-    except JobLockLost:
-        lock_lost = True
-        _recover_lost_lock(job_id)
+    except JobLockLost as exc:
+        try:
+            execution.check_lock()
+        except JobLockLost:
+            lock_lost = True
+            _recover_lost_lock(job_id)
+        else:
+            Job.objects.filter(pk=job_id).update(
+                status=Job.Status.FAILED, message=str(exc), finished_at=timezone.now()
+            )
         raise
     finally:
         if not lock_lost:

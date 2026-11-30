@@ -77,6 +77,64 @@ def test_lost_lock_fails_job_and_frees_idempotency_key(access, monkeypatch):
     assert retry.status == "queued"
 
 
+@pytest.mark.parametrize(
+    "checkpoint", ["progress", "check_cancelled", "success", "body_query"]
+)
+def test_server_terminated_session_recovers_job(checkpoint, job_factory):
+    with other_connection() as observer:
+
+        def body(execution):
+            execution.progress(25, "before termination")
+            assert holders(observer, execution.job.pk) == {execution.backend_pid}
+            with observer.cursor() as cursor:
+                cursor.execute(
+                    "SELECT pg_terminate_backend(%s, %s)",
+                    [execution.backend_pid, 5000],
+                )
+                assert cursor.fetchone() == (True,)
+            if checkpoint == "progress":
+                execution.progress(50, "must not be written")
+            elif checkpoint == "check_cancelled":
+                execution.check_cancelled()
+            elif checkpoint == "body_query":
+                models.Job.objects.count()
+
+        task = make_task(body)
+        job = job_factory(kind=task.name)
+        result = task.apply(args=(job.pk,), throw=False)
+        assert result.failed()
+        assert isinstance(result.result, services.JobLockLost)
+        assert holders(observer, job.pk) == set()
+    job.refresh_from_db()
+    assert (job.status, job.progress, job.message) == ("failed", 25, LOCK_LOST_MESSAGE)
+    assert job.finished_at is not None
+
+
+def test_body_lock_lost_error_on_live_session_releases_lock(job_factory):
+    job = job_factory(kind="jobs.noop")
+    original = services.JobLockLost("synthetic body lock error")
+    with other_connection() as observer:
+        try:
+            with pytest.raises(services.JobLockLost) as error:
+                with services.job_context(job.pk) as execution:
+                    execution.progress(25, "before body error")
+                    owner = connection.connection
+                    assert holders(observer, job.pk) == {execution.backend_pid}
+                    raise original
+            assert error.value is original
+            assert connection.connection is owner
+            assert holders(observer, job.pk) == set()
+            job.refresh_from_db()
+            assert (job.status, job.progress, job.message) == (
+                "failed",
+                25,
+                "synthetic body lock error",
+            )
+            assert job.finished_at is not None
+        finally:
+            connection.close()
+
+
 def test_lost_lock_leaves_redelivery_holder_untouched(stale_job):
     job = stale_job(progress=30, message="redelivery")
     with other_connection() as redelivery:
@@ -89,6 +147,7 @@ def test_lost_lock_leaves_redelivery_holder_untouched(stale_job):
                 execution.check_cancelled()
         assert models.Job.objects.values().get(pk=job.pk) == before
         assert holders(redelivery, job.pk)
+    job.refresh_from_db()
     assert job.status == "running"
 
 
@@ -240,6 +299,7 @@ def test_sweep_update_failure_unlocks_and_continues(stale_job, monkeypatch, capl
 def test_sweep_rechecks_started_at_after_taking_lock(stale_job):
     job = stale_job()
     refreshed = []
+    acquired = []
     with other_connection() as redelivery:
 
         def refresh_before_lock(execute, sql, params, many, context):
@@ -252,11 +312,17 @@ def test_sweep_rechecks_started_at_after_taking_lock(stale_job):
                     )
                 redelivery.close()
                 refreshed.append(True)
-            return execute(sql, params, many, context)
+            result = execute(sql, params, many, context)
+            if "pg_try_advisory_lock(" in sql:
+                cursor = context["cursor"]
+                acquired.append(cursor.fetchone()[0])
+                cursor.scroll(0, mode="absolute")
+            return result
 
         with connection.execute_wrapper(refresh_before_lock):
             assert services.sweep_stale_jobs() == 0
         assert refreshed
+        assert acquired == [True]
     job.refresh_from_db()
     assert job.status == "running"
     assert job.finished_at is None
