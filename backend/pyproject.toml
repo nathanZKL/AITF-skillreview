@@ -16,6 +16,7 @@ dependencies = [
 dev = ["pytest>=8,<10", "pytest-django>=4.11,<5", "ruff>=0.11,<1"]
 
 [tool.pytest.ini_options]
+addopts = "--import-mode=importlib"
 pythonpath = ["."]
 testpaths = ["aitf/tests", "modules"]
 
