@@ -17,6 +17,14 @@ def test_changed_fields_keeps_changed_added_and_removed_keys_without_mutation():
     )
     assert before["same"] == after["same"] == 1
     assert services.changed_fields({}, {}) == ({}, {})
+    assert services.changed_fields({"value": 1}, {"value": 1.0}) == (
+        {"value": 1},
+        {"value": 1.0},
+    )
+    assert services.changed_fields({"value": 1}, {"value": True}) == (
+        {"value": 1},
+        {"value": True},
+    )
 
 
 def test_record_change_persists_one_snapshot(access):
@@ -65,6 +73,20 @@ def test_record_change_rolls_back_with_owner_transaction(access):
     assert models.ChangeEvent.objects.count() == 0
 
 
+def test_record_change_and_emit_require_owner_transaction(access, monkeypatch):
+    from django.db import transaction as db_transaction
+
+    monkeypatch.setattr(
+        db_transaction,
+        "get_connection",
+        lambda: type("Connection", (), {"in_atomic_block": False})(),
+    )
+    with pytest.raises(RuntimeError):
+        services.record_change(None, "settings", "1", access["cs"].pk, "update", {}, {})
+    with pytest.raises(RuntimeError):
+        services.emit("changed", access["cs"].pk, {})
+
+
 def test_events_after_filters_orders_and_limits(access):
     old = services.emit("changed", access["cs"].pk, {"version": 1})
     first = services.emit("changed", access["me"].pk, {"version": 2})
@@ -83,6 +105,12 @@ def test_events_after_filters_orders_and_limits(access):
         {"version": 2},
     )
     assert first.created_at is not None
+
+
+def test_events_after_caps_large_limits(access):
+    for index in range(1001):
+        services.emit("large", access["cs"].pk, {"index": index})
+    assert len(services.events_after("large", 0, limit=100_000)) == 1000
 
 
 @pytest.mark.parametrize(

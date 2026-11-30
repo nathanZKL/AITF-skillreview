@@ -2,7 +2,16 @@
 
 import json
 
+from django.db import transaction
+
 from .models import ChangeEvent, Event
+
+MAX_EVENTS = 1000
+
+
+def _in_transaction():
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("History writes require the owner's transaction.")
 
 
 def _json_dict(value):
@@ -27,11 +36,12 @@ def changed_fields(before, after):
     """Return (before, after) dicts with unchanged keys omitted, preserving absence."""
     _json_dict(before)
     _json_dict(after)
-    missing = object()
     keys = {
         key
         for key in before.keys() | after.keys()
-        if before.get(key, missing) != after.get(key, missing)
+        if (key in before) != (key in after)
+        or json.dumps(before.get(key), sort_keys=True, allow_nan=False)
+        != json.dumps(after.get(key), sort_keys=True, allow_nan=False)
     }
     return (
         {key: value for key, value in before.items() if key in keys},
@@ -42,6 +52,7 @@ def changed_fields(before, after):
 def record_change(
     actor, item_type, item_id, department_id, action, before, after, note=""
 ):
+    _in_transaction()
     _json_dict(before)
     _json_dict(after)
     return ChangeEvent.objects.create(
@@ -57,6 +68,7 @@ def record_change(
 
 
 def emit(event_type, department_id, payload):
+    _in_transaction()
     _json_dict(payload)
     return Event.objects.create(
         type=event_type, department_id=department_id, payload=payload
@@ -66,4 +78,6 @@ def emit(event_type, department_id, payload):
 def events_after(event_type, after_id, limit=100):
     if type(after_id) is not int or after_id < 0 or type(limit) is not int or limit < 0:
         raise ValueError("Event cursor and limit must be non-negative integers.")
-    return Event.objects.filter(type=event_type, id__gt=after_id).order_by("id")[:limit]
+    return Event.objects.filter(type=event_type, id__gt=after_id).order_by("id")[
+        : min(limit, MAX_EVENTS)
+    ]

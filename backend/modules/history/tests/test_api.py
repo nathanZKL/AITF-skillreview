@@ -133,7 +133,7 @@ def test_invalid_filters_return_structured_errors(client, access, params):
 
 
 def test_signed_out_and_unassigned_users_cannot_read_history(client, access, history):
-    assert client.get("/api/v2/history").status_code in (401, 403)
+    assert client.get("/api/v2/history").status_code == 401
     user = access["faculty"]
     user.is_active = False
     user.save()

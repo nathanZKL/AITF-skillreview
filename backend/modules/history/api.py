@@ -9,6 +9,11 @@ from modules.identity.services import scope
 from .models import ChangeEvent
 
 
+class HistorySessionAuthentication(SessionAuthentication):
+    def authenticate_header(self, request):
+        return "Session"
+
+
 class ChangeEventSerializer(serializers.ModelSerializer):
     class Meta:
         model = ChangeEvent
@@ -50,7 +55,7 @@ class HistoryPagination(PageNumberPagination):
 
 
 class HistoryView(ListAPIView):
-    authentication_classes = [SessionAuthentication]
+    authentication_classes = [HistorySessionAuthentication]
     permission_classes = [IsAuthenticated]
     serializer_class = ChangeEventSerializer
     pagination_class = HistoryPagination
