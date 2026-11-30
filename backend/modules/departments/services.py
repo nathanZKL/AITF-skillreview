@@ -4,7 +4,9 @@ import yaml
 from django.core.exceptions import ValidationError
 from django.db import transaction
 
-from .models import DepartmentSettings, Unit
+from modules.history.services import VersionConflict, changed_fields, record_change
+
+from .models import DepartmentSettings, Unit, validate_weights
 
 
 def load_config(config_dir: Path) -> None:
@@ -96,3 +98,55 @@ def get_settings(department_id) -> dict:
         "sources": settings.sources,
         "version": settings.version,
     }
+
+
+def _settings_dict(settings) -> dict:
+    return {
+        "department": settings.department_id,
+        "weights": settings.weights,
+        "thresholds": settings.thresholds,
+        "sources": settings.sources,
+        "version": settings.version,
+    }
+
+
+def update_settings(department_id, expected_version, changes, actor, note="") -> dict:
+    with transaction.atomic():
+        settings = DepartmentSettings.objects.select_for_update(of=("self",)).get(
+            department_id=department_id,
+            department__kind=Unit.Kind.DEPARTMENT,
+            department__active=True,
+        )
+        old = _settings_dict(settings)
+        if settings.version != expected_version:
+            raise VersionConflict(old)
+        fields = {"weights", "thresholds", "sources"}
+        if unknown := changes.keys() - fields:
+            raise ValidationError(
+                {key: ["Unknown setting."] for key in sorted(unknown)}
+            )
+        for field in ("thresholds", "sources"):
+            if field in changes and not isinstance(changes[field], dict):
+                raise ValidationError({field: [f"{field} must be an object."]})
+        if "weights" in changes:
+            try:
+                validate_weights(changes["weights"])
+            except ValidationError as exc:
+                raise ValidationError({"weights": exc.messages}) from exc
+        for field, value in changes.items():
+            setattr(settings, field, value)
+        settings.version += 1
+        settings.save()
+        new = _settings_dict(settings)
+        before, after = changed_fields(old, new)
+        record_change(
+            actor,
+            "department_settings",
+            str(department_id),
+            department_id,
+            "update",
+            before,
+            after,
+            note,
+        )
+        return new

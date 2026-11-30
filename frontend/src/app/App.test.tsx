@@ -17,6 +17,15 @@ const json = (body: unknown, status = 200) =>
     headers: { "Content-Type": "application/json" },
   });
 
+const settings = () =>
+  json({
+    department: 1,
+    weights: { demand: 0.4, growth: 0.2, gap: 0.3, expert: 0.1 },
+    thresholds: {},
+    sources: {},
+    version: 1,
+  });
+
 const signedOut = () => json({ error: { code: "not_authenticated", message: "Sign in." } }, 401);
 
 type Handler = (url: string, init?: RequestInit) => Response;
@@ -102,7 +111,10 @@ describe("App routing and sign-in", () => {
   });
 
   test("signed-in user on /settings sees the Settings heading", async () => {
-    stubApi({ "/api/v2/auth/me": () => json(me) });
+    stubApi({
+      "/api/v2/auth/me": () => json(me),
+      "/api/v2/departments/1/settings": settings,
+    });
 
     renderAt("/settings");
 
@@ -116,6 +128,7 @@ describe("App routing and sign-in", () => {
     stubApi({
       "/api/v2/auth/me": () =>
         ++calls === 1 ? new Response("<html>down</html>", { status: 503 }) : json(me),
+      "/api/v2/departments/1/settings": settings,
     });
     renderAt("/settings");
 
