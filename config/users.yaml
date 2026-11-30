@@ -1,1 +1,17 @@
-# Placeholder; the identity module will define and validate this file.
+users:
+  - username: admin
+    name: Development Admin
+    role: admin
+    departments: []
+  - username: faculty-cs
+    name: Development CS Faculty
+    role: faculty
+    departments: [CS]
+  - username: faculty-me
+    name: Development ME Faculty
+    role: faculty
+    departments: [ME]
+  - username: faculty-multi
+    name: Development Multi Faculty
+    role: faculty
+    departments: [CS, ME]
