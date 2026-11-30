@@ -2,6 +2,7 @@
 
 Keys allow 512 characters total and 255 per component. Filesystem roots must be
 server-controlled; validation cannot prevent concurrent local filesystem edits.
+Callers must not call put() or delete() inside their own transaction.
 """
 
 import hashlib
@@ -55,7 +56,7 @@ def _save(key, content, content_type):
             raise ValueError("The storage backend must support overwriting keys")
 
 
-@transaction.atomic
+@transaction.atomic(durable=True)
 def put(key: str, content: bytes, content_type: str) -> StoredFile:
     _validate_key(key)
     if (
@@ -74,9 +75,14 @@ def put(key: str, content: bytes, content_type: str) -> StoredFile:
     stored, created = StoredFile.objects.select_for_update().get_or_create(
         key=key, defaults=metadata
     )
-    if not created and stored.sha256 == metadata["sha256"]:
+    if (
+        not created
+        and stored.sha256 == metadata["sha256"]
+        and default_storage.exists(key)
+        and default_storage.size(key) == stored.size
+    ):
         return stored
-    # shortcut: SQL rollback cannot undo blobs; add recovery before multi-step writes.
+    # shortcut: SQL commit failure cannot undo blobs; add recovery before production.
     _save(key, content, content_type)
     if not created:
         for field, value in metadata.items():
@@ -98,10 +104,10 @@ def url(key: str, expires=300) -> str:
     return default_storage.url(key, expire=expires)
 
 
-@transaction.atomic
+@transaction.atomic(durable=True)
 def delete(key: str):
     _validate_key(key)
     stored = StoredFile.objects.select_for_update().filter(key=key).first()
-    default_storage.delete(key)
     if stored is not None:
         stored.delete()
+    transaction.on_commit(lambda: default_storage.delete(key))

@@ -6,10 +6,11 @@ import pytest
 from django.apps import apps
 from django.core.files.storage import storages
 from django.core.management import call_command
+from django.db import DatabaseError, connection, transaction
 
 from modules.files import services
 
-pytestmark = pytest.mark.django_db
+pytestmark = pytest.mark.django_db(transaction=True)
 
 
 @pytest.fixture(autouse=True)
@@ -140,7 +141,7 @@ def test_failed_replacement_preserves_content_and_metadata(monkeypatch):
     assert first.content_type == "text/plain"
 
 
-def test_failed_delete_preserves_metadata(monkeypatch):
+def test_failed_blob_delete_leaves_only_an_orphan(monkeypatch):
     stored = services.put("test.bin", b"original", "text/plain")
 
     def fail(*args, **kwargs):
@@ -149,7 +150,7 @@ def test_failed_delete_preserves_metadata(monkeypatch):
     monkeypatch.setattr(storages["default"], "delete", fail)
     with pytest.raises(OSError, match="synthetic storage failure"):
         services.delete(stored.key)
-    stored.refresh_from_db()
+    assert not type(stored).objects.filter(pk=stored.pk).exists()
     assert services.open(stored.key) == b"original"
 
 
@@ -223,3 +224,49 @@ def test_accepts_component_length_boundary():
     services.put(key, b"test", "text/plain")
     assert services.open(key) == b"test"
     services.delete(key)
+
+
+@pytest.mark.parametrize("operation", ["put", "delete"])
+def test_mutations_reject_caller_transactions(operation):
+    stored = services.put("original.bin", b"old", "text/plain")
+    with pytest.raises(RuntimeError, match="durable"):
+        with transaction.atomic():
+            if operation == "put":
+                services.put(stored.key, b"replacement", "text/plain")
+            else:
+                services.delete(stored.key)
+    stored.refresh_from_db()
+    assert stored.size == 3
+    assert stored.sha256 == hashlib.sha256(b"old").hexdigest()
+    assert services.open(stored.key) == b"old"
+
+
+def test_failed_delete_commit_preserves_row_and_blob(monkeypatch):
+    stored = services.put("original.bin", b"old", "text/plain")
+
+    def fail():
+        raise DatabaseError("synthetic commit failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(connection, "commit", fail)
+        with pytest.raises(DatabaseError, match="synthetic commit failure"):
+            services.delete(stored.key)
+    stored.refresh_from_db()
+    assert services.open(stored.key) == b"old"
+
+
+@pytest.mark.parametrize("damaged_content", [None, b"x"])
+def test_same_content_put_repairs_missing_or_wrong_size_blob(
+    local_storage, damaged_content
+):
+    stored = services.put("original.bin", b"old", "text/plain")
+    path = local_storage / stored.key
+    if damaged_content is None:
+        path.unlink()
+    else:
+        path.write_bytes(damaged_content)
+    repaired = services.put(stored.key, b"old", "text/plain")
+    assert repaired.pk == stored.pk
+    assert repaired.size == 3
+    assert repaired.sha256 == hashlib.sha256(b"old").hexdigest()
+    assert services.open(stored.key) == b"old"
