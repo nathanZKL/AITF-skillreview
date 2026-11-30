@@ -1,0 +1,26 @@
+[project]
+name = "aitf"
+version = "0.1.0"
+description = "AITF modular Django backend"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "Django>=5.2,<5.3",
+    "djangorestframework>=3.16,<4",
+    "celery[redis]>=5.5,<6",
+    "psycopg[binary]>=3.2,<4",
+    "django-storages[s3]>=1.14,<2",
+    "PyYAML>=6,<7",
+]
+
+[dependency-groups]
+dev = ["pytest>=8,<10", "pytest-django>=4.11,<5", "ruff>=0.11,<1"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["aitf/tests", "modules"]
+
+[tool.ruff]
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]

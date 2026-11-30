@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local Django artifacts
+backend/staticfiles/
+backend/media/
