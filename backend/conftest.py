@@ -13,3 +13,15 @@ django.setup()
 def require_postgresql():
     if connection.vendor != "postgresql":
         pytest.fail("The backend test suite requires PostgreSQL, never SQLite")
+
+
+@pytest.fixture(autouse=True)
+def local_file_storage(settings, tmp_path):
+    # Tests never reach MinIO; files tests may override this again.
+    settings.STORAGES = {
+        **settings.STORAGES,
+        "default": {
+            "BACKEND": "django.core.files.storage.FileSystemStorage",
+            "OPTIONS": {"location": str(tmp_path / "store")},
+        },
+    }

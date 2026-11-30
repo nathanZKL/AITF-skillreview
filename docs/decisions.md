@@ -1,0 +1,110 @@
+# Decision records
+
+Each record gives the choice, the reason, the alternatives rejected and its status. Status is one of: **Proposed** (in use, open to change), **Decided**, **Answered** (a question the team settled) or **Team to confirm**. A later record replaces an earlier one; it does not edit it.
+
+## 1. Architecture style: modular monolith
+
+- **Status:** Proposed
+- **Choice:** One Django application with one database, split into modules: four stages (`skills`, `specializations`, `content`, `delivery`) and shared modules (`identity`, `departments`, `ingest`, `syllabi`, `history`, `exports`, `jobs`, `ai`, `files`). Each module owns its tables. One stage never edits another stage's items; an upstream change records an event, and the downstream module turns it into a flag for a person.
+- **Reason:** One deploy, one database and simple transactions, which one person can run. Any stage can be split out later if it ever needs to be.
+- **Alternatives rejected:** A service per stage (network calls, several databases and much more to run, with no scaling need). Scripts plus a simple app (no real roles, versions or concurrent editing).
+
+## 2. Tech stack: Django + React, PostgreSQL
+
+- **Status:** Decided
+- **Choice:** React + TypeScript faculty workspace; Django + Django REST Framework API; Django admin for admins; PostgreSQL 16 with pgvector; Docker Compose with web, API, worker, Redis, PostgreSQL and MinIO. The `web` service builds the workspace with Node 22 LTS (`node:22.23.5-alpine3.24`) and serves it with nginx (`nginx:1.30.8-alpine3.24`), which also proxies the API and admin, so the browser sees one origin.
+- **Reason:** Django's users, groups, admin and SSO plugins cover department access and long-term maintenance by university IT. pgvector keeps similarity search in the one database.
+- **Alternatives rejected:** FastAPI with SQLAlchemy (sign-in, admin and permissions built by hand). Full-stack TypeScript with a separate Python worker (two back ends on one database). A low-code tool (weak for rich editing, versions and fine-grained roles). A separate vector database (more to run for little data).
+
+## 3. Job runner: Celery + Redis
+
+- **Status:** Decided
+- **Choice:** Every slow job (data runs, AI drafting, video rendering, exports) runs in a Celery worker with Redis as the broker. The `jobs` module keeps one row per job with progress, a cancel flag and an idempotency key. Tasks are published only after the row commits, run with `acks_late` and `task_reject_on_worker_lost`, and hold a PostgreSQL advisory lock on the job id so a redelivered message never runs the body twice at once. A job never runs inside a web request.
+- **Reason:** A well-known, documented runner that handles long jobs, retries and many workers.
+- **Alternatives rejected:** A PostgreSQL-backed queue such as Procrastinate (no extra server, but less common, which matters for handover). System cron (no progress, cancel or visibility in the app).
+
+## 4. Hosting: one university server, cloud-capable
+
+- **Status:** Answered
+- **Choice:** One university server running the Docker Compose stack. Everything is in containers, so the stack can move to a cloud machine later.
+- **Reason:** Under 50 users and under 10 at once need one machine. No approval is needed during development.
+- **Alternatives rejected:** Cloud hosting from the start (no budget during development).
+
+## 5. API v2 replaces the v1 gap API
+
+- **Status:** Proposed
+- **Choice:** A new API under `/api/v2`, scoped by department. It keeps v1's conventions: JSON; paged lists (`?page=`, 50 per page by default); errors shaped `{"error": {"code", "message", "details"}}`; writes send the `version` the user last saw, and a stale version gets 409 with the current item; 403 outside the user's departments and 404 for another department's item on a detail route.
+- **Reason:** Version checks stop two reviewers overwriting each other silently, and the conventions already work.
+- **Alternatives rejected:** Extending the v1 gap endpoints (built for one stage and one department).
+
+## 6. Priority score formula and weights
+
+- **Status:** Team to confirm
+- **Choice:** Four parts (demand, growth, gap, expert), with weights set per department in its settings. The weights are numbers from 0 to 1 that sum to 1.0. The defaults (demand 0.4, growth 0.2, gap 0.3, expert 0.1) are placeholders. Growth keeps the earlier pipeline's two-window method and shows a confidence label beside the score.
+- **Reason:** Each department tunes what matters to it, and every settings change goes into the change log.
+- **Alternatives rejected:** A six-part score with a statistical trend test (harder to explain to faculty).
+
+## 7. AI connector and data allowlist
+
+- **Status:** Decided
+- **Choice:** Only the `ai` module calls a model. `config/ai.yaml` names a provider, model and base URL for each stage (skills, specializations, content, video), and only hosts in its `allowed_hosts` list are accepted. Qwen3 8B through Ollama is the development model. Internal models only: no outside AI services. The connector itself, with an allowlist of the fields that may be sent and a log of what was sent, comes with Stage 3. Delivery uses rules only. An API key, when one is needed, comes from an environment variable named in the file, never from the file itself.
+- **Reason:** The model is set and swapped in one place, and nothing leaves the university.
+- **Alternatives rejected:** Calling a vendor from each stage. Outside AI services.
+
+## 8. Versioning and approval locking
+
+- **Status:** Proposed
+- **Choice:** Every editable item has an integer `version`. The owning module's service locks its row, compares the version, applies the change, bumps the version and records the change in `history` in the same transaction. Approved content versions are read-only, and an edit makes a new version. Runs are immutable snapshots.
+- **Reason:** No silent overwrites, and every number and draft can be traced to its inputs.
+- **Alternatives rejected:** Last write wins. Editing approved content in place.
+
+## 9. File storage: S3-compatible storage behind one module
+
+- **Status:** Decided
+- **Choice:** MinIO in Compose (S3 in the cloud later), reached only through `files.services` (`put`, `open`, `url`, `delete`). Tests use the local file system. On every API start, the files module creates the configured bucket if it is missing; it waits briefly while the store starts, then fails start-up with a clear error. It writes no rows.
+- **Rule:** `put` and `delete` run in their own durable transaction. No module may call them inside its own `transaction.atomic`, and `ATOMIC_REQUESTS` stays off. Store the file first, then write the module's own row.
+- **Known limits, accepted for now:** a failed commit right after a replacement write can leave new bytes under the old row; external corruption that keeps the same size is not detected; a concurrent `put` during the commit window of a `delete` can lose its blob. Before production: versioned blob names, or a checksum check on the no-op path.
+- **Reason:** Files move between a server and the cloud by configuration alone.
+- **Alternatives rejected:** A local folder (does not move to the cloud). Files in the database (bloats backups).
+
+## 10. Departments as a unit tree
+
+- **Status:** Decided
+- **Choice:** `departments.Unit` stores units with a kind (campus, college, department) and a parent. The default tree is CU Denver, then CEDC, then five departments (CS, ME, EE, Civil, BioE). Every department-owned item points at a department unit. The tree comes from `config/departments.yaml` and is read-only in the app. A unit removed from the file becomes inactive, never deleted. The project uses only the word "department".
+- **Reason:** The number of departments can change, and the tree leaves room for a campus-wide version.
+- **Alternatives rejected:** A flat department list (no room to grow). Editing departments in the app (config is the single source).
+
+## 11. Session sign-in with CSRF
+
+- **Status:** Decided
+- **Choice:** Django sessions with CSRF protection. The workspace is served from the same origin as the API through nginx, and it calls `GET /api/v2/auth/csrf` before its first write. The login view enforces CSRF explicitly, because DRF does not check it for anonymous requests. Users come from `config/users.yaml` during development; CU Denver SSO later plugs into the same `identity` module. Roles are the groups Faculty and Admin. Every list and action is filtered by the user's departments; admins see all.
+- **Reason:** Cookies that scripts cannot read, built-in CSRF protection, and Django's sign-in and admin with no extra service.
+- **Alternatives rejected:** Tokens stored in the browser (readable by scripts). JWT (revocation and refresh built by hand).
+- **Follow-up:** DRF's plain session authentication answers 403 to a signed-out request, while `/auth/me` answers 401. Several modules each define a small subclass to answer 401. Later, set one project default in `DEFAULT_AUTHENTICATION_CLASSES` and remove the copies.
+
+## 12. Module boundary rule
+
+- **Status:** Decided
+- **Choice:** Code in `modules/<a>/` may import from `modules/<b>/` only `modules.<b>.services` (and `modules.<b>.models` only for a foreign-key target in `models.py`). A test walks every Python file and fails on any other cross-module import. `history` receives plain dictionaries and never reads another module's tables.
+- **Reason:** Keeps the modules from blurring together, so a stage can be split out later.
+- **Alternatives rejected:** Convention only (boundaries erode without a check). Separate packages per module (more tooling for one developer).
+
+## 13. uv for Python
+
+- **Status:** Decided
+- **Choice:** uv manages Python 3.12, the dependencies and the lock file (`backend/uv.lock`), locally, in CI and in the image.
+- **Reason:** One fast tool that installs the right Python and reproduces the same versions everywhere.
+- **Alternatives rejected:** pip with requirements files (no lock of the full tree). Poetry (slower, and it does not install Python).
+
+## 14. Login throttle behind the project's proxy
+
+- **Status:** Decided
+- **Choice:** Login is limited per client address (100 a minute) and per username (5 a minute). The `web` nginx is the only proxy in front of the API. It replaces `X-Forwarded-For` with the address it saw, and the API trusts exactly one proxy (`NUM_PROXIES = 1`), so each client has its own budget. The throttle counts in the Django cache, on its own Redis database (DB 1), apart from the Celery broker (DB 0). Tests use an in-memory cache.
+- **Reason:** Without this, every client behind nginx shares one address budget, and throttle keys mix with broker data.
+- **Known limit:** port 8000 is published on localhost for development and bypasses nginx, so a local caller there can choose its forwarded address. The per-username limit still applies. Do not publish port 8000 on a shared host.
+- **If a load balancer or TLS terminator is added in front of nginx:** configure nginx's real-IP module (`set_real_ip_from`, `real_ip_header`) for it, so `$remote_addr` stays the client's address. Do not raise `NUM_PROXIES` instead.
+- **Alternatives rejected:** Keying on the connection address (the proxy's, so all clients share it). Trusting the left-most forwarded address (clients can forge it).
+
+## Follow-ups
+
+- **Job stuck after a lost lock:** if a worker loses its database connection during a job, the advisory lock goes with it and the row stays `running`. The failure is acknowledged, so nothing redelivers it, and the job and its idempotency key stay blocked until someone acts. Before the first long Stage 1 job: on a lost lock, try the lock again on the new connection and, if it is free, mark the job failed and release it; or add a sweeper for stale running jobs.
