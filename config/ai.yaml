@@ -1,1 +1,23 @@
-# Placeholder; the ai module will define and validate this file.
+# Only hosts approved for internal models belong in this list (no wildcards).
+allowed_hosts:
+  - ollama
+  - localhost
+
+# Optional api_key_env names an environment variable; never put an API key here.
+stages:
+  skills:
+    provider: ollama
+    model: qwen3:8b
+    base_url: http://ollama:11434
+  specializations:
+    provider: ollama
+    model: qwen3:8b
+    base_url: http://ollama:11434
+  content:
+    provider: ollama
+    model: qwen3:8b
+    base_url: http://ollama:11434
+  video:
+    provider: ollama
+    model: qwen3:8b
+    base_url: http://ollama:11434
