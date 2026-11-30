@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 import yaml
-from django.core.management import call_command
+from django.apps import apps
+from django.core.management import call_command, get_commands
 from django.core.management.base import CommandError
 
 from modules.ai import services
@@ -196,7 +197,12 @@ def test_invalid_reload_keeps_valid_cache(tmp_path, config):
     assert services.stage_model("content")["model"] == "synthetic-model"
 
 
-def test_management_command_stops_on_invalid_ai_config(settings, tmp_path, config):
+def test_management_command_stops_on_invalid_ai_config(
+    monkeypatch, settings, tmp_path, config
+):
+    get_commands()
+    ai_app = apps.get_app_config("ai")
+    monkeypatch.setattr(apps, "get_app_configs", lambda: [ai_app])
     settings.AITF_CONFIG_DIR = tmp_path
     config["stages"]["content"]["base_url"] = "https://external.invalid"
     write_config(tmp_path, config)
