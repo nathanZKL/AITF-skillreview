@@ -128,6 +128,12 @@ def test_held_lock_skips_delivery_then_release_allows_it(redelivered, job_factor
         job.refresh_from_db()
         assert job.status == "queued"
         assert lock_holders(job.pk) == {other_pid}
+        with other.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_advisory_unlock(%s, %s)",
+                [services.JOBS_LOCK_NS, job.pk],
+            )
+            assert cursor.fetchone() == (True,)
     task.apply(args=(job.pk,), throw=True)
     assert calls == [job.pk]
     job.refresh_from_db()
@@ -266,6 +272,12 @@ def test_delivery_recovers_running_job_after_previous_session_disappeared(job_fa
             assert cursor.fetchone() == (True,)
         task.apply(args=(job.pk,), throw=True)
         assert calls == []
+        with previous_worker.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_advisory_unlock(%s, %s)",
+                [services.JOBS_LOCK_NS, job.pk],
+            )
+            assert cursor.fetchone() == (True,)
     task.apply(args=(job.pk,), throw=True)
     assert calls == [job.pk]
     job.refresh_from_db()
@@ -300,11 +312,11 @@ def test_connection_loss_stops_execution_without_final_status(checkpoint, job_fa
     assert calls == (["body returned"] if checkpoint == "success" else [])
     job.refresh_from_db()
     assert (job.status, job.progress, job.message) == (
-        "running",
+        "failed",
         25,
-        "before connection loss",
+        "Job lost its database lock; it can be re-run.",
     )
-    assert job.finished_at is None
+    assert job.finished_at is not None
     assert lock_holders(job.pk) == set()
 
 

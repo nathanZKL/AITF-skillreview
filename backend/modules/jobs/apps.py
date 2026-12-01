@@ -9,4 +9,11 @@ class JobsConfig(AppConfig):
     label = "jobs"
 
     def ready(self):
+        from celery.signals import worker_ready
+
+        from .signals import sweep_on_worker_ready
+
         import_module("modules.jobs.tasks")
+        worker_ready.connect(
+            sweep_on_worker_ready, dispatch_uid="jobs.sweep_on_worker_ready"
+        )
