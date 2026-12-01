@@ -5,6 +5,7 @@ import math
 import os
 import re
 import time
+from http.client import HTTPException
 from pathlib import Path
 from string import Formatter
 from urllib.error import HTTPError
@@ -91,9 +92,16 @@ def load_config(config_dir: Path) -> None:
             )
         except (OSError, UnicodeError, yaml.YAMLError):
             raise ValueError(f"ai prompt {purpose}: missing or invalid YAML") from None
+        if not isinstance(prompt, dict) or set(prompt) - {
+            "instructions",
+            "json_schema",
+        }:
+            raise ValueError(
+                f"ai prompt {purpose}: unsupported fields; "
+                "use instructions and json_schema"
+            )
         if (
-            not isinstance(prompt, dict)
-            or not isinstance(prompt.get("instructions"), str)
+            not isinstance(prompt.get("instructions"), str)
             or not prompt["instructions"].strip()
         ):
             raise ValueError(f"ai prompt {purpose}: instructions must be a string")
@@ -324,7 +332,15 @@ def _call(entry, stage, purpose, fields, endpoint, payload, parse):
             raise
         result = parse(json.loads(call.response))
         call.status = AICall.Status.OK
-    except (AIError, OSError, ValueError, TypeError, KeyError) as error:
+    except (
+        AIError,
+        OSError,
+        HTTPException,
+        ValueError,
+        TypeError,
+        KeyError,
+        RecursionError,
+    ) as error:
         call.status = AICall.Status.ERROR
         call.error = str(error) or type(error).__name__
     call.duration_ms = max(0, int((time.monotonic() - started) * 1000))

@@ -259,7 +259,8 @@ def test_refuses_uncommitted_log_inside_transaction(configured):
 
 
 @pytest.mark.parametrize(
-    "failure", ["json", "content_json", "http", "timeout", "shape"]
+    "failure",
+    ["json", "content_json", "http", "timeout", "shape", "truncated", "nested_json"],
 )
 def test_failures_finalize_error_log(configured, failure):
     fake, *_ = configured
@@ -273,6 +274,10 @@ def test_failures_finalize_error_log(configured, failure):
         fake.status = 500
     elif failure == "timeout":
         fake.delay = 1.2
+    elif failure == "truncated":
+        fake.headers = {"Content-Length": "1000000"}
+    elif failure == "nested_json":
+        fake.reply = b"[" * 10000 + b"0" + b"]" * 10000
     else:
         fake.reply = {"message": {"content": None}}
     with pytest.raises(services.AIError) as error:

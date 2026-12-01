@@ -299,6 +299,7 @@ def test_rejects_invalid_purpose_allowlist(tmp_path, config, allowlist):
         {"instructions": "Read {passage:>20}"},
         {"instructions": "Read {"},
         {"instructions": "Read {passage}", "json_schema": []},
+        {"instructions": "Read {passage}", "json_shema": {"type": "object"}},
     ],
 )
 def test_rejects_invalid_prompt(tmp_path, config, prompt):
