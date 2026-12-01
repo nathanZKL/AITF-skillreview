@@ -20,7 +20,7 @@ from modules.syllabi import services
 
 TEXT = (
     "Course Description\nMECH4035, MECH-4035 and MECH 4035; CSCI 1234.\n"
-    "Learning Outcomes\nFall 2025 FA25 SP26 Spring25 F'19\n"
+    "Learning Outcomes\nFall 2025 FA25 SP26 Spring2025 F'19\n"
     + "Students practice analytical reasoning and engineering design. "
     * 6
 )
@@ -169,7 +169,7 @@ def test_classifies_unreadable_empty_and_unsupported_files(name, payload, kind, 
         ("Fall 2025", "2025-fall"),
         ("FA25", "2025-fall"),
         ("SP26", "2026-spring"),
-        ("Spring25", "2025-spring"),
+        ("Spring2025", "2025-spring"),
         ("F'19", "2019-fall"),
     ],
 )
@@ -474,3 +474,87 @@ def test_short_version_requires_strictly_less_than_forty_percent():
         )
         == []
     )
+
+
+def test_pdf_unmapped_glyph_does_not_discard_readable_text():
+    readable = "Readable syllabus content. " * 20
+    result = services.extract("unmapped.pdf", pdf_bytes("\x01" + readable))
+    assert result.status == "ok", result.message
+    assert readable.strip() in result.text
+
+
+def course_whitespace_parser(kind, content):
+    return "CSCI" + " " * 50_000, None, False
+
+
+def test_course_whitespace_does_not_stall_quality_checks(monkeypatch):
+    monkeypatch.setattr(services, "_parse_document", course_whitespace_parser)
+    started = time.monotonic()
+    result = services.extract("whitespace.docx", b"payload", timeout=1)
+    assert result.status == "ok", result.message
+    assert time.monotonic() - started < 2
+    assert result.course_codes == []
+
+
+def test_short_version_keep_is_still_compared_for_near_duplicates():
+    text = " ".join(f"word{i}" for i in range(100))
+    items = [
+        ("A", extraction(text, codes=["MECH 4035"])),
+        ("B", extraction(text + " extra", codes=["MECH 4035"])),
+        ("S", extraction("brief", codes=["MECH 4035"])),
+    ]
+    assert services.group_duplicates(items) == [
+        services.DuplicateGroup("near", ["A", "B"], "B"),
+        services.DuplicateGroup("short_version", ["B", "S"], "B"),
+    ]
+
+
+def test_exact_duplicate_keep_is_still_compared_for_near_duplicates():
+    text = " ".join(f"word{i}" for i in range(100))
+    first = extraction(text)
+    items = [("A", first), ("copy", first), ("B", extraction(text + " extra"))]
+    assert services.group_duplicates(items) == [
+        services.DuplicateGroup("exact", ["A", "copy"], "A"),
+        services.DuplicateGroup("near", ["A", "B"], "B"),
+    ]
+
+
+def test_short_first_does_not_merge_unrelated_long_documents():
+    text = " ".join(f"alpha{i:03d}" for i in range(100))
+    unrelated = " ".join(f"omega{i:03d}" for i in range(100))
+    items = [
+        ("S", extraction("brief", codes=["MECH 4035"])),
+        ("A", extraction(text, codes=["MECH 4035"])),
+        ("unrelated", extraction(unrelated, codes=["MECH 4035"])),
+    ]
+    assert services.group_duplicates(items) == [
+        services.DuplicateGroup("short_version", ["S", "A"], "A"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Scores that fall 10 points below",
+        "The spring 25 assessment is complete",
+        "FA 25 SP 26 F' 19",
+        "fa25 sp26 f'19",
+        "Fall25 Spring25",
+    ],
+)
+def test_prose_and_nonstandard_term_forms_do_not_create_terms(text):
+    result = services.extract("prose.odt", odt_bytes(text=text))
+    assert result.terms == []
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("fall 2025", "2025-fall"),
+        ("SPRING 2026", "2026-spring"),
+        ("Spring2025", "2025-spring"),
+    ],
+)
+def test_full_season_names_accept_only_four_digit_years(text, expected):
+    result = services.extract("term.odt", odt_bytes(text=text))
+    assert result.terms == [expected]

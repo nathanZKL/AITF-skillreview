@@ -66,6 +66,7 @@ class _Text:
 def _parse_pdf(content):
     import pdfplumber
     from pdfminer.pdfdevice import PDFDevice
+    from pdfminer.pdffont import PDFUnicodeNotDefined
     from pdfminer.pdfinterp import PDFPageInterpreter
     from pdfminer.pdfpage import PDFPage
 
@@ -76,7 +77,11 @@ def _parse_pdf(content):
             for part in sequence:
                 if isinstance(part, bytes):
                     for code in state.font.decode(part):
-                        preview.write(state.font.to_unichr(code))
+                        try:
+                            character = state.font.to_unichr(code)
+                        except PDFUnicodeNotDefined:
+                            continue
+                        preview.write(character)
 
     text = _Text()
     pages = None
@@ -199,8 +204,11 @@ def _parse_child(connection, kind, content, parser):
         )
         terms = []
         for match in _TERM.finditer(text):
-            year = int(match[2]) + (2000 if len(match[2]) == 2 else 0)
-            season = "fall" if match[1].lower().startswith("f") else "spring"
+            year = (
+                int(match["year"]) if match["year"] else 2000 + int(match["short_year"])
+            )
+            name = match["season"] or match["abbreviation"]
+            season = "fall" if name.lower().startswith("f") else "spring"
             term = f"{year:04d}-{season}"
             if term not in terms:
                 terms.append(term)
@@ -230,8 +238,11 @@ def _parse_child(connection, kind, content, parser):
         connection.close()
 
 
-_COURSE = re.compile(r"\b(CSCI|CSCY|ELEC|MECH|BIOE|CVEN)\s*-?\s*(\d{4})\b", re.I)
-_TERM = re.compile(r"\b(Fall|Spring|FA|SP|F['’])\s*(\d{4}|\d{2})\b", re.I)
+_COURSE = re.compile(r"\b(CSCI|CSCY|ELEC|MECH|BIOE|CVEN)\s*(?:-\s*)?(\d{4})\b", re.I)
+_TERM = re.compile(
+    r"\b(?:(?P<season>(?i:Fall|Spring))\s*(?P<year>\d{4})"
+    r"|(?P<abbreviation>FA|SP|F['’])(?P<short_year>\d{2}))\b"
+)
 _HEADINGS = (
     r"course\s+description",
     r"learning\s+(?:outcomes|objectives)",
@@ -303,7 +314,7 @@ def extract(filename: str, content: bytes, timeout: float = 60) -> Extraction:
 
 
 def group_duplicates(items: list[tuple[str, Extraction]]) -> list[DuplicateGroup]:
-    """Prefer exact groups, then short versions, then near matches, in input order."""
+    """Compare each group's keep in later passes; anchor short versions on long text."""
     grams = []
     for _, item in items:
         words = re.findall(r"\w+", item.text.lower())
@@ -316,33 +327,49 @@ def group_duplicates(items: list[tuple[str, Extraction]]) -> list[DuplicateGroup
         if not left.text.strip() or not right.text.strip():
             return False
         if kind == "short_version":
-            return bool(set(left.course_codes) & set(right.course_codes)) and (
-                min(len(left.text), len(right.text))
-                < 0.4 * max(len(left.text), len(right.text))
+            return len(right.text) < 0.4 * len(left.text) and bool(
+                set(left.course_codes) & set(right.course_codes)
             )
-        union = grams[a] | grams[b]
-        return bool(union) and len(grams[a] & grams[b]) / len(union) >= 0.8
+        left_count, right_count = len(grams[a]), len(grams[b])
+        if not left_count or min(left_count, right_count) < 0.8 * max(
+            left_count, right_count
+        ):
+            return False
+        common = len(grams[a] & grams[b])
+        return common / (left_count + right_count - common) >= 0.8
 
     remaining = set(range(len(items)))
     groups = []
     for kind in ("exact", "short_version", "near"):
-        for index in range(len(items)):
+        keeps = set()
+        anchors = sorted(
+            remaining,
+            key=lambda i: (-len(items[i][1].text) if kind == "short_version" else 0, i),
+        )
+        for index in anchors:
             if index not in remaining:
                 continue
-            members = [index] + [
-                other
-                for other in sorted(remaining)
-                if other > index and matches(kind, index, other)
-            ]
+            members = sorted(
+                [index]
+                + [
+                    other
+                    for other in remaining
+                    if other != index
+                    and (kind == "short_version" or other > index)
+                    and matches(kind, index, other)
+                ]
+            )
             if len(members) > 1:
                 keep = max(members, key=lambda i: len(items[i][1].text))
                 groups.append(
                     (
-                        index,
+                        members[0],
                         DuplicateGroup(
                             kind, [items[i][0] for i in members], items[keep][0]
                         ),
                     )
                 )
                 remaining.difference_update(members)
+                keeps.add(keep)
+        remaining.update(keeps)
     return [group for _, group in sorted(groups, key=lambda pair: pair[0])]
