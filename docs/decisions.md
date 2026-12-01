@@ -105,6 +105,20 @@ Each record gives the choice, the reason, the alternatives rejected and its stat
 - **If a load balancer or TLS terminator is added in front of nginx:** configure nginx's real-IP module (`set_real_ip_from`, `real_ip_header`) for it, so `$remote_addr` stays the client's address. Do not raise `NUM_PROXIES` instead.
 - **Alternatives rejected:** Keying on the connection address (the proxy's, so all clients share it). Trusting the left-most forwarded address (clients can forge it).
 
+## 15. AI connector lands in Prototypes; embeddings model
+
+- **Status:** Decided
+- **Choice:** The AI connector, data allowlist and log of what was sent now land in milestone 2 (Prototypes), replacing that part of record 7's Stage 3 timing. Embeddings use `nomic-embed-text` through Ollama. Trusted prompt files supply instructions and output schemas; callers supply only allowlisted fields. Requests are logged and committed before sending.
+- **Reason:** The prototypes need the same controlled model boundary that the later stages will reuse.
+- **Alternatives rejected:** Waiting until Stage 3 for the connector. Calling models directly from prototype drivers. A separate external embedding service.
+
+## 16. Syllabus parsing
+
+- **Status:** Decided
+- **Choice:** Parse PDFs with pdfplumber and Word `.docx` files with python-docx; use the standard library for `.odt`. Detect legacy `.doc` files and scanned PDFs and return them to the uploader. No OCR or LibreOffice conversion for now.
+- **Reason:** Small, local parsers cover the supported formats and make unsupported files explicit for the uploader.
+- **Alternatives rejected:** Docling, LibreOffice conversion and Tesseract OCR.
+
 ## Follow-ups
 
 - **Job stuck after a lost lock:** if a worker loses its database connection during a job, the advisory lock goes with it and the row stays `running`. The failure is acknowledged, so nothing redelivers it, and the job and its idempotency key stay blocked until someone acts. Before the first long Stage 1 job: on a lost lock, try the lock again on the new connection and, if it is free, mark the job failed and release it; or add a sweeper for stale running jobs.

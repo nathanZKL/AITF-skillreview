@@ -29,6 +29,12 @@ def isolated_config(monkeypatch):
 def config():
     return {
         "allowed_hosts": ["ollama", "localhost"],
+        "embeddings": {
+            "provider": "ollama",
+            "model": "synthetic-embedding-model",
+            "base_url": "http://ollama:11434",
+        },
+        "allowlist": {"chat": ["passage"], "embed_text": ["text"]},
         "stages": {
             stage: {
                 "provider": "ollama",
@@ -42,6 +48,11 @@ def config():
 
 def write_config(directory, config):
     (directory / "ai.yaml").write_text(yaml.safe_dump(config))
+    prompts = directory / "ai-prompts"
+    prompts.mkdir(exist_ok=True)
+    (prompts / "chat.yaml").write_text(
+        yaml.safe_dump({"instructions": "Read {passage}"})
+    )
 
 
 def test_load_config_returns_configured_stage_and_protects_cache(tmp_path, config):
@@ -167,7 +178,7 @@ def test_default_allowlist_and_explicit_internal_host(tmp_path, config):
     write_config(tmp_path, config)
     with pytest.raises(ValueError, match="allowed_hosts"):
         services.load_config(tmp_path)
-    for entry in config["stages"].values():
+    for entry in [*config["stages"].values(), config["embeddings"]]:
         entry["base_url"] = "http://gpu.internal/v1"
     write_config(tmp_path, config)
     services.load_config(tmp_path)
@@ -208,3 +219,106 @@ def test_management_command_stops_on_invalid_ai_config(
     write_config(tmp_path, config)
     with pytest.raises(CommandError, match="modules.ai.*allowed_hosts"):
         call_command("load_config")
+
+
+def test_requires_embeddings(tmp_path, config):
+    del config["embeddings"]
+    write_config(tmp_path, config)
+    with pytest.raises(ValueError, match="embeddings"):
+        services.load_config(tmp_path)
+
+
+def test_requires_purpose_allowlist(tmp_path, config):
+    del config["allowlist"]
+    write_config(tmp_path, config)
+    with pytest.raises(ValueError, match="allowlist"):
+        services.load_config(tmp_path)
+
+
+def test_requires_chat_prompt(tmp_path, config):
+    write_config(tmp_path, config)
+    (tmp_path / "ai-prompts" / "chat.yaml").unlink()
+    with pytest.raises(ValueError, match="prompt"):
+        services.load_config(tmp_path)
+
+
+def test_rejects_placeholder_outside_allowlist(tmp_path, config):
+    write_config(tmp_path, config)
+    (tmp_path / "ai-prompts" / "chat.yaml").write_text('instructions: "Send {secret}"')
+    with pytest.raises(ValueError, match="placeholder"):
+        services.load_config(tmp_path)
+
+
+@pytest.mark.parametrize("entry", [None, {}, {"provider": "external"}])
+def test_rejects_invalid_embeddings(tmp_path, config, entry):
+    config["embeddings"] = entry
+    write_config(tmp_path, config)
+    with pytest.raises(ValueError, match="embeddings"):
+        services.load_config(tmp_path)
+
+
+@pytest.mark.parametrize("timeout", [0, -1, True, 1.5, "10", None])
+@pytest.mark.parametrize("entry", ["content", "embeddings"])
+def test_rejects_invalid_timeout(tmp_path, config, timeout, entry):
+    target = config["embeddings"] if entry == "embeddings" else config["stages"][entry]
+    target["timeout_seconds"] = timeout
+    write_config(tmp_path, config)
+    with pytest.raises(ValueError, match="timeout_seconds"):
+        services.load_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "allowlist",
+    [
+        None,
+        [],
+        {},
+        {"chat": []},
+        {"chat": "passage"},
+        {"chat": [1]},
+        {"../escape": ["passage"]},
+        {"chat": [""]},
+    ],
+)
+def test_rejects_invalid_purpose_allowlist(tmp_path, config, allowlist):
+    config["allowlist"] = allowlist
+    write_config(tmp_path, config)
+    with pytest.raises(ValueError, match="allowlist"):
+        services.load_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        [],
+        {},
+        {"instructions": 1},
+        {"instructions": "Read {passage.attr}"},
+        {"instructions": "Read {passage[0]}"},
+        {"instructions": "Read {passage!r}"},
+        {"instructions": "Read {passage:>20}"},
+        {"instructions": "Read {"},
+        {"instructions": "Read {passage}", "json_schema": []},
+    ],
+)
+def test_rejects_invalid_prompt(tmp_path, config, prompt):
+    write_config(tmp_path, config)
+    (tmp_path / "ai-prompts" / "chat.yaml").write_text(yaml.safe_dump(prompt))
+    with pytest.raises(ValueError, match="prompt|placeholder|json_schema"):
+        services.load_config(tmp_path)
+
+
+def test_accepts_timeout_and_schema(tmp_path, config):
+    config["stages"]["content"]["timeout_seconds"] = 1
+    config["embeddings"]["timeout_seconds"] = 2
+    write_config(tmp_path, config)
+    (tmp_path / "ai-prompts" / "chat.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "instructions": "Read {passage}; literal {{braces}}",
+                "json_schema": {"type": "object"},
+            }
+        )
+    )
+    services.load_config(tmp_path)
+    assert services.stage_model("content")["timeout_seconds"] == 1

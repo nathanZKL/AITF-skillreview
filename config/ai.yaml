@@ -21,3 +21,16 @@ stages:
     provider: ollama
     model: qwen3:8b
     base_url: http://ollama:11434
+
+embeddings:
+  provider: ollama
+  model: nomic-embed-text
+  base_url: http://ollama:11434
+
+# Only these fields may be sent for each purpose. Prompts are trusted config.
+allowlist:
+  syllabus_skill_match: [skill, skill_description, passage]
+  candidate_skills: [title, text, known_skills]
+  lesson_draft: [skill, skill_description, level, depth, format, duration_minutes]
+  lesson_check: [draft]
+  embed_text: [text]
