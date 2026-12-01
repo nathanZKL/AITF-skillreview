@@ -1,0 +1,348 @@
+"""Bounded, isolated document extraction and deterministic quality heuristics."""
+
+import hashlib
+import io
+import math
+import multiprocessing
+import re
+import sys
+import time
+import zipfile
+from dataclasses import dataclass, field
+from itertools import islice
+from pathlib import Path
+from xml.parsers import expat
+
+MAX_BYTES = 25 * 1024**2
+MAX_ZIP_BYTES = 50 * 1024**2
+MAX_TEXT = 2_000_000
+
+
+@dataclass(frozen=True)
+class Extraction:
+    sha256: str
+    kind: str
+    status: str
+    text: str = ""
+    truncated: bool = False
+    pages: int | None = None
+    chars_per_page: float | None = None
+    course_codes: list[str] = field(default_factory=list)
+    terms: list[str] = field(default_factory=list)
+    looks_like_syllabus: bool = False
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class DuplicateGroup:
+    kind: str
+    names: list[str]
+    keep: str
+
+
+class _Unsupported(Exception):
+    pass
+
+
+class _TextLimit(Exception):
+    pass
+
+
+class _Text:
+    def __init__(self, limit=MAX_TEXT):
+        self.output = io.StringIO()
+        self.limit = limit
+
+    def write(self, text):
+        remaining = self.limit - self.output.tell()
+        self.output.write(text[:remaining])
+        if len(text) > remaining:
+            raise _TextLimit
+
+    def value(self):
+        return self.output.getvalue()
+
+
+def _parse_pdf(content):
+    import pdfplumber
+    from pdfminer.pdfdevice import PDFDevice
+    from pdfminer.pdfinterp import PDFPageInterpreter
+    from pdfminer.pdfpage import PDFPage
+
+    class TextDevice(PDFDevice):
+        def render_string(self, state, sequence, colorspace, graphics):
+            if preview.output.tell():
+                preview.write("\n")
+            for part in sequence:
+                if isinstance(part, bytes):
+                    for code in state.font.decode(part):
+                        preview.write(state.font.to_unichr(code))
+
+    text = _Text()
+    pages = None
+    try:
+        with pdfplumber.open(io.BytesIO(content)) as document:
+            page_objects = list(islice(PDFPage.create_pages(document.doc), 201))
+            pages = len(page_objects)
+            if pages > 200:
+                raise _Unsupported("PDF exceeds 200 pages")
+            for index, page in enumerate(document.pages):
+                if index:
+                    text.write("\n")
+                preview = _Text(MAX_TEXT - text.output.tell())
+                try:
+                    device = TextDevice(document.rsrcmgr)
+                    PDFPageInterpreter(document.rsrcmgr, device).process_page(
+                        page.page_obj
+                    )
+                except _TextLimit:
+                    text.write(preview.value())
+                    raise
+                # Avoid millions of layout objects on unusually dense pages.
+                # shortcut: huge pages use content order; revisit for column layouts.
+                value = (
+                    preview.value()
+                    if len(preview.value()) > 50_000
+                    else page.extract_text() or ""
+                )
+                text.write(value)
+                page.close()
+    except _TextLimit:
+        return text.value(), pages, True
+    return text.value(), pages, False
+
+
+def _parse_odt(archive, text):
+    parser = expat.ParserCreate(namespace_separator="}")
+    paragraph_depth = 0
+    text_ns = "urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
+
+    def forbidden(*args):
+        raise _Unsupported("ODT DTD and entity declarations are forbidden")
+
+    def start(name, attributes):
+        nonlocal paragraph_depth
+        if name in {text_ns + "p", text_ns + "h"}:
+            if text.output.tell():
+                text.write("\n")
+            paragraph_depth += 1
+        elif paragraph_depth and name in {text_ns + "tab", text_ns + "line-break"}:
+            text.write("\t" if name.endswith("tab") else "\n")
+        elif paragraph_depth and name == text_ns + "s":
+            # Bound the repeat count before allocating the whitespace.
+            count = int(attributes.get(text_ns + "c", "1"))
+            if count < 1:
+                raise ValueError("Invalid ODT whitespace count")
+            text.write(" " * min(count, MAX_TEXT + 1))
+
+    def end(name):
+        nonlocal paragraph_depth
+        if name in {text_ns + "p", text_ns + "h"}:
+            paragraph_depth -= 1
+
+    def characters(value):
+        if paragraph_depth:
+            text.write(value)
+
+    parser.StartDoctypeDeclHandler = forbidden
+    parser.EntityDeclHandler = forbidden
+    parser.ExternalEntityRefHandler = forbidden
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = characters
+    parser.Parse(archive.read("content.xml"), True)
+
+
+def _parse_document(kind, content):
+    if kind == "pdf":
+        return _parse_pdf(content)
+    text = _Text()
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        if sum(entry.file_size for entry in archive.infolist()) > MAX_ZIP_BYTES:
+            raise _Unsupported("Archive exceeds 50 MB uncompressed")
+        try:
+            if kind == "odt":
+                _parse_odt(archive, text)
+            else:
+                from docx import Document
+                from docx.text.paragraph import Paragraph
+
+                document = Document(io.BytesIO(content))
+                for block in document.iter_inner_content():
+                    values = (
+                        [block.text]
+                        if isinstance(block, Paragraph)
+                        else [cell.text for row in block.rows for cell in row.cells]
+                    )
+                    for value in values:
+                        if text.output.tell():
+                            text.write("\n")
+                        text.write(value)
+        except _TextLimit:
+            return text.value(), None, True
+    return text.value(), None, False
+
+
+def _parse_child(connection, kind, content, parser):
+    try:
+        if sys.platform == "linux":
+            import resource
+
+            resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
+        text, pages, truncated = parser(kind, content)
+        if kind == "pdf" and pages and len(text) / pages < 200:
+            status = "scanned"
+        else:
+            status = "ok" if text.strip() else "empty"
+        codes = list(
+            dict.fromkeys(f"{m[1].upper()} {m[2]}" for m in _COURSE.finditer(text))
+        )
+        terms = []
+        for match in _TERM.finditer(text):
+            year = int(match[2]) + (2000 if len(match[2]) == 2 else 0)
+            season = "fall" if match[1].lower().startswith("f") else "spring"
+            term = f"{year:04d}-{season}"
+            if term not in terms:
+                terms.append(term)
+        headings = sum(
+            bool(re.search(r"^[ \t]*" + heading + r"\b", text, re.I | re.M))
+            for heading in _HEADINGS
+        )
+        connection.send(
+            {
+                "status": status,
+                "text": text,
+                "pages": pages,
+                "truncated": truncated,
+                "chars_per_page": len(text) / pages if pages else None,
+                "course_codes": codes,
+                "terms": terms,
+                "looks_like_syllabus": headings >= 2,
+            }
+        )
+    except _Unsupported as error:
+        connection.send({"status": "unsupported", "message": str(error)})
+    except Exception as error:
+        connection.send(
+            {"status": "error", "message": str(error)[:500] or type(error).__name__}
+        )
+    finally:
+        connection.close()
+
+
+_COURSE = re.compile(r"\b(CSCI|CSCY|ELEC|MECH|BIOE|CVEN)\s*-?\s*(\d{4})\b", re.I)
+_TERM = re.compile(r"\b(Fall|Spring|FA|SP|F['’])\s*(\d{4}|\d{2})\b", re.I)
+_HEADINGS = (
+    r"course\s+description",
+    r"learning\s+(?:outcomes|objectives)",
+    r"grading",
+    r"schedule",
+    r"prerequisites",
+    r"textbook",
+    r"instructor",
+    r"office\s+hours",
+)
+
+
+def extract(filename: str, content: bytes, timeout: float = 60) -> Extraction:
+    """Never raise on corrupt input; kill and reap a parser that exceeds timeout."""
+    digest, kind = "", "other"
+    process = None
+    receiver = sender = None
+    try:
+        digest = hashlib.sha256(content).hexdigest()
+        suffix = Path(filename).suffix.lower().lstrip(".")
+        kind = (
+            "spreadsheet"
+            if suffix in {"xlsx", "xls", "ods", "csv"}
+            else suffix
+            if suffix in {"pdf", "docx", "odt", "doc"}
+            else "other"
+        )
+        if len(content) > MAX_BYTES:
+            return Extraction(digest, kind, "unsupported", message="File exceeds 25 MB")
+        if kind == "doc":
+            return Extraction(digest, kind, "legacy_doc")
+        if kind not in {"pdf", "docx", "odt"}:
+            return Extraction(digest, kind, "unsupported")
+        if not math.isfinite(timeout) or timeout <= 0:
+            return Extraction(digest, kind, "error", message="Invalid parse timeout")
+        context = multiprocessing.get_context("spawn")
+        receiver, sender = context.Pipe(duplex=False)
+        process = context.Process(
+            target=_parse_child, args=(sender, kind, content, _parse_document)
+        )
+        deadline = time.monotonic() + timeout
+        process.start()
+        sender.close()
+        if not receiver.poll(max(0, deadline - time.monotonic())):
+            return Extraction(digest, kind, "error", message="parse timed out")
+        try:
+            result = receiver.recv()
+        except EOFError:
+            return Extraction(
+                digest, kind, "error", message="Parser exited without result"
+            )
+        process.join(max(0, deadline - time.monotonic()))
+        return Extraction(digest, kind, **result)
+    except Exception as error:
+        return Extraction(
+            digest, kind, "error", message=str(error)[:500] or type(error).__name__
+        )
+    finally:
+        if process is not None:
+            if process.pid is not None:
+                if process.is_alive():
+                    process.kill()
+                process.join()
+            process.close()
+        if receiver is not None:
+            receiver.close()
+        if sender is not None:
+            sender.close()
+
+
+def group_duplicates(items: list[tuple[str, Extraction]]) -> list[DuplicateGroup]:
+    """Prefer exact groups, then short versions, then near matches, in input order."""
+    grams = []
+    for _, item in items:
+        words = re.findall(r"\w+", item.text.lower())
+        grams.append({tuple(words[i : i + 5]) for i in range(len(words) - 4)})
+
+    def matches(kind, a, b):
+        left, right = items[a][1], items[b][1]
+        if kind == "exact":
+            return bool(left.sha256) and left.sha256 == right.sha256
+        if not left.text.strip() or not right.text.strip():
+            return False
+        if kind == "short_version":
+            return bool(set(left.course_codes) & set(right.course_codes)) and (
+                min(len(left.text), len(right.text))
+                < 0.4 * max(len(left.text), len(right.text))
+            )
+        union = grams[a] | grams[b]
+        return bool(union) and len(grams[a] & grams[b]) / len(union) >= 0.8
+
+    remaining = set(range(len(items)))
+    groups = []
+    for kind in ("exact", "short_version", "near"):
+        for index in range(len(items)):
+            if index not in remaining:
+                continue
+            members = [index] + [
+                other
+                for other in sorted(remaining)
+                if other > index and matches(kind, index, other)
+            ]
+            if len(members) > 1:
+                keep = max(members, key=lambda i: len(items[i][1].text))
+                groups.append(
+                    (
+                        index,
+                        DuplicateGroup(
+                            kind, [items[i][0] for i in members], items[keep][0]
+                        ),
+                    )
+                )
+                remaining.difference_update(members)
+    return [group for _, group in sorted(groups, key=lambda pair: pair[0])]
