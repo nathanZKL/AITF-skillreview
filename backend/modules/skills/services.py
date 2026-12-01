@@ -58,9 +58,11 @@ def tag(text: str, skills: list[SkillDef]) -> set[str]:
 
 
 def normalize_phrase(p: str) -> str:
-    words = p.lower().strip(string.whitespace + string.punctuation).split()
+    punctuation = string.punctuation.replace("+", "").replace("#", "")
+    words = p.strip(string.whitespace + punctuation).split()
     return " ".join(
-        word[:-1] if len(word) > 1 and word.endswith("s") else word for word in words
+        (word[:-1] if re.fullmatch(r"[A-Z]{2,}s", word) else word).lower()
+        for word in words
     )
 
 
@@ -77,7 +79,7 @@ def cluster_phrases(
         norm = math.hypot(*vector)
         for cluster, (head, head_norm) in zip(clusters, heads):
             similarity = (
-                sum(a * b for a, b in zip(vector, head)) / (norm * head_norm)
+                sum((a / norm) * (b / head_norm) for a, b in zip(vector, head))
                 if norm and head_norm
                 else 0.0
             )

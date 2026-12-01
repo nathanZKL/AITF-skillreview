@@ -40,11 +40,23 @@ def test_tag_returns_each_id_once_and_ignores_empty_aliases():
 @pytest.mark.parametrize(
     ("phrase", "expected"),
     [
-        ("  Large Language Models. ", "large language model"),
+        ("  Large Language Models. ", "large language models"),
         ("LLMs", "llm"),
+        ("GPUs", "gpu"),
+        ("LLMs and GPUs", "llm and gpu"),
+        ("LLMS", "llms"),
+        ("AWS", "aws"),
+        ("class", "class"),
+        ("Kubernetes", "kubernetes"),
+        ("analysis", "analysis"),
+        ("status", "status"),
+        ("gas", "gas"),
         ("...Deep\n  Learning!!!", "deep learning"),
-        ("Models and vectors", "model and vector"),
-        ("  C++  ", "c"),
+        ("Models and vectors", "models and vectors"),
+        ("  C++  ", "c++"),
+        (" (C#). ", "c#"),
+        ("Node.js", "node.js"),
+        ("...Node.js...", "node.js"),
         ("", ""),
         (" ... ", ""),
         ("S", "s"),
@@ -83,6 +95,14 @@ def test_cluster_phrases_default_threshold_and_zero_vectors():
         [[1, 0], [4, 3], [12, 5], [0, 0]],
     ) == [["head", "above"], ["below"], ["zero"]]
     assert services.cluster_phrases([], []) == []
+
+
+@pytest.mark.parametrize("scale", [1e-200, 1e200])
+def test_cluster_phrases_handles_extreme_nonzero_vector_magnitudes(scale):
+    assert services.cluster_phrases(
+        ["head", "same direction", "orthogonal"],
+        [[scale, 0], [scale, 0], [0, scale]],
+    ) == [["head", "same direction"], ["orthogonal"]]
 
 
 @pytest.mark.parametrize(
