@@ -1,10 +1,12 @@
-"""Validate internal AI settings and make audited, allowlisted Ollama calls."""
+"""Validate internal AI settings and make audited, allowlisted model calls."""
 
 import json
 import math
 import os
 import re
 import time
+from dataclasses import dataclass
+from functools import lru_cache
 from http.client import HTTPException
 from pathlib import Path
 from string import Formatter
@@ -31,10 +33,11 @@ def load_config(config_dir: Path) -> None:
         "allowed_hosts",
         "stages",
         "embeddings",
+        "spans",
         "allowlist",
     }:
         raise ValueError(
-            "ai.yaml: expected allowed_hosts, stages, embeddings, allowlist"
+            "ai.yaml: expected allowed_hosts, stages, embeddings, spans, allowlist"
         )
     hosts = data.get("allowed_hosts", ["ollama", "localhost"])
     if (
@@ -61,6 +64,17 @@ def load_config(config_dir: Path) -> None:
     for stage, entry in stages.items():
         _validate_entry(f"stages.{stage}", entry, allowed_hosts)
     _validate_entry("embeddings", data.get("embeddings"), allowed_hosts)
+    if "spans" in data:
+        spans = data["spans"]
+        if (
+            not isinstance(spans, dict)
+            or set(spans) != {"model", "revision"}
+            or not isinstance(spans.get("model"), str)
+            or not re.fullmatch(r"[\w-]+/[\w.-]+", spans["model"])
+            or not isinstance(spans.get("revision"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}", spans["revision"])
+        ):
+            raise ValueError("ai.yaml: spans requires a model id and pinned revision")
     allowlist = data.get("allowlist")
     if (
         not isinstance(allowlist, dict)
@@ -82,7 +96,7 @@ def load_config(config_dir: Path) -> None:
         raise ValueError("ai.yaml: allowlist must map purposes to nonempty field lists")
     prompts = {}
     for purpose, fields in allowlist.items():
-        if purpose == "embed_text":
+        if purpose in {"embed_text", "span_extract"}:
             continue
         try:
             prompt = yaml.safe_load(
@@ -283,18 +297,128 @@ def embed(texts: list[str], purpose: str = "embed_text") -> list[list[float]]:
     return vectors
 
 
+@dataclass(frozen=True)
+class Span:
+    text: str
+    label: str
+    start: int
+    end: int
+    score: float
+
+
+@lru_cache(maxsize=1)
+def _span_model(model, revision):
+    # Nested tokenizer loads do not consistently forward local_files_only.
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    try:
+        from gliner2 import GLiNER2
+        from huggingface_hub import snapshot_download
+
+        snapshot = snapshot_download(
+            repo_id=model, revision=revision, local_files_only=True
+        )
+        return GLiNER2.from_pretrained(
+            snapshot, local_files_only=True, map_location="cpu"
+        )
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        raise AIError(
+            "Local span model unavailable; run uv sync --group spans and "
+            f"preinstall {model} at revision {revision} in the local cache"
+        ) from error
+
+
+def extract_spans(
+    texts: list[str], labels: list[str], purpose: str = "span_extract"
+) -> list[list[Span]]:
+    """Extract exact character spans in audited batches of at most 64 texts."""
+    config = _purpose_fields(purpose, {"text": ""})
+    if not isinstance(texts, list) or any(not isinstance(text, str) for text in texts):
+        raise AIError("texts must be a list of strings")
+    if (
+        not isinstance(labels, list)
+        or not labels
+        or any(not isinstance(label, str) or not label.strip() for label in labels)
+    ):
+        raise AIError("labels must be a nonempty list of nonempty strings")
+    if "spans" not in config:
+        raise AIError("Configure spans in ai.yaml and run uv sync --group spans")
+    entry = {"provider": "gliner2", **config["spans"]}
+    spans = []
+    for offset in range(0, len(texts), 64):
+        batch = texts[offset : offset + 64]
+
+        def infer():
+            return _span_model(
+                entry["model"], entry["revision"]
+            ).batch_extract_entities(
+                batch, labels, include_spans=True, include_confidence=True
+            )
+
+        def parse(data):
+            if not isinstance(data, list) or len(data) != len(batch):
+                raise ValueError("invalid span batch")
+            result = []
+            for text, document in zip(batch, data):
+                entities = document["entities"]
+                if not isinstance(entities, dict) or set(entities) - set(labels):
+                    raise ValueError("invalid span labels")
+                exact = []
+                for label, matches in entities.items():
+                    if not isinstance(matches, list):
+                        raise ValueError("invalid span list")
+                    for match in matches:
+                        start, end = match["start"], match["end"]
+                        score = match["confidence"]
+                        if (
+                            type(start) is not int
+                            or type(end) is not int
+                            or not isinstance(match["text"], str)
+                            or type(score) not in (int, float)
+                            or not math.isfinite(score)
+                            or not 0 <= score <= 1
+                        ):
+                            raise ValueError("invalid span values")
+                        if (
+                            0 <= start < end <= len(text)
+                            and text[start:end] == match["text"]
+                        ):
+                            exact.append(Span(match["text"], label, start, end, score))
+                result.append(exact)
+            return result
+
+        spans.extend(
+            _call(
+                entry,
+                "",
+                purpose,
+                {"text": ""},
+                None,
+                {
+                    "model": entry["model"],
+                    "revision": entry["revision"],
+                    "texts": batch,
+                    "labels": labels,
+                },
+                parse,
+                infer=infer,
+            )
+        )
+    return spans
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise AIError("redirect refused")
 
 
-def _call(entry, stage, purpose, fields, endpoint, payload, parse):
+def _call(entry, stage, purpose, fields, endpoint, payload, parse, *, infer=None):
     # Import lazily so config validation also works before Django is initialized.
     from django.db import DatabaseError, connection, transaction
 
     from .models import AICall
 
-    if entry["provider"] != "ollama":
+    if entry["provider"] != ("gliner2" if infer is not None else "ollama"):
         raise AIError("provider not implemented")
     started = time.monotonic()
     try:
@@ -307,29 +431,32 @@ def _call(entry, stage, purpose, fields, endpoint, payload, parse):
                 purpose=purpose,
                 provider=entry["provider"],
                 model=entry["model"],
-                host=urlsplit(entry["base_url"]).hostname,
+                host="" if infer is not None else urlsplit(entry["base_url"]).hostname,
                 field_names=sorted(fields),
                 request=request_text,
             )
     except (DatabaseError, ValueError, TypeError) as error:
         raise AIError(f"cannot write AI audit log: {error}") from error
     try:
-        request = Request(
-            entry["base_url"].rstrip("/") + endpoint,
-            data=request_text.encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        opener = build_opener(ProxyHandler({}), _NoRedirect())
-        try:
-            with opener.open(
-                request, timeout=entry.get("timeout_seconds", 600)
-            ) as response:
-                call.response = response.read().decode("utf-8")
-        except HTTPError as error:
-            call.response = error.read().decode("utf-8", errors="replace")
-            error.close()
-            raise
+        if infer is not None:
+            call.response = json.dumps(infer(), ensure_ascii=False, allow_nan=False)
+        else:
+            request = Request(
+                entry["base_url"].rstrip("/") + endpoint,
+                data=request_text.encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            opener = build_opener(ProxyHandler({}), _NoRedirect())
+            try:
+                with opener.open(
+                    request, timeout=entry.get("timeout_seconds", 600)
+                ) as response:
+                    call.response = response.read().decode("utf-8")
+            except HTTPError as error:
+                call.response = error.read().decode("utf-8", errors="replace")
+                error.close()
+                raise
         result = parse(json.loads(call.response))
         call.status = AICall.Status.OK
     except (
@@ -340,6 +467,7 @@ def _call(entry, stage, purpose, fields, endpoint, payload, parse):
         TypeError,
         KeyError,
         RecursionError,
+        RuntimeError,
     ) as error:
         call.status = AICall.Status.ERROR
         call.error = str(error) or type(error).__name__

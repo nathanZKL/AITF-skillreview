@@ -323,3 +323,29 @@ def test_accepts_timeout_and_schema(tmp_path, config):
     )
     services.load_config(tmp_path)
     assert services.stage_model("content")["timeout_seconds"] == 1
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        None,
+        {},
+        {"model": "fastino/gliner2-base-v1", "revision": "main"},
+        {"model": "https://external.invalid/model", "revision": "a" * 40},
+        {"model": "fastino/gliner2-base-v1", "revision": "a" * 40, "network": True},
+    ],
+)
+def test_rejects_unpinned_or_invalid_span_config(tmp_path, config, spans):
+    config["spans"] = spans
+    write_config(tmp_path, config)
+    with pytest.raises(ValueError, match="spans"):
+        services.load_config(tmp_path)
+
+
+def test_span_purpose_needs_no_chat_prompt(tmp_path, config):
+    config["spans"] = {"model": "fastino/gliner2-base-v1", "revision": "a" * 40}
+    config["allowlist"]["span_extract"] = ["text"]
+    write_config(tmp_path, config)
+    services.load_config(tmp_path)
+    with pytest.raises(services.AIError, match="chat prompt"):
+        services.complete("skills", "span_extract", {"text": "synthetic"})
