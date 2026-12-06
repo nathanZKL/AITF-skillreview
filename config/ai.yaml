@@ -17,6 +17,7 @@ stages:
     provider: ollama
     model: qwen3:8b
     base_url: http://ollama:11434
+    timeout_seconds: 1200
   video:
     provider: ollama
     model: qwen3:8b
@@ -32,5 +33,6 @@ allowlist:
   syllabus_skill_match: [skill, skill_description, passage]
   candidate_skills: [title, text, known_skills]
   lesson_draft: [skill, skill_description, level, depth, format, duration_minutes]
+  lesson_redraft: [skill, skill_description, level, depth, format, duration_minutes, draft, check_notes]
   lesson_check: [draft]
   embed_text: [text]
