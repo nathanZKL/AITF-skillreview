@@ -7,6 +7,7 @@ from functools import cache
 
 import spacy
 from spacy.matcher import PhraseMatcher
+from spacy.tokens import Doc
 
 
 @dataclass(frozen=True)
@@ -222,40 +223,46 @@ _RECOGNIZED = re.compile(
 )
 
 
+_BULLET = re.compile(r"(?:[-*\u2022]|\d{1,2}[.)])(?:\s+|$)")
+
+
 def _heading(line: str) -> bool | None:
     # None: not a heading; otherwise whether it is a recognized one.
-    if len(line.split()) > 8:
-        return None
     name = line.replace("\u2019", "'").strip("#*_: \t").lower()
     recognized = bool(_RECOGNIZED.fullmatch(name))
-    is_heading = (
-        recognized
-        or re.match(r"#+\s", line)
-        or re.fullmatch(r"(\*\*|__).+\1", line)
-        or line.endswith(":")
-    )
-    return recognized if is_heading else None
+    # Explicit markup is a heading at any length; the word limit is for bare lines.
+    if re.match(r"#+\s", line) or re.fullmatch(r"(\*\*|__).+\1", line):
+        return recognized
+    if len(line.split()) <= 8 and (recognized or line.endswith(":")):
+        return recognized
+    return None
 
 
 def evidence_sentences(text: str) -> list[str]:
     everything, kept = [], []
     found = in_kept = False
+    item = None
     for raw in text.splitlines():
         line = raw.strip()
-        if not line:
-            continue
-        recognized = _heading(line)
+        recognized = _heading(line) if line else None
         if recognized is not None:
             in_kept = recognized
             found = found or recognized
+        if not line or recognized is not None:
+            item = None
             continue
-        everything.append(line)
-        if in_kept:
-            kept.append(line)
+        bullet = _BULLET.match(line)
+        if bullet or item is None:
+            # A bullet starts a new item; other lines continue a wrapped one.
+            item = [line[bullet.end() :] if bullet else line]
+            everything.append(item)
+            if in_kept:
+                kept.append(item)
+        else:
+            item.append(line)
     sentences = []
-    for line in kept if found else everything:
-        line = re.sub(r"^[-*\u2022](\s+|$)", "", line)
-        for part in re.split(r"(?<=[.!?])\s+", line):
+    for item in kept if found else everything:
+        for part in re.split(r"(?<=[.!?])\s+", " ".join(item)):
             part = " ".join(part.split())
             if part:
                 sentences.append(part)
@@ -284,24 +291,39 @@ def _nlp():
     return spacy.blank("en")
 
 
+def _doc(text: str) -> Doc:
+    # Word runs and single punctuation marks, so boundaries match tag's \w rule.
+    tokens = list(re.finditer(r"\w+|[^\w\s]", text))
+    return Doc(
+        _nlp().vocab,
+        words=[t.group() for t in tokens],
+        spaces=[text[t.end() : t.end() + 1].isspace() for t in tokens],
+    )
+
+
 def dictionary_match(sentences: list[str], entries: list[SkillDef]) -> list[set[str]]:
-    nlp = _nlp()
-    matcher = PhraseMatcher(nlp.vocab, attr="LOWER")
+    ids = defaultdict(set)
     for entry in entries:
-        aliases = {" ".join(alias.split()) for alias in entry.aliases} - {""}
-        if aliases:
-            matcher.add(entry.id, [nlp.make_doc(alias) for alias in sorted(aliases)])
+        for alias in entry.aliases:
+            alias = " ".join(alias.split()).lower()
+            if alias:
+                ids[alias].add(entry.id)
+    matcher = PhraseMatcher(_nlp().vocab, attr="LOWER")
+    for alias in sorted(ids):
+        matcher.add(alias, [_doc(alias)])
     results = []
     for sentence in sentences:
-        doc = nlp.make_doc(" ".join(sentence.split()))
+        doc = _doc(" ".join(sentence.split()))
         text = doc.text
         found = set()
         for match_id, start, end in matcher(doc):
             span = doc[start:end]
+            alias = _nlp().vocab.strings[match_id]
             before = text[span.start_char - 1 : span.start_char]
             after = text[span.end_char : span.end_char + 1]
-            if not (re.match(r"\w", before) or re.match(r"\w", after)):
-                found.add(nlp.vocab.strings[match_id])
+            # The spacing must match too: "C + +" is not "C++".
+            if span.text.lower() == alias and not re.search(r"\w", before + after):
+                found |= ids[alias]
         results.append(found)
     return results
 

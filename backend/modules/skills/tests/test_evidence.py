@@ -60,7 +60,7 @@ def test_evidence_second_recognized_heading_starts_a_new_kept_section():
 
 
 def test_evidence_keeps_everything_without_recognized_heading():
-    text = "Acme | Remote\nWe use Python. And SQL!\nAbout us:\nFounded 2020"
+    text = "Acme | Remote\n\nWe use Python. And SQL!\nAbout us:\nFounded 2020"
     # "About us:" is a heading, so it is dropped, but it filters nothing.
     assert services.evidence_sentences(text) == [
         "Acme | Remote",
@@ -80,8 +80,50 @@ def test_evidence_inline_text_after_colon_is_not_a_heading():
 def test_evidence_long_colon_line_is_not_a_heading():
     # 12 words, over the 8 word limit, so the kept section continues.
     long_line = "This line has more than eight words and ends with a colon:"
-    text = f"Requirements\nPython\n{long_line}\nSQL"
+    text = f"Requirements\nPython\n\n{long_line}\n\nSQL"
     assert services.evidence_sentences(text) == ["Python", long_line, "SQL"]
+
+
+def test_evidence_explicit_markup_heading_of_any_length_ends_a_kept_section():
+    for heading in (
+        "## About the company and why you should join us",
+        "**About the company and why you should join us today**",
+    ):
+        text = f"Requirements\nPython\n{heading}\nFree yoga and lunch."
+        assert services.evidence_sentences(text) == ["Python"]
+
+
+def test_evidence_joins_wrapped_lines_but_keeps_item_boundaries():
+    text = "\n".join(
+        [
+            "Requirements:",
+            "Experience with large",
+            "language models. Knows SQL",
+            "well.",
+            "- Python and",
+            "  PyTorch",
+            "* Go",
+            "1. Rust",
+            "",
+            "Docker",
+        ]
+    )
+    assert services.evidence_sentences(text) == [
+        "Experience with large language models.",
+        "Knows SQL well.",
+        "Python and PyTorch",
+        "Go",
+        "Rust",
+        "Docker",
+    ]
+
+
+def test_wrapped_multi_word_alias_is_matched_end_to_end():
+    skills = [services.SkillDef("llm", "LLM", ("large language models",))]
+    sentences = services.evidence_sentences(
+        "Requirements:\nExperience with large\nlanguage models."
+    )
+    assert services.dictionary_match(sentences, skills) == [{"llm"}]
 
 
 def test_evidence_splits_sentences_but_not_inside_tokens():
@@ -216,3 +258,43 @@ def test_dictionary_match_without_sentences_or_entries():
     assert services.dictionary_match([], skills) == []
     assert services.dictionary_match([], []) == []
     assert services.dictionary_match(["Python", ""], []) == [set(), set()]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "C++/Python",
+        "C#/.NET and node.js,",
+        "ASP.NET and C#",
+        "(R) or [Python]",
+        "Python+SQL",
+        "k8s/RAG-based",
+        "C + + and c ++",
+        "C++C++ #C# C#x",
+        "R&D, R/D, R.",
+        "large  language\tmodels; Large Language Models!",
+        "large-language models",
+        "Python's R's",
+        "über-R, R_x, x.R",
+    ],
+)
+def test_dictionary_match_agrees_with_tag_at_punctuation_boundaries(text):
+    skills = [
+        services.SkillDef("cpp", "C plus plus", ("C++",)),
+        services.SkillDef("csharp", "C sharp", ("C#",)),
+        services.SkillDef("dotnet", ".NET", (".NET",)),
+        services.SkillDef("node", "Node", ("node.js",)),
+        services.SkillDef("python", "Python", ("Python",)),
+        services.SkillDef("r", "R language", ("R",)),
+        services.SkillDef("rag", "Retrieval augmented generation", ("RAG",)),
+        services.SkillDef("llm", "LLM", ("large language models",)),
+    ]
+    assert services.dictionary_match([text], skills) == [services.tag(text, skills)]
+
+
+def test_dictionary_match_finds_slash_separated_aliases():
+    skills = [
+        services.SkillDef("cpp", "C++", ("C++",)),
+        services.SkillDef("python", "Python", ("Python",)),
+    ]
+    assert services.dictionary_match(["C++/Python"], skills) == [{"cpp", "python"}]
