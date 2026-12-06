@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from functools import cache
 
+import numpy as np
 import spacy
 from spacy.matcher import PhraseMatcher
 from spacy.tokens import Doc
@@ -111,22 +112,34 @@ def cluster_phrases(
         raise ValueError("phrases and vectors must have equal lengths")
     if vectors and any(len(vector) != len(vectors[0]) for vector in vectors):
         raise ValueError("vectors must have equal dimensions")
+    if not vectors:
+        return []
+
+    normalized = np.array(vectors, dtype=np.float64)
+    if not np.isfinite(normalized).all():
+        raise ValueError("vectors must contain only finite values")
+    # Scale before taking norms to handle both huge and subnormal finite rows.
+    scales = np.max(np.abs(normalized), axis=1, keepdims=True, initial=0.0)
+    np.divide(normalized, scales, out=normalized, where=scales != 0)
+    norms = np.linalg.norm(normalized, axis=1, keepdims=True)
+    np.divide(normalized, norms, out=normalized, where=norms != 0)
+
     clusters = []
-    heads = []
-    for phrase, vector in zip(phrases, vectors):
-        norm = math.hypot(*vector)
-        for cluster, (head, head_norm) in zip(clusters, heads):
-            similarity = (
-                sum((a / norm) * (b / head_norm) for a, b in zip(vector, head))
-                if norm and head_norm
-                else 0.0
-            )
-            if similarity >= threshold:
-                cluster.append(phrase)
-                break
+    heads = np.empty((min(16, len(vectors)), normalized.shape[1]), dtype=np.float64)
+    for phrase, vector in zip(phrases, normalized):
+        count = len(clusters)
+        matches = np.flatnonzero(heads[:count] @ vector >= threshold)
+        if matches.size:
+            clusters[matches[0]].append(phrase)
         else:
+            if count == len(heads):
+                expanded = np.empty(
+                    (2 * len(heads), normalized.shape[1]), dtype=np.float64
+                )
+                expanded[:count] = heads
+                heads = expanded
+            heads[count] = vector
             clusters.append([phrase])
-            heads.append((vector, norm))
     return clusters
 
 
