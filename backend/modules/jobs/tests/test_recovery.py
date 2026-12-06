@@ -1,9 +1,12 @@
 from datetime import timedelta
 from io import StringIO
+from pathlib import Path
 from threading import Barrier, Event
 from time import monotonic, sleep
 
 import pytest
+import yaml
+from celery import current_app
 from django.core.management import call_command
 from django.db import OperationalError, connection
 from django.db.models.query import QuerySet
@@ -442,3 +445,104 @@ def test_worker_ready_logs_and_swallows_sweep_failure(monkeypatch, caplog):
     monkeypatch.setattr(signals, "sweep_stale_jobs", fail_sweep)
     signals.sweep_on_worker_ready(sender=object())
     assert "synthetic worker startup sweep failure" in caplog.text
+
+
+def test_periodic_sweep_only_fails_old_running_jobs_with_free_locks(
+    job_factory, monkeypatch, caplog
+):
+    task = current_app.tasks.get("jobs.sweep_stale")
+    assert task is not None
+    now = timezone.now()
+    monkeypatch.setattr(services.timezone, "now", lambda: now)
+    stale = job_factory(
+        kind="jobs.noop", status="running", started_at=now - timedelta(minutes=6)
+    )
+    held = job_factory(
+        kind="jobs.noop", status="running", started_at=now - timedelta(hours=1)
+    )
+    unchanged = [
+        held,
+        *[
+            job_factory(
+                kind="jobs.noop",
+                status="running",
+                started_at=now - timedelta(minutes=minutes),
+            )
+            for minutes in [4, 5]
+        ],
+        *[
+            job_factory(
+                kind="jobs.noop", status=status, started_at=now - timedelta(hours=1)
+            )
+            for status in ["queued", "succeeded", "failed", "cancelled"]
+        ],
+    ]
+    before = {job.pk: models.Job.objects.values().get(pk=job.pk) for job in unchanged}
+    with other_connection() as observer, caplog.at_level("INFO"):
+        take_lock(observer, held.pk)
+        assert task.apply(throw=True).get() == 1
+        assert holders(observer, stale.pk) == set()
+        assert holders(observer, held.pk)
+        assert "Swept 1 stale job(s)" in caplog.text
+        assert task.apply(throw=True).get() == 0
+    stale.refresh_from_db()
+    assert (stale.status, stale.message, stale.finished_at) == (
+        "failed",
+        WORKER_LOST_MESSAGE,
+        now,
+    )
+    for job in unchanged:
+        assert models.Job.objects.values().get(pk=job.pk) == before[job.pk]
+
+
+def test_periodic_sweep_schedule_resolves_to_registered_task(settings):
+    schedule = getattr(settings, "CELERY_BEAT_SCHEDULE", {}).get("sweep-stale-jobs")
+    assert schedule == {"task": "jobs.sweep_stale", "schedule": 300.0}
+    task = current_app.tasks.get(schedule["task"])
+    assert task is not None
+    assert task.ignore_result is True
+    assert 0 < task.soft_time_limit < task.time_limit < schedule["schedule"]
+
+
+def test_periodic_sweep_logs_and_swallows_failure(monkeypatch, caplog):
+    from modules.jobs import tasks
+
+    task = current_app.tasks.get("jobs.sweep_stale")
+    assert task is not None
+
+    def fail_sweep(**kwargs):
+        raise OperationalError("synthetic periodic sweep failure")
+
+    monkeypatch.setattr(tasks, "sweep_stale_jobs", fail_sweep)
+    assert task.apply(throw=True).get() is None
+    assert any(
+        record.levelname == "ERROR"
+        and record.exc_info
+        and "synthetic periodic sweep failure" in str(record.exc_info[1])
+        for record in caplog.records
+    )
+
+
+def test_startup_and_command_keep_two_hour_cutoff(job_factory):
+    from modules.jobs.signals import sweep_on_worker_ready
+
+    job = job_factory(
+        kind="jobs.noop",
+        status="running",
+        started_at=timezone.now() - timedelta(hours=1),
+    )
+    sweep_on_worker_ready(sender=object())
+    output = StringIO()
+    call_command("jobs_sweep", stdout=output)
+    assert output.getvalue().strip() == "swept 0 job(s)"
+    job.refresh_from_db()
+    assert job.status == "running"
+
+
+def test_compose_worker_embeds_beat_with_writable_schedule():
+    compose_path = Path(__file__).resolve().parents[4] / "docker-compose.yml"
+    compose = yaml.safe_load(compose_path.read_text())
+    command = compose["services"]["worker"]["command"]
+    assert "-B" in command
+    schedule_index = command.index("--schedule")
+    assert command[schedule_index + 1] == "/tmp/celerybeat-schedule"
