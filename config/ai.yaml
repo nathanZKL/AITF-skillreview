@@ -28,6 +28,11 @@ embeddings:
   model: nomic-embed-text
   base_url: http://ollama:11434
 
+# Preinstall this exact snapshot; inference never downloads model files.
+spans:
+  model: fastino/gliner2-base-v1
+  revision: f9634218e53580c56edf0de97ca1a7d3f1c2354e
+
 # Only these fields may be sent for each purpose. Prompts are trusted config.
 allowlist:
   syllabus_skill_match: [skill, skill_description, passage]
@@ -36,3 +41,5 @@ allowlist:
   lesson_redraft: [skill, skill_description, level, depth, format, duration_minutes, draft, check_notes]
   lesson_check: [draft]
   embed_text: [text]
+  span_extract: [text]
+  candidate_name: [phrases, evidence, nearest_entries]
