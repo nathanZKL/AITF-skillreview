@@ -86,6 +86,9 @@ DATABASES = {
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379/0")
 CELERY_BROKER_URL = REDIS_URL
 CELERY_RESULT_BACKEND = REDIS_URL
+CELERY_BEAT_SCHEDULE = {
+    "sweep-stale-jobs": {"task": "jobs.sweep_stale", "schedule": 300.0},
+}
 # Cache (login throttle) on DB 1, apart from the Celery broker's DB.
 cache_redis = urlsplit(REDIS_URL)
 if (

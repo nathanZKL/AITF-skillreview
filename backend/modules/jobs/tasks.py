@@ -1,6 +1,24 @@
+import logging
+from datetime import timedelta
+
 from celery import shared_task
 
-from .services import job_context
+from .services import job_context, sweep_stale_jobs
+
+logger = logging.getLogger(__name__)
+
+
+@shared_task(
+    name="jobs.sweep_stale", ignore_result=True, soft_time_limit=60, time_limit=120
+)
+def sweep_stale():
+    try:
+        count = sweep_stale_jobs(older_than=timedelta(minutes=5))
+    except Exception:
+        logger.exception("Could not sweep stale jobs periodically")
+        return
+    logger.info("Swept %s stale job(s)", count)
+    return count
 
 
 @shared_task(name="jobs.noop")
