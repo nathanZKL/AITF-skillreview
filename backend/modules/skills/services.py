@@ -1,7 +1,12 @@
 import math
 import re
 import string
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+from functools import cache
+
+import spacy
+from spacy.matcher import PhraseMatcher
 
 
 @dataclass(frozen=True)
@@ -41,6 +46,38 @@ class Move:
     rank_a: int
     rank_b: int
     changed_parts: list[str]
+
+
+@dataclass(frozen=True)
+class MentionRow:
+    key: str
+    employer: str
+    month: str
+    cluster_ids: frozenset[str]
+
+
+@dataclass(frozen=True)
+class MonthCounts:
+    month: str
+    mentions: int
+    employers: frozenset[str]
+    total: int
+
+
+@dataclass(frozen=True)
+class GrowthStats:
+    z: float | None
+    label: str
+
+
+@dataclass(frozen=True)
+class BarResult:
+    passes: bool
+    emerging: bool
+    z: float | None
+    burst_months: list[str]
+    postings_12m: int
+    employers_12m: int
 
 
 def tag(text: str, skills: list[SkillDef]) -> set[str]:
@@ -92,6 +129,25 @@ def cluster_phrases(
     return clusters
 
 
+def growth_stats(
+    recent_tagged: int,
+    recent_total: int,
+    prior_tagged: int,
+    prior_total: int,
+    min_count: int = 5,
+) -> GrowthStats:
+    tagged = recent_tagged + prior_tagged
+    if not (recent_total and prior_total) or tagged < min_count:
+        return GrowthStats(None, "not enough data")
+    difference = recent_tagged / recent_total - prior_tagged / prior_total
+    pooled = tagged / (recent_total + prior_total)
+    se = math.sqrt(pooled * (1 - pooled) * (1 / recent_total + 1 / prior_total))
+    z = difference / se if se else 0.0
+    return GrowthStats(
+        z, "rising" if z >= 1.96 else "falling" if z <= -1.96 else "flat"
+    )
+
+
 def score(
     counts: list[SkillCounts], weights: dict[str, float], min_count: int = 5
 ) -> list[ScoreRow]:
@@ -109,20 +165,19 @@ def score(
     rows = []
     for item in counts:
         growth = 0.5
-        label = "not enough data"
-        tagged = item.recent_tagged + item.prior_tagged
-        if item.recent_total and item.prior_total and tagged >= min_count:
+        label = growth_stats(
+            item.recent_tagged,
+            item.recent_total,
+            item.prior_tagged,
+            item.prior_total,
+            min_count,
+        ).label
+        if label != "not enough data":
             difference = (
                 item.recent_tagged / item.recent_total
                 - item.prior_tagged / item.prior_total
             )
             growth = max(0.0, min(1.0, difference * 10 + 0.5))
-            pooled = tagged / (item.recent_total + item.prior_total)
-            se = math.sqrt(
-                pooled * (1 - pooled) * (1 / item.recent_total + 1 / item.prior_total)
-            )
-            z = difference / se if se else 0.0
-            label = "rising" if z >= 1.96 else "falling" if z <= -1.96 else "flat"
         values = {
             "demand": item.tagged / item.total if item.total else 0.0,
             "growth": growth,
@@ -159,3 +214,201 @@ def compare(a: list[ScoreRow], b: list[ScoreRow]) -> list[Move]:
         if old.rank != new.rank or changed:
             moves.append(Move(skill_id, old.rank, new.rank, changed))
     return moves
+
+
+_RECOGNIZED = re.compile(
+    r"requirements|qualifications|responsibilities|what you(?:'ll| will) do"
+    r"|(?:what )?you have|skills|tech stack"
+)
+
+
+def _heading(line: str) -> bool | None:
+    # None: not a heading; otherwise whether it is a recognized one.
+    if len(line.split()) > 8:
+        return None
+    name = line.replace("\u2019", "'").strip("#*_: \t").lower()
+    recognized = bool(_RECOGNIZED.fullmatch(name))
+    is_heading = (
+        recognized
+        or re.match(r"#+\s", line)
+        or re.fullmatch(r"(\*\*|__).+\1", line)
+        or line.endswith(":")
+    )
+    return recognized if is_heading else None
+
+
+def evidence_sentences(text: str) -> list[str]:
+    everything, kept = [], []
+    found = in_kept = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        recognized = _heading(line)
+        if recognized is not None:
+            in_kept = recognized
+            found = found or recognized
+            continue
+        everything.append(line)
+        if in_kept:
+            kept.append(line)
+    sentences = []
+    for line in kept if found else everything:
+        line = re.sub(r"^[-*\u2022](\s+|$)", "", line)
+        for part in re.split(r"(?<=[.!?])\s+", line):
+            part = " ".join(part.split())
+            if part:
+                sentences.append(part)
+    return sentences
+
+
+def drop_boilerplate(
+    postings: list[tuple[str, list[str]]], min_repeats: int = 3
+) -> list[list[str]]:
+    def norm(sentence: str) -> str:
+        return " ".join(sentence.lower().split())
+
+    counts = Counter(
+        (employer, norm(sentence))
+        for employer, sentences in postings
+        for sentence in {norm(s) for s in sentences}
+    )
+    return [
+        [s for s in sentences if counts[(employer, norm(s))] < min_repeats]
+        for employer, sentences in postings
+    ]
+
+
+@cache
+def _nlp():
+    return spacy.blank("en")
+
+
+def dictionary_match(sentences: list[str], entries: list[SkillDef]) -> list[set[str]]:
+    nlp = _nlp()
+    matcher = PhraseMatcher(nlp.vocab, attr="LOWER")
+    for entry in entries:
+        aliases = {" ".join(alias.split()) for alias in entry.aliases} - {""}
+        if aliases:
+            matcher.add(entry.id, [nlp.make_doc(alias) for alias in sorted(aliases)])
+    results = []
+    for sentence in sentences:
+        doc = nlp.make_doc(" ".join(sentence.split()))
+        text = doc.text
+        found = set()
+        for match_id, start, end in matcher(doc):
+            span = doc[start:end]
+            before = text[span.start_char - 1 : span.start_char]
+            after = text[span.end_char : span.end_char + 1]
+            if not (re.match(r"\w", before) or re.match(r"\w", after)):
+                found.add(nlp.vocab.strings[match_id])
+        results.append(found)
+    return results
+
+
+def monthly_counts(
+    rows: list[MentionRow], cap: int = 20
+) -> dict[str, list[MonthCounts]]:
+    if any(not re.fullmatch(r"\d{4}-\d{2}", row.month) for row in rows):
+        raise ValueError("month must look like YYYY-MM")
+    if not rows:
+        return {}
+    groups = defaultdict(list)
+    for row in rows:
+        groups[(row.employer, row.month)].append(row)
+    kept = [
+        row
+        for group in groups.values()
+        for row in sorted(group, key=lambda r: r.key)[:cap]
+    ]
+    totals = Counter(row.month for row in kept)
+    mentions = defaultdict(Counter)
+    employers = defaultdict(lambda: defaultdict(set))
+    for row in kept:
+        for cluster in row.cluster_ids:
+            mentions[cluster][row.month] += 1
+            employers[cluster][row.month].add(row.employer)
+    first, last = min(row.month for row in rows), max(row.month for row in rows)
+    months = []
+    year, month = int(first[:4]), int(first[5:])
+    while f"{year:04d}-{month:02d}" <= last:
+        months.append(f"{year:04d}-{month:02d}")
+        year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+    clusters = sorted({c for row in rows for c in row.cluster_ids})
+    return {
+        cluster: [
+            MonthCounts(
+                m,
+                mentions[cluster][m],
+                frozenset(employers[cluster][m]),
+                totals[m],
+            )
+            for m in months
+        ]
+        for cluster in clusters
+    }
+
+
+def bursts(
+    counts: list[int], totals: list[int], s: float = 2.0, gamma: float = 1.0
+) -> list[bool]:
+    if len(counts) != len(totals):
+        raise ValueError("counts and totals must have equal lengths")
+    n = len(counts)
+    if not n or not sum(totals) or sum(counts) in (0, sum(totals)):
+        return [False] * n
+    p0 = sum(counts) / sum(totals)
+    probs = (p0, min(s * p0, 0.9999))
+    up = gamma * math.log(n)
+
+    def cost(p: float, r: int, d: int) -> float:
+        return -(r * math.log(p) + (d - r) * math.log(1 - p)) if d else 0.0
+
+    best = (0.0, math.inf)
+    back = []
+    for r, d in zip(counts, totals):
+        # Ties go to state 0: flags are True only when state 1 is strictly cheaper.
+        down = best[1] < best[0]
+        stay = best[1] < best[0] + up
+        back.append((down, stay))
+        best = (
+            min(best) + cost(probs[0], r, d),
+            min(best[0] + up, best[1]) + cost(probs[1], r, d),
+        )
+    state = int(best[1] < best[0])
+    states = []
+    for down, stay in reversed(back):
+        states.append(state)
+        state = int(stay) if state else int(down)
+    states.reverse()
+    return [bool(state) and d > 0 for state, d in zip(states, totals)]
+
+
+def candidate_bar(
+    series: list[MonthCounts],
+    status: str,
+    min_postings: int = 5,
+    min_employers: int = 3,
+) -> BarResult:
+    if status not in {"known", "gap", "new", "alias_review"}:
+        raise ValueError("unknown status")
+    if not series:
+        return BarResult(False, False, None, [], 0, 0)
+    last12 = series[-12:]
+    postings = sum(m.mentions for m in last12)
+    employers = len(frozenset().union(*(m.employers for m in last12)))
+    gate = postings >= min_postings and employers >= min_employers
+    z = None
+    if len(series) >= 12:
+        recent, prior = series[-6:], series[-12:-6]
+        z = growth_stats(
+            sum(m.mentions for m in recent),
+            sum(m.total for m in recent),
+            sum(m.mentions for m in prior),
+            sum(m.total for m in prior),
+        ).z
+    flags = bursts([m.mentions for m in series], [m.total for m in series])
+    emerging = len(series) >= 12 and (any(flags[-6:]) or (z is not None and z >= 1.96))
+    passes = gate and status != "alias_review" and (emerging or status == "gap")
+    burst_months = [m.month for m, flag in zip(series, flags) if flag]
+    return BarResult(passes, emerging, z, burst_months, postings, employers)
