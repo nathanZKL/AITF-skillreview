@@ -3,7 +3,7 @@
 import json
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from html import unescape
 from html.parser import HTMLParser
 from time import sleep as _sleep
@@ -149,7 +149,10 @@ def fetch_hn_who_is_hiring(fetch=_fetch, sleep=_sleep) -> list[Posting]:
             _date(hit.get("created_at")) or datetime.min.replace(tzinfo=UTC)
         ),
     )
-    thread_id = str(thread["objectID"])
+    return _hn_thread(str(thread["objectID"]), fetch, sleep)
+
+
+def _hn_thread(thread_id, fetch, sleep) -> list[Posting]:
     if not re.fullmatch(r"[0-9]+", thread_id):
         raise ValueError("invalid HN thread id")
     sleep(1)
@@ -175,6 +178,36 @@ def fetch_hn_who_is_hiring(fetch=_fetch, sleep=_sleep) -> list[Posting]:
             )
         )
     return postings
+
+
+def fetch_hn_history(since: date, fetch=_fetch, sleep=_sleep) -> list[Posting]:
+    """Collect every Who is hiring thread posted on or after `since`, newest first."""
+    cutoff = int(datetime(since.year, since.month, since.day, tzinfo=UTC).timestamp())
+    thread_ids, page, pages = [], 0, 1
+    while page < pages:
+        if page:
+            sleep(1)
+        data = _request(
+            "https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring"
+            f"&numericFilters=created_at_i%3E%3D{cutoff}&hitsPerPage=1000&page={page}",
+            fetch,
+        )
+        pages = data["nbPages"]
+        for hit in data["hits"]:
+            created = hit.get("created_at_i")
+            if created is None:
+                continue
+            if created < cutoff:
+                pages = 0  # hits are newest-first: nothing older is wanted
+                break
+            if (hit.get("title") or "").startswith("Ask HN: Who is hiring?"):
+                thread_ids.append(str(hit["objectID"]))
+        page += 1
+    return [
+        posting
+        for thread_id in dict.fromkeys(thread_ids)
+        for posting in _hn_thread(thread_id, fetch, sleep)
+    ]
 
 
 def collect(

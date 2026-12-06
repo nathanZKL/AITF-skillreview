@@ -1,5 +1,6 @@
 from dataclasses import FrozenInstanceError
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -287,3 +288,105 @@ def test_redirect_handler_refuses_redirect_without_opening_a_connection():
         services._NoRedirect().redirect_request(
             None, None, 302, "Found", {}, "http://localhost/private"
         )
+
+
+SINCE = date(2026, 11, 1)
+CUTOFF = int(datetime(2026, 11, 1, tzinfo=UTC).timestamp())
+
+
+def hn_page(n):
+    return (
+        "https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring"
+        f"&numericFilters=created_at_i%3E%3D{CUTOFF}&hitsPerPage=1000&page={n}"
+    )
+
+
+def hn_item(thread_id):
+    return f"https://hn.algolia.com/api/v1/items/{thread_id}"
+
+
+def hit(object_id, title, created_at_i=CUTOFF + 1):
+    return {"objectID": object_id, "title": title, "created_at_i": created_at_i}
+
+
+def test_hn_history_paginates_filters_threads_and_paces_every_request():
+    fetch, sleep, events = transport(
+        {
+            hn_page(0): {
+                "nbPages": 2,
+                "hits": [
+                    hit("200", "Ask HN: Who is hiring? (December 2026)"),
+                    hit("300", "Ask HN: Who wants to be hired? (December 2026)"),
+                ],
+            },
+            hn_page(1): {
+                "nbPages": 2,
+                "hits": [
+                    hit("301", "Ask HN: Freelancer? Seeking freelancer? (Nov 2026)"),
+                    hit("200", "Ask HN: Who is hiring? (December 2026)"),
+                    {"objectID": "999", "title": "Ask HN: Who is hiring? (no date)"},
+                    hit("100", "Ask HN: Who is hiring? (November 2026)"),
+                ],
+            },
+            hn_item(200): {
+                "children": [
+                    {"id": 201, "type": "comment", "text": "Alpha | Denver<p>Work"},
+                    {"id": 202, "type": "comment", "text": "Gone", "deleted": True},
+                ]
+            },
+            hn_item(100): {
+                "children": [{"id": 101, "type": "comment", "text": "Beta | Remote"}]
+            },
+        }
+    )
+    postings = services.fetch_hn_history(SINCE, fetch=fetch, sleep=sleep)
+    assert [(p.source, p.external_id, p.company) for p in postings] == [
+        ("hn", "201", "Alpha"),
+        ("hn", "101", "Beta"),
+    ]
+    assert events == [
+        hn_page(0),
+        ("sleep", 1),
+        hn_page(1),
+        ("sleep", 1),
+        hn_item(200),
+        ("sleep", 1),
+        hn_item(100),
+    ]
+    hosts = {urlsplit(e).netloc for e in events if isinstance(e, str)}
+    assert hosts <= {"hn.algolia.com"}
+
+
+def test_hn_history_stops_at_since_without_reading_more_hits_or_pages():
+    fetch, sleep, events = transport(
+        {
+            hn_page(0): {
+                "nbPages": 2,
+                "hits": [
+                    hit("200", "Ask HN: Who is hiring? (December 2026)"),
+                    hit("100", "Ask HN: Who is hiring? (October 2026)", CUTOFF - 1),
+                    hit("50", "Ask HN: Who is hiring? (September 2026)"),
+                ],
+            },
+            hn_item(200): {
+                "children": [{"id": 201, "type": "comment", "text": "Alpha | Denver"}]
+            },
+        }
+    )
+    postings = services.fetch_hn_history(SINCE, fetch=fetch, sleep=sleep)
+    assert [p.external_id for p in postings] == ["201"]
+    assert events == [hn_page(0), ("sleep", 1), hn_item(200)]
+
+
+def test_hn_history_rejects_untrusted_thread_id_before_item_fetch():
+    fetch, sleep, events = transport(
+        {
+            hn_page(0): {
+                "nbPages": 1,
+                "hits": [hit("../admin", "Ask HN: Who is hiring?")],
+            }
+        }
+    )
+    with pytest.raises(ValueError):
+        services.fetch_hn_history(SINCE, fetch=fetch, sleep=sleep)
+    assert events == [hn_page(0)]
