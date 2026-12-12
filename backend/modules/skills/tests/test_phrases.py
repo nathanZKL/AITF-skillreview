@@ -1,3 +1,7 @@
+import math
+import random
+from copy import deepcopy
+
 import pytest
 
 from modules.skills import services
@@ -112,3 +116,126 @@ def test_cluster_phrases_handles_extreme_nonzero_vector_magnitudes(scale):
 def test_cluster_phrases_rejects_mismatched_lengths(phrases, vectors):
     with pytest.raises(ValueError):
         services.cluster_phrases(phrases, vectors)
+
+
+def _legacy_cluster_phrases(phrases, vectors, threshold):
+    if len(phrases) != len(vectors):
+        raise ValueError("phrases and vectors must have equal lengths")
+    if vectors and any(len(vector) != len(vectors[0]) for vector in vectors):
+        raise ValueError("vectors must have equal dimensions")
+    clusters = []
+    heads = []
+    for phrase, vector in zip(phrases, vectors):
+        norm = math.hypot(*vector)
+        for cluster, (head, head_norm) in zip(clusters, heads):
+            similarity = (
+                sum((a / norm) * (b / head_norm) for a, b in zip(vector, head))
+                if norm and head_norm
+                else 0.0
+            )
+            # Equivalence is required only outside the approved boundary band.
+            assert abs(similarity - threshold) > 1e-9
+            if similarity >= threshold:
+                cluster.append(phrase)
+                break
+        else:
+            clusters.append([phrase])
+            heads.append((vector, norm))
+    return clusters
+
+
+@pytest.mark.parametrize("threshold", [0.25, 0.6, 0.85])
+def test_cluster_phrases_matches_seeded_legacy_reference(threshold):
+    rng = random.Random(20261206)
+    phrases = [f"phrase {index}" for index in range(300)]
+    vectors = []
+    for index in range(300):
+        if index % 5 == 4:
+            vector = [value + rng.gauss(0, 0.01) for value in vectors[index - 4]]
+        else:
+            vector = [rng.gauss(0, 1) for _ in range(32)]
+        vectors.append(vector)
+
+    expected = _legacy_cluster_phrases(phrases, vectors, threshold)
+    assert any(len(cluster) > 1 for cluster in expected)
+    assert services.cluster_phrases(phrases, vectors, threshold) == expected
+
+
+@pytest.mark.parametrize(
+    ("cosine", "expected"),
+    [
+        (0.6 + 1e-6, [["head", "phrase"]]),
+        (0.6 - 1e-6, [["head"], ["phrase"]]),
+        (0.6, [["head", "phrase"]]),
+    ],
+)
+def test_cluster_phrases_threshold_boundary_band(cosine, expected):
+    vector = [3, 4] if cosine == 0.6 else [cosine, math.sqrt(1.0 - cosine**2)]
+    assert (
+        services.cluster_phrases(
+            ["head", "phrase"],
+            [[1.0, 0.0], vector],
+            threshold=0.6,
+        )
+        == expected
+    )
+
+
+def test_cluster_phrases_prefers_first_head_over_more_similar_head():
+    assert services.cluster_phrases(
+        ["first", "second", "both"],
+        [[1.0, 0.0], [0.0, 1.0], [3, 4]],
+        threshold=0.6,
+    ) == [["first", "both"], ["second"]]
+
+
+@pytest.mark.parametrize(
+    "vectors",
+    [
+        [[0.0, 0.0], [1.0, 0.0]],
+        [[1.0, 0.0], [0.0, 0.0]],
+        [[0.0, 0.0], [0.0, 0.0]],
+        [[], []],
+    ],
+)
+@pytest.mark.parametrize("threshold", [0.0, 0.85])
+def test_cluster_phrases_zero_phrase_and_head_similarity(vectors, threshold):
+    expected = [["first", "second"]] if threshold == 0 else [["first"], ["second"]]
+    assert services.cluster_phrases(["first", "second"], vectors, threshold) == expected
+
+
+@pytest.mark.parametrize("scale", [1e308, 5e-324])
+def test_cluster_phrases_normalizes_multicomponent_extreme_magnitudes(scale):
+    assert services.cluster_phrases(
+        ["head", "same direction", "partial direction", "orthogonal"],
+        [
+            [scale] * 4 + [0.0] * 4,
+            [scale] * 4 + [0.0] * 4,
+            [scale] * 2 + [0.0] * 6,
+            [0.0] * 4 + [scale] * 4,
+        ],
+    ) == [["head", "same direction"], ["partial direction"], ["orthogonal"]]
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
+@pytest.mark.parametrize("position", [0, 1])
+def test_cluster_phrases_rejects_nonfinite_components(value, position):
+    vectors = [[1.0, 0.0], [1.0, 0.0]]
+    vectors[position][1] = value
+    with pytest.raises(ValueError):
+        services.cluster_phrases(["first", "second"], vectors)
+
+
+@pytest.mark.parametrize("phrases", [[], ["only"], ["head", "member", "other"]])
+def test_cluster_phrases_preserves_inputs_and_returns_plain_lists(phrases):
+    vectors = [[1.0, 0.0], [2.0, 0.0], [0.0, 1.0]][: len(phrases)]
+    original_phrases = phrases.copy()
+    original_vectors = deepcopy(vectors)
+
+    result = services.cluster_phrases(phrases, vectors)
+
+    assert phrases == original_phrases
+    assert vectors == original_vectors
+    assert type(result) is list
+    assert all(type(cluster) is list for cluster in result)
+    assert all(type(phrase) is str for cluster in result for phrase in cluster)
