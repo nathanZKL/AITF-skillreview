@@ -1,0 +1,223 @@
+import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { apiGet, apiPost } from "../../api/client";
+import { useAuth } from "../../app/auth";
+import type { Job, Page, Run, Skill } from "./types";
+
+export const POLL_MS = 2000;
+
+const DASH = "—";
+const COLUMNS = ["Rank", "Skill", "Total", "Demand", "Growth", "Gap", "Expert"];
+const isActive = (job: Job) => job.status === "queued" || job.status === "running";
+const message = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
+
+function SkillRow({ skill }: { skill: Skill }) {
+  const s = skill.score;
+  return (
+    <tr>
+      <td>{s ? s.rank : DASH}</td>
+      <td>{skill.name}</td>
+      <td>{s ? s.total.toFixed(2) : DASH}</td>
+      <td>{s ? s.demand.toFixed(2) : DASH}</td>
+      <td>{s ? `${s.growth.toFixed(2)} (${s.growth_label})` : DASH}</td>
+      <td>{s ? s.gap.toFixed(2) : DASH}</td>
+      <td>{s ? s.expert.toFixed(2) : DASH}</td>
+    </tr>
+  );
+}
+
+function LatestRun({ run }: { run: Run }) {
+  const failed = Object.entries(run.source_results).flatMap(([key, r]) =>
+    r.status === "failed" ? [[key, r.error]] : [],
+  );
+  return (
+    <section aria-labelledby="latest-run-heading">
+      <h2 id="latest-run-heading">Latest run</h2>
+      <p>Status: {run.status}</p>
+      <p>
+        Started: <time dateTime={run.started_at}>{new Date(run.started_at).toLocaleString()}</time>
+      </p>
+      <p>Postings: {run.posting_count}</p>
+      <p>Failed sources: {failed.length}</p>
+      {failed.length > 0 && (
+        <details>
+          <summary>Show failed sources</summary>
+          <ul>
+            {failed.map(([key, error]) => (
+              <li key={key}>
+                {key}: {error}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {run.message && <p>{run.message}</p>}
+    </section>
+  );
+}
+
+export function SkillsPage() {
+  const { user } = useAuth();
+  const departments = user?.departments ?? [];
+  const [selected, setSelected] = useState<number | null>(null);
+  const departmentId = selected ?? departments[0]?.id;
+  const [skills, setSkills] = useState<Skill[] | null>(null);
+  const [run, setRun] = useState<Run | null>(null);
+  // The run whose job is being polled; cleared once the job reaches a final status.
+  const [watch, setWatch] = useState<Run | null>(null);
+  const [job, setJob] = useState<Job | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [startError, setStartError] = useState<string | null>(null);
+  // Bumped on every department load, so a Start run or Cancel that finishes after a switch is ignored.
+  const loadCount = useRef(0);
+
+  useEffect(() => {
+    if (departmentId === undefined) return;
+    let active = true;
+    loadCount.current += 1;
+    setSkills(null);
+    setRun(null);
+    setWatch(null);
+    setJob(null);
+    setError(null);
+    setStartError(null);
+    Promise.all([
+      apiGet<Page<Skill>>(`/skills?department=${departmentId}`),
+      apiGet<Page<Run>>(`/runs?department=${departmentId}`),
+    ])
+      .then(([skillPage, runPage]) => {
+        if (!active) return;
+        const latest = runPage.results[0] ?? null;
+        setSkills(skillPage.results);
+        setRun(latest);
+        if (latest?.status === "running") setWatch(latest);
+      })
+      .catch((e: unknown) => {
+        if (active) setError(message(e, "Could not load skills."));
+      });
+    return () => {
+      active = false;
+    };
+  }, [departmentId]);
+
+  useEffect(() => {
+    if (!watch) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      try {
+        const next = await apiGet<Job>(`/jobs/${watch.job}`);
+        if (!active) return;
+        setJob(next);
+        if (isActive(next)) {
+          timer = setTimeout(() => void poll(), POLL_MS);
+          return;
+        }
+        const finished = await apiGet<Run>(`/runs/${watch.id}`);
+        const rescored =
+          finished.status === "succeeded"
+            ? await apiGet<Page<Skill>>(`/skills?department=${departmentId}`)
+            : null;
+        if (!active) return;
+        setRun(finished);
+        if (rescored) setSkills(rescored.results);
+        setWatch(null);
+      } catch (e) {
+        if (!active) return;
+        setError(message(e, "Could not follow the run."));
+        setWatch(null);
+      }
+    };
+    void poll();
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [watch, departmentId]);
+
+  const start = async () => {
+    setStartError(null);
+    const load = loadCount.current;
+    try {
+      const started = await apiPost<Run>("/runs", { department: departmentId });
+      if (load !== loadCount.current) return;
+      setRun(started);
+      setJob(null);
+      setWatch(started);
+    } catch (e) {
+      if (load !== loadCount.current) return;
+      setStartError(message(e, "Could not start the run."));
+    }
+  };
+
+  const cancel = async () => {
+    const load = loadCount.current;
+    try {
+      await apiPost(`/jobs/${job?.id}/cancel`);
+    } catch (e) {
+      if (load === loadCount.current) setError(message(e, "Could not cancel the run."));
+    }
+  };
+
+  const busy = watch !== null && (job === null || isActive(job));
+
+  return (
+    <main>
+      <h1>Skills</h1>
+      <label>
+        Department
+        <select value={departmentId} onChange={(e) => setSelected(Number(e.target.value))}>
+          {departments.map((d) => (
+            <option key={d.id} value={d.id}>
+              {d.code} - {d.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <button type="button" disabled={busy || departmentId === undefined} onClick={() => void start()}>
+        Start run
+      </button>
+      {error && <p role="alert">{error}</p>}
+      {startError && (
+        <div role="alert">
+          {startError} <Link to="/settings">Edit job sources in Settings</Link>
+        </div>
+      )}
+      {job && (
+        <p>
+          Job: {job.status}
+          {job.message && ` - ${job.message}`}
+        </p>
+      )}
+      {job && isActive(job) && (
+        <>
+          <progress max={100} value={job.progress} aria-label="Run progress" />
+          <button type="button" onClick={() => void cancel()}>
+            Cancel
+          </button>
+        </>
+      )}
+      {skills && (run ? <LatestRun run={run} /> : <p>No run yet.</p>)}
+      {skills && (
+        <table>
+          <caption>Skills by priority</caption>
+          <thead>
+            <tr>
+              {COLUMNS.map((c) => (
+                <th key={c} scope="col">
+                  {c}
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {skills.map((s) => (
+              <SkillRow key={s.id} skill={s} />
+            ))}
+          </tbody>
+        </table>
+      )}
+      <Link to="/">Back to home</Link>
+    </main>
+  );
+}

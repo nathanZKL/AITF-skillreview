@@ -14,6 +14,7 @@ export function HomePage() {
           <li key={d.id}>{d.name}</li>
         ))}
       </ul>
+      <Link to="/skills">Skills</Link>
       <Link to="/settings">Settings</Link>
       <button type="button" onClick={() => void signOut()}>Sign out</button>
     </main>

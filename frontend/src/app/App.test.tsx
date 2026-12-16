@@ -162,4 +162,36 @@ describe("App routing and sign-in", () => {
     expect(await screen.findByRole("heading", { name: "Departments" })).toBeTruthy();
     expect(screen.getByText("Computer Science")).toBeTruthy();
   });
+
+  test("signed-out user on /skills is redirected to the sign-in screen", async () => {
+    stubApi({ "/api/v2/auth/me": signedOut });
+
+    renderAt("/skills");
+
+    expect(await screen.findByRole("heading", { name: "Sign in" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Skills" })).toBeNull();
+  });
+
+  test("the home page links to /skills", async () => {
+    stubApi({ "/api/v2/auth/me": () => json(me) });
+
+    renderAt("/");
+
+    const link = await screen.findByRole("link", { name: "Skills" });
+    expect(link.getAttribute("href")).toBe("/skills");
+  });
+
+  test("signed-in user on /skills sees the Skills heading", async () => {
+    const empty = () => json({ count: 0, next: null, previous: null, results: [] });
+    stubApi({
+      "/api/v2/auth/me": () => json(me),
+      "/api/v2/skills?department=1": empty,
+      "/api/v2/runs?department=1": empty,
+    });
+
+    renderAt("/skills");
+
+    expect(await screen.findByRole("heading", { name: "Skills" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Sign in" })).toBeNull();
+  });
 });
