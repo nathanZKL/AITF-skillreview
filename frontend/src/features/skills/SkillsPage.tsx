@@ -82,6 +82,9 @@ export function SkillsPage() {
   const [watch, setWatch] = useState<Run | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // Kept apart from `error` so a successful refresh can clear it without hiding other errors.
+  const [skillsError, setSkillsError] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   // Start run waits for the first load, so a late runs list cannot replace a started run.
   const [loading, setLoading] = useState(true);
@@ -97,22 +100,31 @@ export function SkillsPage() {
     setWatch(null);
     setJob(null);
     setError(null);
+    setSkillsError(null);
     setStartError(null);
+    setStarting(false);
     setLoading(true);
-    const fail = (e: unknown) => {
-      if (active) setError(message(e, "Could not load skills."));
-    };
     // Skills and runs load independently, so one failing does not hide the other.
-    const skillsLoad = allSkills(departmentId, () => active).then((loaded) => {
-      // A finished run's refresh may already hold newer scores.
-      if (active) setSkills((current) => current ?? loaded);
-    }, fail);
-    const runsLoad = apiGet<Page<Run>>(`/runs?department=${departmentId}`).then((runPage) => {
-      if (!active) return;
-      const latest = runPage.results[0] ?? null;
-      setRun(latest);
-      if (latest?.status === "running") setWatch(latest);
-    }, fail);
+    const skillsLoad = allSkills(departmentId, () => active).then(
+      (loaded) => {
+        // A finished run's refresh may already hold newer scores.
+        if (active) setSkills((current) => current ?? loaded);
+      },
+      (e: unknown) => {
+        if (active) setSkillsError(message(e, "Could not load skills."));
+      },
+    );
+    const runsLoad = apiGet<Page<Run>>(`/runs?department=${departmentId}`).then(
+      (runPage) => {
+        if (!active) return;
+        const latest = runPage.results[0] ?? null;
+        setRun(latest);
+        if (latest?.status === "running") setWatch(latest);
+      },
+      (e: unknown) => {
+        if (active) setError(message(e, "Could not load runs."));
+      },
+    );
     void Promise.all([skillsLoad, runsLoad]).then(() => {
       if (active) setLoading(false);
     });
@@ -142,6 +154,7 @@ export function SkillsPage() {
           const rescored = await allSkills(watch.department, () => active);
           if (!active) return;
           setSkills(rescored);
+          setSkillsError(null);
         }
         setWatch(null);
       } catch (e) {
@@ -159,6 +172,7 @@ export function SkillsPage() {
 
   const start = async () => {
     setStartError(null);
+    setStarting(true);
     const load = loadCount.current;
     try {
       const started = await apiPost<Run>("/runs", { department: departmentId });
@@ -169,6 +183,8 @@ export function SkillsPage() {
     } catch (e) {
       if (load !== loadCount.current) return;
       setStartError(message(e, "Could not start the run."));
+    } finally {
+      if (load === loadCount.current) setStarting(false);
     }
   };
 
@@ -181,7 +197,10 @@ export function SkillsPage() {
     }
   };
 
-  const busy = watch !== null && (job === null || isActive(job));
+  // A watched run blocks Start until it is finished, so a new start cannot drop the run detail or
+  // the skills refresh of a succeeded job. A failed or cancelled job can be restarted at once.
+  const restartable = job?.status === "failed" || job?.status === "cancelled";
+  const busy = starting || (watch !== null && !restartable);
 
   return (
     <main>
@@ -200,6 +219,7 @@ export function SkillsPage() {
         Start run
       </button>
       {error && <p role="alert">{error}</p>}
+      {skillsError && <p role="alert">{skillsError}</p>}
       {startError && (
         <div role="alert">
           {startError} <Link to="/settings">Edit job sources in Settings</Link>

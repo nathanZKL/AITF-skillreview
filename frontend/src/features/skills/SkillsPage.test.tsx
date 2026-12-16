@@ -676,6 +676,100 @@ describe("SkillsPage Start run and polling", () => {
     expect(tableRows()).toEqual([PYTORCH_ROW, KUBERNETES_ROW]);
   });
 
+  test("Start run stays disabled until a succeeded run's scores land, so no start can drop them", async () => {
+    const user = setup();
+    let skillCalls = 0;
+    let finishRefresh: (res: Response) => void = () => {};
+    const { mock } = runningScene(
+      { job: job({ status: "succeeded", progress: 100 }), run: run() },
+      {
+        [`GET ${SKILLS_3}`]: () =>
+          ++skillCalls === 1
+            ? json(page([UNSCORED_PYTORCH, KUBERNETES]))
+            : new Promise<Response>((resolve) => {
+                finishRefresh = resolve;
+              }),
+      },
+    );
+    renderPage();
+    await waitFor(() => expect(skillCalls).toBe(2));
+    await waitFor(() => expect(region().textContent).toContain("Status: succeeded"));
+
+    expect(startButton().disabled).toBe(true);
+    await user.click(startButton());
+    expect(calls(mock, "POST", "/api/v2/runs")).toHaveLength(0);
+
+    await act(async () => finishRefresh(json(page([PYTORCH, KUBERNETES]))));
+
+    await waitFor(() => expect(tableRows()).toEqual([PYTORCH_ROW, KUBERNETES_ROW]));
+    expect(startButton().disabled).toBe(false);
+  });
+
+  test("Start run is disabled while its POST is pending, so a double click sends one POST", async () => {
+    const user = setup();
+    let finishPost: (res: Response) => void = () => {};
+    const { mock } = scene({
+      job: job(),
+      post: () =>
+        new Promise<Response>((resolve) => {
+          finishPost = resolve;
+        }),
+    });
+    renderPage();
+    await screen.findByRole("region", { name: "Latest run" });
+
+    await user.click(startButton());
+    await user.click(startButton());
+
+    expect(calls(mock, "POST", "/api/v2/runs")).toHaveLength(1);
+    expect(startButton().disabled).toBe(true);
+    await act(async () => finishPost(json(RUNNING, 201)));
+    expect(await screen.findByText(/Job: running/)).toBeTruthy();
+    expect(calls(mock, "POST", "/api/v2/runs")).toHaveLength(1);
+  });
+
+  test("a successful skills refresh clears the error of a failed first skills load", async () => {
+    let skillCalls = 0;
+    runningScene(
+      { job: job({ status: "succeeded", progress: 100 }), run: run() },
+      {
+        [`GET ${SKILLS_3}`]: () =>
+          ++skillCalls === 1
+            ? json({ error: { code: "error", message: "Skills are down.", details: {} } }, 500)
+            : json(page([PYTORCH, KUBERNETES])),
+      },
+    );
+    renderPage();
+
+    await waitFor(() => expect(tableRows()).toEqual([PYTORCH_ROW, KUBERNETES_ROW]));
+    expect(skillCalls).toBe(2);
+    expect(screen.queryByText(/Skills are down\./)).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("a successful skills refresh keeps an unrelated Cancel error", async () => {
+    const user = setup();
+    const { s } = runningScene(
+      {},
+      {
+        [`POST ${JOB_41}/cancel`]: () =>
+          json({ error: { code: "error", message: "Cancel failed.", details: {} } }, 500),
+      },
+    );
+    renderPage();
+    await screen.findByText(/Job: running/);
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Cancel failed.");
+
+    s.run = run();
+    s.skills = [skill({ score: score({ rank: 1, total: 0.9 }) }), KUBERNETES];
+    s.job = job({ status: "succeeded", progress: 100 });
+    await tick(POLL_MS + 100);
+
+    await waitFor(() => expect(tableRows()[0][0]).toBe("1"));
+    expect(screen.getByRole("alert").textContent).toContain("Cancel failed.");
+  });
+
   test("a failed skills refresh still shows the final run, with an alert", async () => {
     let skillCalls = 0;
     let failSkills: (res: Response) => void = () => {};
