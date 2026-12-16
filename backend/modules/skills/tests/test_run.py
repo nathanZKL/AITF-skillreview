@@ -1,3 +1,4 @@
+from collections import namedtuple
 from concurrent.futures import Future
 from contextlib import contextmanager
 from datetime import timedelta
@@ -8,6 +9,7 @@ from celery import current_app
 from django.db import connection, connections
 from django.db.models.query import QuerySet
 
+from modules.departments import services as departments
 from modules.ingest import services as ingest
 from modules.jobs import services as jobs
 from modules.skills import pipeline
@@ -19,6 +21,7 @@ pytestmark = pytest.mark.django_db(transaction=True)
 WEIGHTS = {"demand": 0.7, "growth": 0.1, "gap": 0.1, "expert": 0.1}
 WINDOWS = {"recent_days": 30, "prior_days": 90, "min_count": 1}
 STALE_RUN = "The job ended without finishing the run."
+Pair = namedtuple("Pair", "run job")
 
 
 class WorkerLost(BaseException):
@@ -376,6 +379,26 @@ def test_bad_thresholds_fail_run_and_job_with_a_clear_message_before_collecting(
     assert runs.job(started)["message"].startswith("Invalid thresholds")
 
 
+@pytest.mark.parametrize(
+    "thresholds, named",
+    [
+        ({"prior_days": 10**12}, "prior_days"),
+        ({"recent_days": 10**12, "prior_days": 10**12 + 1}, "recent_days"),
+    ],
+    ids=["huge-prior", "huge-recent"],
+)
+def test_a_threshold_beyond_the_longest_time_span_is_named_before_collecting(
+    runs, web, cs_skills, thresholds, named
+):
+    runs.set_settings(thresholds=thresholds)
+    web.greenhouse("acme", ("1", "Python."))
+    started = runs.start()
+    with pytest.raises(ValueError, match=f"Invalid thresholds: {named}"):
+        runs.execute(started)
+    assert web.calls == []
+    assert_ended(runs, started, "failed")
+
+
 # Skills snapshot
 
 
@@ -464,6 +487,8 @@ def test_losing_the_lock_to_a_redelivery_leaves_the_run_untouched(
     web.greenhouse("acme", ("1", "Python and SQL."))
     started = runs.start()
     original = pipeline.run_postings
+    finishes = []
+    finish_run = pipeline.finish_run
     with other_connection() as redelivery:
 
         def take_over(run_id):
@@ -471,10 +496,16 @@ def test_losing_the_lock_to_a_redelivery_leaves_the_run_untouched(
             take_lock(redelivery, started.job)
             return original(run_id)
 
+        def record_finish(*args, **kwargs):
+            finishes.append(args)
+            return finish_run(*args, **kwargs)
+
         monkeypatch.setattr(pipeline, "run_postings", take_over)
+        monkeypatch.setattr(pipeline, "finish_run", record_finish)
         with pytest.raises(jobs.JobLockLost):
             runs.execute(started)
         assert holders(redelivery, started.job)
+    assert finishes == []
     assert runs.run(started)["status"] == "running"
     assert runs.job(started)["status"] == "running"
     assert finish_events(runs, started) == []
@@ -606,6 +637,49 @@ def test_a_delivery_for_a_succeeded_job_changes_nothing(runs, web, cs_skills):
 
 
 # Errors
+
+
+def start_me_run(runs):
+    version = departments.get_settings(runs.me.pk)["version"]
+    departments.update_settings(
+        runs.me.pk, version, {"sources": {"greenhouse": ["acme"]}}, runs.admin
+    )
+    with runs.capture(execute=True):
+        response = runs.client(runs.multi).post(
+            "/api/v2/runs", {"department": runs.me.pk}, format="json"
+        )
+    assert response.status_code == 201, response.content
+    body = response.json()
+    return Pair(body["id"], body["job"])
+
+
+def assert_untouched(runs, started):
+    assert runs.run(started)["status"] == "running"
+    assert [event["action"] for event in runs.events(started)] == ["start"]
+    assert not RunSkills.objects.filter(run_id=started.run).exists()
+    runs.assert_nothing_written(started)
+
+
+def test_a_run_of_another_job_is_left_untouched(runs, web, cs_skills):
+    web.greenhouse("acme", ("1", "Python."))
+    cs_run = runs.start()
+    me_run = start_me_run(runs)
+    with pytest.raises(RuntimeError, match="does not belong"):
+        runs.execute(Pair(me_run.run, cs_run.job))
+    assert web.calls == []
+    assert_untouched(runs, me_run)
+
+
+def test_a_skipped_delivery_leaves_a_run_of_another_job_untouched(runs, web, cs_skills):
+    web.greenhouse("acme", ("1", "Python."))
+    cs_run = runs.start()
+    runs.cancel(cs_run.job)
+    runs.execute(cs_run)
+    assert_ended(runs, cs_run, "cancelled")
+    me_run = start_me_run(runs)
+    with pytest.raises(RuntimeError, match="does not belong"):
+        runs.execute(Pair(me_run.run, cs_run.job))
+    assert_untouched(runs, me_run)
 
 
 def test_a_collection_error_fails_run_and_job(runs, web, cs_skills):

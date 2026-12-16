@@ -110,6 +110,10 @@ def load_config(config_dir: Path) -> None:
 
 def execute(job_id, run_id, **collect_options):
     with job_context(job_id) as execution:
+        # Checked before any path below may finish the run.
+        run = get_run(run_id)
+        if run["job_id"] != job_id:
+            raise RuntimeError(f"Run {run_id} does not belong to job {job_id}.")
         if execution is None:
             status = job_status(job_id)
             if status in ("cancelled", "failed"):
@@ -118,7 +122,7 @@ def execute(job_id, run_id, **collect_options):
                 )
             return
         try:
-            _body(execution, job_id, run_id, collect_options)
+            _body(execution, run, collect_options)
         except JobLockLost:
             raise
         except JobCancelled:
@@ -139,6 +143,11 @@ def _thresholds(settings):
         raise ValueError("Invalid thresholds: every value must be a whole number.")
     if not 1 <= recent < prior:
         raise ValueError("Invalid thresholds: need 1 <= recent_days < prior_days.")
+    for name, days in (("recent_days", recent), ("prior_days", prior)):
+        if days > timedelta.max.days:
+            raise ValueError(
+                f"Invalid thresholds: {name} must be at most {timedelta.max.days}."
+            )
     if minimum < 1:
         raise ValueError("Invalid thresholds: min_count must be at least 1.")
     return recent, prior, minimum
@@ -168,10 +177,8 @@ def _snapshot(run_id, department_id):
         return skills
 
 
-def _body(execution, job_id, run_id, collect_options):
-    run = get_run(run_id)
-    if run["job_id"] != job_id:
-        raise RuntimeError(f"Run {run_id} does not belong to job {job_id}.")
+def _body(execution, run, collect_options):
+    run_id = run["id"]
     recent_days, prior_days, min_count = _thresholds(run["settings"]["thresholds"])
     weights = run["settings"]["weights"]
     snapshot = _snapshot(run_id, run["department_id"])
@@ -223,6 +230,8 @@ def _body(execution, job_id, run_id, collect_options):
     ids = {s["key"]: s["id"] for s in snapshot}
     now = timezone.now()
     with transaction.atomic():
+        # A delivery that lost its lock must not write, even to be rolled back.
+        execution.check_lock()
         PostingTag.objects.bulk_create(
             PostingTag(run_id=run_id, posting_id=posting_id, skill_id=ids[key])
             for posting_id, key in tags

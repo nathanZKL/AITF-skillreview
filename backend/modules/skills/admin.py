@@ -31,12 +31,13 @@ class SkillAdmin(ReadOnlyAdmin):
 
 @admin.register(RunSkills)
 class RunSkillsAdmin(ReadOnlyAdmin):
-    list_display = ("id", "run")
+    list_display = fields = readonly_fields = ("id", "run_id", "skills")
 
 
 @admin.register(PostingTag)
 class PostingTagAdmin(ReadOnlyAdmin):
-    list_display = ("id", "run", "posting", "skill")
+    # Raw ids: a relation here would make the admin join ingest tables.
+    list_display = fields = readonly_fields = ("id", "run_id", "posting_id", "skill_id")
 
     def get_queryset(self, request):
         return (
@@ -48,7 +49,21 @@ class PostingTagAdmin(ReadOnlyAdmin):
 
 @admin.register(Score)
 class ScoreAdmin(ReadOnlyAdmin):
-    list_display = ("id", "skill", "run", "rank", "total", "growth_label")
+    list_display = ("id", "skill_id", "run_id", "rank", "total", "growth_label")
+    fields = readonly_fields = (
+        "id",
+        "skill_id",
+        "run_id",
+        "scored_at",
+        "demand",
+        "growth",
+        "gap",
+        "expert",
+        "total",
+        "rank",
+        "growth_label",
+        "counts",
+    )
 
     def get_queryset(self, request):
         return (
