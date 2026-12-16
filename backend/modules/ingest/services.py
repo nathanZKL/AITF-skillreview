@@ -238,3 +238,33 @@ def collect(
         except Exception as exc:
             errors[f"{source}:{name}"] = str(exc)
     return CollectResult(postings, errors)
+
+
+def collect_run(run_id, on_source=None, fetch=_fetch, sleep=_sleep):
+    from . import runs
+
+    return runs.collect_run(run_id, on_source, fetch, sleep)
+
+
+def run_postings(run_id):
+    from . import runs
+
+    return runs.run_postings(run_id)
+
+
+def get_run(run_id):
+    from . import runs
+
+    return runs.get_run(run_id)
+
+
+def finish_run(run_id, status, message="", summary=None):
+    from . import runs
+
+    return runs.finish_run(run_id, status, message, summary)
+
+
+def latest_finished_run(department_id):
+    from . import runs
+
+    return runs.latest_finished_run(department_id)
