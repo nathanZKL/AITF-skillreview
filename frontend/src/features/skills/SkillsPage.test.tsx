@@ -295,7 +295,7 @@ describe("SkillsPage", () => {
     const user = userEvent.setup();
     let finishRuns: (res: Response) => void = () => {};
     const { mock } = scene(
-      { job: job() },
+      { job: job(), skills: [UNSCORED_PYTORCH, KUBERNETES] },
       {
         [`GET ${RUNS_3}`]: () =>
           new Promise<Response>((resolve) => {
@@ -609,6 +609,73 @@ describe("SkillsPage Start run and polling", () => {
     expect(calls(mock, "GET", SKILLS_3)).toHaveLength(1);
   });
 
+  test("a skills refresh stops following next after unmount", async () => {
+    let skillCalls = 0;
+    let finishRefresh: (res: Response) => void = () => {};
+    const { mock } = runningScene(
+      { job: job({ status: "succeeded", progress: 100 }), run: run() },
+      {
+        [`GET ${SKILLS_3}`]: () =>
+          ++skillCalls === 1
+            ? json(page([UNSCORED_PYTORCH, KUBERNETES]))
+            : new Promise<Response>((resolve) => {
+                finishRefresh = resolve;
+              }),
+        [`GET ${SKILLS_3_PAGE_2}`]: () => json(page([KUBERNETES])),
+      },
+    );
+    const { unmount } = renderPage();
+    await waitFor(() => expect(skillCalls).toBe(2));
+
+    unmount();
+    await act(async () => finishRefresh(json({ count: 2, next: `http://testserver${SKILLS_3_PAGE_2}`, previous: null, results: [UNSCORED_PYTORCH] })));
+    await tick(100);
+
+    expect(calls(mock, "GET", SKILLS_3_PAGE_2)).toHaveLength(0);
+  });
+
+  test("a failed second skills page still shows a running run, polls its job and offers Cancel", async () => {
+    const { mock } = runningScene(
+      {},
+      {
+        ...twoPages(UNSCORED_PYTORCH, KUBERNETES),
+        [`GET ${SKILLS_3_PAGE_2}`]: () =>
+          json({ error: { code: "error", message: "Page two is down.", details: {} } }, 500),
+      },
+    );
+    renderPage();
+
+    expect((await screen.findByRole("alert")).textContent).toContain("Page two is down.");
+    expect(await screen.findByText(/Job: running/)).toBeTruthy();
+    expect(calls(mock, "GET", JOB_41).length).toBeGreaterThanOrEqual(1);
+    expect(region().textContent).toContain("Status: running");
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
+    expect(startButton().disabled).toBe(true);
+  });
+
+  test("a late first skills load does not replace the scores from a finished run's refresh", async () => {
+    let skillCalls = 0;
+    let finishInitial: (res: Response) => void = () => {};
+    runningScene(
+      { job: job({ status: "succeeded", progress: 100 }), run: run() },
+      {
+        [`GET ${SKILLS_3}`]: () =>
+          ++skillCalls === 1
+            ? new Promise<Response>((resolve) => {
+                finishInitial = resolve;
+              })
+            : json(page([PYTORCH, KUBERNETES])),
+      },
+    );
+    renderPage();
+    await waitFor(() => expect(tableRows()).toEqual([PYTORCH_ROW, KUBERNETES_ROW]));
+
+    await act(async () => finishInitial(json(page([UNSCORED_PYTORCH, KUBERNETES]))));
+    await tick(100);
+
+    expect(tableRows()).toEqual([PYTORCH_ROW, KUBERNETES_ROW]);
+  });
+
   test("a failed skills refresh still shows the final run, with an alert", async () => {
     let skillCalls = 0;
     let failSkills: (res: Response) => void = () => {};
@@ -748,7 +815,7 @@ describe("SkillsPage Start run and polling", () => {
 
       await pickMechanics(user);
       await screen.findByText("CAD");
-      await act(async () => finishSkills(json(page([PYTORCH]))));
+      await act(async () => finishSkills(json(page([UNSCORED_PYTORCH]))));
       await flush();
 
       expect(screen.queryByText("PyTorch")).toBeNull();
@@ -810,6 +877,32 @@ describe("SkillsPage Start run and polling", () => {
       expect(screen.queryByText(/Job: /)).toBeNull();
       expect(screen.queryByRole("progressbar")).toBeNull();
       expect(calls(mock, "GET", JOB_41)).toHaveLength(0);
+    });
+
+    test("an initial skills load stops following next after switching department", async () => {
+      const user = setup();
+      let finishFirst: (res: Response) => void = () => {};
+      const { mock } = scene(
+        { user: me([CS, ME]), runs: [] },
+        {
+          ...meExtras(),
+          [`GET ${SKILLS_3}`]: () =>
+            new Promise<Response>((resolve) => {
+              finishFirst = resolve;
+            }),
+          [`GET ${SKILLS_3_PAGE_2}`]: () => json(page([KUBERNETES])),
+        },
+      );
+      renderPage();
+      await waitFor(() => expect(calls(mock, "GET", SKILLS_3)).toHaveLength(1));
+
+      await pickMechanics(user);
+      await screen.findByText("CAD");
+      await act(async () => finishFirst(json({ count: 2, next: `http://testserver${SKILLS_3_PAGE_2}`, previous: null, results: [UNSCORED_PYTORCH] })));
+      await flush();
+
+      expect(calls(mock, "GET", SKILLS_3_PAGE_2)).toHaveLength(0);
+      expect(screen.queryByText("PyTorch")).toBeNull();
     });
 
     test("a late Cancel error for the old department shows no alert", async () => {

@@ -11,11 +11,11 @@ const COLUMNS = ["Rank", "Skill", "Total", "Demand", "Growth", "Gap", "Expert"];
 const isActive = (job: Job) => job.status === "queued" || job.status === "running";
 const message = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
 
-// The table is one ranked list, so follow `next` to the last page.
-async function allSkills(departmentId: number): Promise<Skill[]> {
+// The table is one ranked list, so follow `next` to the last page, unless the caller is gone.
+async function allSkills(departmentId: number, isActive: () => boolean): Promise<Skill[]> {
   const skills: Skill[] = [];
   let path: string | null = `/skills?department=${departmentId}`;
-  while (path) {
+  while (path && isActive()) {
     const page: Page<Skill> = await apiGet<Page<Skill>>(path);
     skills.push(...page.results);
     // `next` is an absolute URL; apiGet takes the path under /api/v2.
@@ -76,7 +76,8 @@ export function SkillsPage() {
   const [selected, setSelected] = useState<number | null>(null);
   const departmentId = selected ?? departments[0]?.id;
   const [skills, setSkills] = useState<Skill[] | null>(null);
-  const [run, setRun] = useState<Run | null>(null);
+  // undefined until the runs list arrives; null when the department has no run.
+  const [run, setRun] = useState<Run | null | undefined>(undefined);
   // The run whose job is being polled; cleared once the job reaches a final status.
   const [watch, setWatch] = useState<Run | null>(null);
   const [job, setJob] = useState<Job | null>(null);
@@ -92,26 +93,29 @@ export function SkillsPage() {
     let active = true;
     loadCount.current += 1;
     setSkills(null);
-    setRun(null);
+    setRun(undefined);
     setWatch(null);
     setJob(null);
     setError(null);
     setStartError(null);
     setLoading(true);
-    Promise.all([allSkills(departmentId), apiGet<Page<Run>>(`/runs?department=${departmentId}`)])
-      .then(([loadedSkills, runPage]) => {
-        if (!active) return;
-        const latest = runPage.results[0] ?? null;
-        setSkills(loadedSkills);
-        setRun(latest);
-        if (latest?.status === "running") setWatch(latest);
-      })
-      .catch((e: unknown) => {
-        if (active) setError(message(e, "Could not load skills."));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    const fail = (e: unknown) => {
+      if (active) setError(message(e, "Could not load skills."));
+    };
+    // Skills and runs load independently, so one failing does not hide the other.
+    const skillsLoad = allSkills(departmentId, () => active).then((loaded) => {
+      // A finished run's refresh may already hold newer scores.
+      if (active) setSkills((current) => current ?? loaded);
+    }, fail);
+    const runsLoad = apiGet<Page<Run>>(`/runs?department=${departmentId}`).then((runPage) => {
+      if (!active) return;
+      const latest = runPage.results[0] ?? null;
+      setRun(latest);
+      if (latest?.status === "running") setWatch(latest);
+    }, fail);
+    void Promise.all([skillsLoad, runsLoad]).then(() => {
+      if (active) setLoading(false);
+    });
     return () => {
       active = false;
     };
@@ -135,7 +139,7 @@ export function SkillsPage() {
         if (!active) return;
         setRun(finished);
         if (finished.status === "succeeded") {
-          const rescored = await allSkills(watch.department);
+          const rescored = await allSkills(watch.department, () => active);
           if (!active) return;
           setSkills(rescored);
         }
@@ -215,7 +219,7 @@ export function SkillsPage() {
           </button>
         </>
       )}
-      {skills && (run ? <LatestRun run={run} /> : <p>No run yet.</p>)}
+      {run ? <LatestRun run={run} /> : run === null && <p>No run yet.</p>}
       {skills && (
         <table>
           <caption>Skills by priority</caption>
