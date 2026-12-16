@@ -149,8 +149,7 @@ class JobExecution:
         Job.objects.filter(pk=self.job.pk).update(
             status=Job.Status.SUCCEEDED, progress=100, finished_at=timezone.now()
         )
-        # A rollback must leave the normal success/failure paths in force.
-        transaction.on_commit(lambda: setattr(self, "completed", True))
+        self.completed = True
 
 
 def _unlock_job(job_id):
@@ -251,20 +250,26 @@ def job_context(job_id):
         )
         try:
             yield execution
-            if not execution.completed:
+            if execution.completed:
+                # The caller's transaction may have rolled back complete()'s write.
+                execution.check_lock()
+                if job_status(job_id) != Job.Status.SUCCEEDED:
+                    raise RuntimeError("Job completion was rolled back.")
+            else:
                 execution.check_cancelled()
         except JobLockLost:
             raise
+        # Final updates spare a success that complete() already committed.
         except JobCancelled:
             execution.check_lock()
-            Job.objects.filter(pk=job_id).update(
+            Job.objects.filter(pk=job_id, status=Job.Status.RUNNING).update(
                 status=Job.Status.CANCELLED,
                 message="Cancelled",
                 finished_at=timezone.now(),
             )
         except Exception as exc:
             execution.check_lock()
-            Job.objects.filter(pk=job_id).update(
+            Job.objects.filter(pk=job_id, status=Job.Status.RUNNING).update(
                 status=Job.Status.FAILED, message=str(exc), finished_at=timezone.now()
             )
             raise
@@ -283,7 +288,7 @@ def job_context(job_id):
             lock_lost = True
             _recover_lost_lock(job_id)
         else:
-            Job.objects.filter(pk=job_id).update(
+            Job.objects.filter(pk=job_id, status=Job.Status.RUNNING).update(
                 status=Job.Status.FAILED, message=str(exc), finished_at=timezone.now()
             )
         raise

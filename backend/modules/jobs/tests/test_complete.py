@@ -195,3 +195,51 @@ def test_complete_after_lock_loss_raises_job_lock_lost(job_factory):
     )
     assert job.finished_at is not None
     assert lock_holders(job.pk) == set()
+
+
+@pytest.mark.parametrize("level", ["savepoint", "outer"])
+def test_rolled_back_complete_fails_job_when_body_returns(level, job_factory):
+    def body(execution):
+        with transaction.atomic():
+            if level == "savepoint":
+                with transaction.atomic():
+                    execution.complete()
+                    transaction.set_rollback(True)
+            else:
+                execution.complete()
+                transaction.set_rollback(True)
+
+    _, job, result = run_task(body, job_factory, throw=False)
+    assert result.failed()
+    assert job.status == "failed"
+    assert job.message == "Job completion was rolled back."
+    assert job.progress == 0
+    assert job.finished_at is not None
+    assert lock_holders(job.pk) == set()
+
+
+@pytest.mark.parametrize("swallowed", [False, True])
+def test_failing_commit_callback_keeps_committed_success(swallowed, job_factory):
+    seen = {}
+
+    def boom():
+        raise RuntimeError("callback failure")
+
+    def body(execution):
+        try:
+            with transaction.atomic():
+                transaction.on_commit(boom)
+                execution.complete()
+        except RuntimeError:
+            seen["row"] = models.Job.objects.values(
+                "status", "progress", "finished_at"
+            ).get(pk=execution.job.pk)
+            if not swallowed:
+                raise
+
+    _, job, result = run_task(body, job_factory, throw=False)
+    assert seen["row"]["status"] == "succeeded"
+    assert result.failed() is not swallowed
+    assert (job.status, job.progress, job.message) == ("succeeded", 100, "")
+    assert job.finished_at == seen["row"]["finished_at"]
+    assert lock_holders(job.pk) == set()
