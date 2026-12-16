@@ -91,6 +91,10 @@ def cancel(job_id, user):
     return job
 
 
+def job_status(job_id: int) -> str:
+    return Job.objects.values_list("status", flat=True).get(pk=job_id)
+
+
 class JobCancelled(Exception):
     pass
 
@@ -103,6 +107,7 @@ class JobExecution:
     def __init__(self, job, backend_pid):
         self.job = job
         self.backend_pid = backend_pid
+        self.completed = False
 
     def check_lock(self):
         try:
@@ -130,6 +135,22 @@ class JobExecution:
         self.check_lock()
         if Job.objects.values_list("cancel_requested", flat=True).get(pk=self.job.pk):
             raise JobCancelled
+
+    def complete(self) -> None:
+        if not connection.in_atomic_block:
+            raise RuntimeError("complete() must run inside a transaction.")
+        self.check_lock()
+        if (
+            Job.objects.select_for_update()
+            .values_list("cancel_requested", flat=True)
+            .get(pk=self.job.pk)
+        ):
+            raise JobCancelled
+        Job.objects.filter(pk=self.job.pk).update(
+            status=Job.Status.SUCCEEDED, progress=100, finished_at=timezone.now()
+        )
+        # A rollback must leave the normal success/failure paths in force.
+        transaction.on_commit(lambda: setattr(self, "completed", True))
 
 
 def _unlock_job(job_id):
@@ -230,7 +251,8 @@ def job_context(job_id):
         )
         try:
             yield execution
-            execution.check_cancelled()
+            if not execution.completed:
+                execution.check_cancelled()
         except JobLockLost:
             raise
         except JobCancelled:
@@ -247,10 +269,13 @@ def job_context(job_id):
             )
             raise
         else:
-            execution.check_lock()
-            Job.objects.filter(pk=job_id).update(
-                status=Job.Status.SUCCEEDED, progress=100, finished_at=timezone.now()
-            )
+            if not execution.completed:
+                execution.check_lock()
+                Job.objects.filter(pk=job_id).update(
+                    status=Job.Status.SUCCEEDED,
+                    progress=100,
+                    finished_at=timezone.now(),
+                )
     except JobLockLost as exc:
         try:
             execution.check_lock()
