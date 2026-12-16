@@ -13,7 +13,7 @@ export type Run = {
   posting_count: number;
   source_results: Record<string, SourceResult>;
   settings: {
-    weights: Record<string, number>;
+    weights: { demand: number; growth: number; gap: number; expert: number };
     thresholds: Record<string, unknown>;
     sources: Sources;
     version: number;
@@ -49,7 +49,7 @@ export type Job = {
   status: JobStatus;
   progress: number;
   message: string;
-  department: number | null;
+  department: number;
   created_at: string;
   finished_at: string | null;
 };

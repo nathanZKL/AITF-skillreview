@@ -11,6 +11,20 @@ const COLUMNS = ["Rank", "Skill", "Total", "Demand", "Growth", "Gap", "Expert"];
 const isActive = (job: Job) => job.status === "queued" || job.status === "running";
 const message = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
 
+// The table is one ranked list, so follow `next` to the last page.
+async function allSkills(departmentId: number): Promise<Skill[]> {
+  const skills: Skill[] = [];
+  let path: string | null = `/skills?department=${departmentId}`;
+  while (path) {
+    const page: Page<Skill> = await apiGet<Page<Skill>>(path);
+    skills.push(...page.results);
+    // `next` is an absolute URL; apiGet takes the path under /api/v2.
+    const next = page.next ? new URL(page.next, window.location.origin) : null;
+    path = next && next.pathname.replace(/^\/api\/v2/, "") + next.search;
+  }
+  return skills;
+}
+
 function SkillRow({ skill }: { skill: Skill }) {
   const s = skill.score;
   return (
@@ -68,6 +82,8 @@ export function SkillsPage() {
   const [job, setJob] = useState<Job | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [startError, setStartError] = useState<string | null>(null);
+  // Start run waits for the first load, so a late runs list cannot replace a started run.
+  const [loading, setLoading] = useState(true);
   // Bumped on every department load, so a Start run or Cancel that finishes after a switch is ignored.
   const loadCount = useRef(0);
 
@@ -81,19 +97,20 @@ export function SkillsPage() {
     setJob(null);
     setError(null);
     setStartError(null);
-    Promise.all([
-      apiGet<Page<Skill>>(`/skills?department=${departmentId}`),
-      apiGet<Page<Run>>(`/runs?department=${departmentId}`),
-    ])
-      .then(([skillPage, runPage]) => {
+    setLoading(true);
+    Promise.all([allSkills(departmentId), apiGet<Page<Run>>(`/runs?department=${departmentId}`)])
+      .then(([loadedSkills, runPage]) => {
         if (!active) return;
         const latest = runPage.results[0] ?? null;
-        setSkills(skillPage.results);
+        setSkills(loadedSkills);
         setRun(latest);
         if (latest?.status === "running") setWatch(latest);
       })
       .catch((e: unknown) => {
         if (active) setError(message(e, "Could not load skills."));
+      })
+      .finally(() => {
+        if (active) setLoading(false);
       });
     return () => {
       active = false;
@@ -101,7 +118,8 @@ export function SkillsPage() {
   }, [departmentId]);
 
   useEffect(() => {
-    if (!watch) return;
+    // After a switch this effect runs once more with the old watch before it is cleared.
+    if (!watch || watch.department !== departmentId) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = async () => {
@@ -114,13 +132,13 @@ export function SkillsPage() {
           return;
         }
         const finished = await apiGet<Run>(`/runs/${watch.id}`);
-        const rescored =
-          finished.status === "succeeded"
-            ? await apiGet<Page<Skill>>(`/skills?department=${departmentId}`)
-            : null;
         if (!active) return;
         setRun(finished);
-        if (rescored) setSkills(rescored.results);
+        if (finished.status === "succeeded") {
+          const rescored = await allSkills(watch.department);
+          if (!active) return;
+          setSkills(rescored);
+        }
         setWatch(null);
       } catch (e) {
         if (!active) return;
@@ -174,7 +192,7 @@ export function SkillsPage() {
           ))}
         </select>
       </label>
-      <button type="button" disabled={busy || departmentId === undefined} onClick={() => void start()}>
+      <button type="button" disabled={busy || loading || departmentId === undefined} onClick={() => void start()}>
         Start run
       </button>
       {error && <p role="alert">{error}</p>}
