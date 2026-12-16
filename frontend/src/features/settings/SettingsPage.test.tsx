@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, test, vi } from "vitest";
@@ -265,5 +265,292 @@ describe("SettingsPage", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(patches(mock, SETTINGS_2)).toHaveLength(1));
     expect(sentBody(patches(mock, SETTINGS_2)[0])).toEqual({ version: 1, weights: ME_WEIGHTS });
+  });
+});
+
+describe("SettingsPage job sources", () => {
+  const withSources = (sources: unknown, version: number) => ({
+    ...settingsFor(1, CS_WEIGHTS, version),
+    sources,
+  });
+  const STORED = { hn: true, lever: ["acme"], greenhouse: ["stripe", "ramp"] };
+  const STORED_LINES = "greenhouse:stripe\ngreenhouse:ramp\nlever:acme\nhn";
+
+  const sourcesBox = () => screen.getByRole("textbox", { name: "Job sources" }) as HTMLTextAreaElement;
+  const setSources = (text: string) => fireEvent.change(sourcesBox(), { target: { value: text } });
+  const saveSources = (user: ReturnType<typeof userEvent.setup>) =>
+    user.click(screen.getByRole("button", { name: "Save sources" }));
+  const flush = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
+
+  /** Renders the page with the given stored sources and waits for the sources form. */
+  async function openPage(sources: unknown, patch?: Handler) {
+    const mock = stubApi({
+      "GET /api/v2/auth/me": () => json(me([CS])),
+      [`GET ${SETTINGS_1}`]: () => json(withSources(sources, 1)),
+      ...(patch ? { [`PATCH ${SETTINGS_1}`]: patch } : {}),
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Job sources" });
+    return mock;
+  }
+
+  const echo: Handler = (init) => {
+    const { version, sources } = JSON.parse(String(init?.body)) as {
+      version: number;
+      sources: unknown;
+    };
+    return json(withSources(sources, version + 1));
+  };
+
+  test("stored sources show as lines: greenhouse boards, then lever companies, then hn", async () => {
+    await openPage(STORED);
+
+    expect(sourcesBox().value).toBe(STORED_LINES);
+    expect(screen.getByRole("button", { name: "Save sources" })).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByText(/One per line: greenhouse:<board>, lever:<company> or hn\./)).toBeTruthy();
+  });
+
+  test("empty stored sources show an empty textarea", async () => {
+    await openPage({});
+
+    expect(sourcesBox().value).toBe("");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("Save sources sends exactly version and the parsed sources, trimmed, blank lines ignored", async () => {
+    const user = userEvent.setup();
+    const mock = await openPage({}, echo);
+
+    setSources("  greenhouse:stripe  \n\n\tlever:acme\n  \ngreenhouse:ramp\nlever:beta-co\n hn  \n");
+    await saveSources(user);
+
+    expect((await screen.findByRole("status")).textContent).toContain("Settings saved.");
+    const [first] = patches(mock, SETTINGS_1);
+    expect(new Headers(first[1]?.headers).get("X-CSRFToken")).toBe("tok123");
+    expect(sentBody(first)).toStrictEqual({
+      version: 1,
+      sources: { greenhouse: ["stripe", "ramp"], lever: ["acme", "beta-co"], hn: true },
+    });
+    expect(patches(mock, SETTINGS_1)).toHaveLength(1);
+  });
+
+  test("Save sources includes only the keys that have entries", async () => {
+    const user = userEvent.setup();
+    const mock = await openPage({}, echo);
+
+    setSources("lever:acme");
+    await saveSources(user);
+
+    await waitFor(() => expect(patches(mock, SETTINGS_1)).toHaveLength(1));
+    expect(sentBody(patches(mock, SETTINGS_1)[0])).toStrictEqual({
+      version: 1,
+      sources: { lever: ["acme"] },
+    });
+  });
+
+  test("an empty textarea saves an empty sources object", async () => {
+    const user = userEvent.setup();
+    const mock = await openPage(STORED, echo);
+
+    setSources("");
+    await saveSources(user);
+
+    await waitFor(() => expect(patches(mock, SETTINGS_1)).toHaveLength(1));
+    expect(sentBody(patches(mock, SETTINGS_1)[0])).toStrictEqual({ version: 1, sources: {} });
+  });
+
+  test.each([
+    ["an unknown source type", "indeed:x"],
+    ["a missing name", "greenhouse:"],
+    ["a name with a slash", "greenhouse:a/b"],
+    ["hn with a name", "hn:x"],
+  ])("%s is refused with an alert naming the line, and nothing is sent", async (_, bad) => {
+    const user = userEvent.setup();
+    const mock = await openPage({}, echo);
+
+    setSources(`hn\n${bad}`);
+    await saveSources(user);
+
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      `Line 2 is not a job source: "${bad}".`,
+    );
+    await flush();
+    expect(patches(mock, SETTINGS_1)).toHaveLength(0);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  test("a duplicate line is refused with an alert and nothing is sent", async () => {
+    const user = userEvent.setup();
+    const mock = await openPage({}, echo);
+
+    setSources("greenhouse:stripe\nlever:acme\ngreenhouse:stripe");
+    await saveSources(user);
+
+    expect(await screen.findByRole("alert")).toBeTruthy();
+    await flush();
+    expect(patches(mock, SETTINGS_1)).toHaveLength(0);
+    expect(sourcesBox().value).toBe("greenhouse:stripe\nlever:acme\ngreenhouse:stripe");
+  });
+
+  test.each([
+    ["an unknown key", { indeed: ["x"] }],
+    ["hn that is not a boolean", { hn: "yes" }],
+    ["greenhouse that is not an array", { greenhouse: "stripe" }],
+    ["a name with a slash", { lever: ["a/b"] }],
+    ["a duplicate name", { greenhouse: ["a", "a"] }],
+    ["an array instead of an object", ["greenhouse:stripe"]],
+    ["null", null],
+  ])("stored sources with %s are reported and Save sources sends nothing", async (_, stored) => {
+    const user = userEvent.setup();
+    const mock = await openPage(stored, echo);
+
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Stored job sources are not in the expected shape.",
+    );
+    expect(sourcesBox().value).toBe("");
+    await saveSources(user);
+    await flush();
+
+    expect(patches(mock, SETTINGS_1)).toHaveLength(0);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  test("editing the textarea clears the stored-shape error and Save sources works again", async () => {
+    const user = userEvent.setup();
+    const mock = await openPage({ indeed: ["x"] }, echo);
+    await screen.findByRole("alert");
+
+    setSources("hn");
+
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    await saveSources(user);
+    await waitFor(() => expect(patches(mock, SETTINGS_1)).toHaveLength(1));
+    expect(sentBody(patches(mock, SETTINGS_1)[0])).toStrictEqual({
+      version: 1,
+      sources: { hn: true },
+    });
+  });
+
+  test("after a weights save, Save sources with bad stored sources shows the error again and sends nothing", async () => {
+    const user = userEvent.setup();
+    const mock = await openPage({ indeed: ["x"] }, echo);
+    await screen.findByRole("alert");
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("status");
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await saveSources(user);
+
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Stored job sources are not in the expected shape.",
+    );
+    await flush();
+    expect(patches(mock, SETTINGS_1)).toHaveLength(1);
+    expect(sentBody(patches(mock, SETTINGS_1)[0])).toStrictEqual({
+      version: 1,
+      weights: CS_WEIGHTS,
+    });
+  });
+
+  test("a 400 on Save sources shows the server's message in an alert", async () => {
+    const user = userEvent.setup();
+    const message = "Unknown job source: indeed.";
+    const mock = await openPage({}, () =>
+      json({ error: { code: "invalid_sources", message, details: {} } }, 400),
+    );
+
+    setSources("hn");
+    await saveSources(user);
+
+    expect((await screen.findByRole("alert")).textContent).toContain(message);
+    expect(patches(mock, SETTINGS_1)).toHaveLength(1);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(sourcesBox().value).toBe("hn");
+  });
+
+  test("a 409 on Save sources keeps the typed lines, offers Reload, and Reload loads the server's sources", async () => {
+    const user = userEvent.setup();
+    let server = withSources({ hn: true }, 1);
+    const mock = stubApi({
+      "GET /api/v2/auth/me": () => json(me([CS])),
+      [`GET ${SETTINGS_1}`]: () => json(server),
+      [`PATCH ${SETTINGS_1}`]: () => {
+        server = withSources({ lever: ["theirs"] }, 5);
+        return json(
+          {
+            error: { code: "version_conflict", message: "The item has changed.", details: {} },
+            current: server,
+          },
+          409,
+        );
+      },
+    });
+    renderPage();
+    await screen.findByRole("textbox", { name: "Job sources" });
+    await waitFor(() => expect(sourcesBox().value).toBe("hn"));
+
+    setSources("greenhouse:mine");
+    await saveSources(user);
+
+    expect((await screen.findByRole("alert")).textContent).toMatch(
+      /another person changed these settings/i,
+    );
+    expect(sourcesBox().value).toBe("greenhouse:mine");
+
+    await user.click(screen.getByRole("button", { name: "Reload" }));
+
+    await waitFor(() => expect(sourcesBox().value).toBe("lever:theirs"));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(patches(mock, SETTINGS_1)).toHaveLength(1);
+  });
+
+  test("saving sources and then weights uses the version returned by the sources save", async () => {
+    const user = userEvent.setup();
+    const mock = await openPage({}, echo);
+    await waitForWeights(CS_WEIGHTS);
+
+    setSources("hn");
+    await saveSources(user);
+    await screen.findByRole("status");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await waitFor(() => expect(patches(mock, SETTINGS_1)).toHaveLength(2));
+    expect(sentBody(patches(mock, SETTINGS_1)[0])).toStrictEqual({
+      version: 1,
+      sources: { hn: true },
+    });
+    expect(sentBody(patches(mock, SETTINGS_1)[1])).toStrictEqual({
+      version: 2,
+      weights: CS_WEIGHTS,
+    });
+  });
+
+  test("saving weights and then sources uses the version returned by the weights save", async () => {
+    const user = userEvent.setup();
+    const mock = await openPage({}, (init) => {
+      const { version } = JSON.parse(String(init?.body)) as { version: number };
+      return json(settingsFor(1, CS_WEIGHTS, version + 1));
+    });
+    await waitForWeights(CS_WEIGHTS);
+
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByRole("status");
+    setSources("hn");
+    await saveSources(user);
+
+    await waitFor(() => expect(patches(mock, SETTINGS_1)).toHaveLength(2));
+    expect(sentBody(patches(mock, SETTINGS_1)[0])).toStrictEqual({
+      version: 1,
+      weights: CS_WEIGHTS,
+    });
+    expect(sentBody(patches(mock, SETTINGS_1)[1])).toStrictEqual({
+      version: 2,
+      sources: { hn: true },
+    });
   });
 });

@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import { HomePage } from "../features/home/HomePage";
+import { SkillsPage } from "../features/skills/SkillsPage";
 import { SettingsPage } from "../features/settings/SettingsPage";
 import { SignInPage } from "../features/sign-in/SignInPage";
 import { useAuth } from "./auth";
@@ -17,6 +18,7 @@ export function AppRoutes() {
       <Route path="/sign-in" element={<SignInPage />} />
       <Route path="/" element={<RequireAuth><HomePage /></RequireAuth>} />
       <Route path="/settings" element={<RequireAuth><SettingsPage /></RequireAuth>} />
+      <Route path="/skills" element={<RequireAuth><SkillsPage /></RequireAuth>} />
     </Routes>
   );
 }
