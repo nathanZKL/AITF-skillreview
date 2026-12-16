@@ -1,0 +1,152 @@
+# Draft starter list, to be replaced by the department's AI fluency file.
+skills:
+  - id: machine-learning
+    name: machine learning
+    core: false
+    aliases: [statistical learning, supervised learning, unsupervised learning]
+    description: Builds and evaluates models that learn patterns from data.
+  - id: deep-learning
+    name: deep learning
+    core: false
+    aliases: [deep neural networks, neural networks, convolutional neural networks]
+    description: Designs and trains multi-layer neural networks.
+  - id: pytorch
+    name: PyTorch
+    core: false
+    aliases: [PyTorch Lightning]
+    description: Builds and trains models with the PyTorch framework.
+  - id: tensorflow
+    name: TensorFlow
+    core: false
+    aliases: [Keras]
+    description: Builds and trains models with TensorFlow and Keras.
+  - id: scikit-learn
+    name: scikit-learn
+    core: false
+    aliases: [sklearn]
+    description: Applies classical machine learning with the scikit-learn library.
+  - id: large-language-models
+    name: large language models
+    core: false
+    aliases: [LLM, LLMs, foundation models]
+    description: Understands and applies large pretrained language models.
+  - id: llm-fine-tuning
+    name: LLM fine-tuning
+    core: false
+    aliases: [QLoRA, parameter-efficient fine-tuning, instruction tuning, RLHF]
+    description: Adapts pretrained language models to a task with additional training.
+  - id: rag
+    name: retrieval-augmented generation
+    core: false
+    aliases: [RAG, retrieval augmented generation]
+    description: Grounds model output in documents retrieved from a search or vector index.
+  - id: vector-databases
+    name: vector databases
+    core: false
+    aliases: [vector database, vector search, pgvector, Pinecone, FAISS]
+    description: Stores and searches embeddings for similarity retrieval.
+  - id: embeddings
+    name: embeddings
+    core: false
+    aliases: [text embeddings, embedding models, semantic search]
+    description: Represents text or other data as vectors for comparison and retrieval.
+  - id: ai-agents
+    name: AI agents
+    core: false
+    aliases: [agentic AI, LLM agents, multi-agent systems, tool calling]
+    description: Builds systems where a model plans and calls tools to complete tasks.
+  - id: llm-evaluation
+    name: LLM evaluation
+    core: false
+    aliases: [LLM evals, LLM benchmarking, model evaluation]
+    description: Measures model quality with test sets, metrics and human review.
+  - id: nlp
+    name: natural language processing
+    core: false
+    aliases: [NLP, text mining, computational linguistics]
+    description: Processes and analyzes human language with computational methods.
+  - id: computer-vision
+    name: computer vision
+    core: false
+    aliases: [image recognition, object detection, image segmentation, OpenCV]
+    description: Extracts information from images and video.
+  - id: reinforcement-learning
+    name: reinforcement learning
+    core: false
+    aliases: [deep reinforcement learning, policy gradient, Q-learning]
+    description: Trains agents that learn actions from rewards.
+  - id: generative-ai
+    name: generative AI
+    core: false
+    aliases: [GenAI, diffusion models, generative models]
+    description: Builds or applies models that generate text, images, code or designs.
+  - id: transformer-models
+    name: transformer models
+    core: false
+    aliases: [transformer architecture, attention mechanism, Hugging Face]
+    description: Understands and uses attention-based transformer architectures.
+  - id: mlops
+    name: MLOps
+    core: false
+    aliases: [ML operations, model deployment, MLflow, Kubeflow]
+    description: Deploys, monitors and maintains models in production.
+  - id: data-engineering
+    name: data engineering for AI
+    core: false
+    aliases: [data pipelines, ETL, feature engineering]
+    description: Prepares, cleans and moves data so models can use it.
+  - id: data-labeling
+    name: data labeling
+    core: false
+    aliases: [data annotation, dataset curation, training data]
+    description: Creates and checks labeled datasets for supervised learning.
+  - id: gpu-computing
+    name: GPU computing
+    core: false
+    aliases: [CUDA, GPU programming, distributed training]
+    description: Runs and speeds up model training and inference on GPUs.
+  - id: model-optimization
+    name: model optimization
+    core: false
+    aliases: [model quantization, model compression, knowledge distillation]
+    description: Makes models smaller and faster with little loss of quality.
+  - id: edge-ai
+    name: edge AI
+    core: false
+    aliases: [TinyML, embedded machine learning, on-device inference]
+    description: Runs AI models on embedded and low-power devices.
+  - id: time-series-forecasting
+    name: time series forecasting
+    core: false
+    aliases: [time-series forecasting, forecasting models, sequence modeling]
+    description: Predicts future values from time-ordered data.
+  - id: anomaly-detection
+    name: anomaly detection
+    core: false
+    aliases: [outlier detection, fault detection]
+    description: Finds unusual patterns in data, such as faults or fraud.
+  - id: recommender-systems
+    name: recommender systems
+    core: false
+    aliases: [recommendation systems, collaborative filtering]
+    description: Predicts items a user is likely to want.
+  - id: explainable-ai
+    name: explainable AI
+    core: false
+    aliases: [XAI, SHAP, model interpretability]
+    description: Explains why a model produced a given prediction.
+  - id: ai-security
+    name: AI security
+    core: false
+    aliases: [adversarial machine learning, prompt injection, model robustness]
+    description: Protects AI systems against attacks and misuse.
+  - id: robotics-ai
+    name: AI for robotics
+    core: false
+    aliases: [robot learning, robot perception, autonomous robots]
+    description: Applies learning and perception to robot sensing, planning and control.
+  - id: autonomous-systems
+    name: autonomous systems
+    core: false
+    aliases: [autonomous vehicles, self-driving, motion planning]
+    description: Builds systems that sense, decide and act without human control.

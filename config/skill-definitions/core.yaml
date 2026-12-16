@@ -1,0 +1,37 @@
+# Draft starter list, to be replaced by the department's AI fluency file.
+skills:
+  - id: ai-literacy
+    name: AI literacy
+    core: true
+    aliases: [artificial intelligence literacy, AI fluency]
+    description: Understands what AI systems are, how they work at a high level, and where they fail.
+  - id: prompt-context-formulation
+    name: prompt and context formulation
+    core: true
+    aliases: [prompt engineering, prompt design, context engineering, prompting]
+    description: Writes prompts and supplies context so an AI tool produces useful output.
+  - id: ai-output-validation
+    name: AI output validation
+    core: true
+    aliases: [validate AI output, verifying AI output, AI fact-checking, hallucination detection]
+    description: Checks AI output for correctness, completeness and fabrication before using it.
+  - id: critical-ai-evaluation
+    name: critical AI evaluation
+    core: true
+    aliases: [evaluating AI tools, AI tool evaluation, critical evaluation of AI]
+    description: Judges whether an AI tool or result fits a task, its limits and its trade-offs.
+  - id: responsible-ai
+    name: responsible AI
+    core: true
+    aliases: [AI ethics, ethical AI, trustworthy AI, AI governance, AI safety]
+    description: Applies ethics, fairness, privacy and accountability when building or using AI.
+  - id: ai-assisted-problem-solving
+    name: AI-assisted problem-solving
+    core: true
+    aliases: [AI-assisted problem solving, AI-assisted coding, AI pair programming, GitHub Copilot]
+    description: Uses AI tools as part of a structured approach to solving technical problems.
+  - id: ai-communication
+    name: AI communication
+    core: true
+    aliases: [communicating AI results, explaining AI, AI explainability]
+    description: Explains AI methods, results and limits clearly to technical and non-technical audiences.

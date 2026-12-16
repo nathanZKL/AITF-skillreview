@@ -1,0 +1,249 @@
+import re
+from datetime import timedelta
+from pathlib import Path
+
+import yaml
+from django.db import transaction
+from django.utils import timezone
+
+from modules.departments.services import departments
+from modules.history.services import changed_fields, record_change
+from modules.ingest.services import collect_run, finish_run, get_run, run_postings
+from modules.jobs.services import JobCancelled, JobLockLost, job_context, job_status
+
+from .models import PostingTag, RunSkills, Score, Skill
+from .services import SkillCounts, SkillDef, score, tag
+
+CANCEL_CHECK_EVERY = 500
+STALE = "The job ended without finishing the run."
+ENTRY_KEYS = {"id", "name", "core", "aliases", "description"}
+FIELDS = ("name", "aliases", "description", "core")
+KEY = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+COUNTS = (
+    "tagged",
+    "total",
+    "recent_tagged",
+    "recent_total",
+    "prior_tagged",
+    "prior_total",
+)
+
+
+def _entry(name, item):
+    if not isinstance(item, dict) or item.keys() != ENTRY_KEYS:
+        raise ValueError(f"{name}: each skill needs exactly {sorted(ENTRY_KEYS)}.")
+    key = item["id"]
+    if type(key) is not str or len(key) > 100 or not KEY.fullmatch(key):
+        raise ValueError(f"{name}: invalid skill id {key!r}.")
+    problem = None
+    if type(item["name"]) is not str or not 0 < len(item["name"]) <= 255:
+        problem = "name must be a non-empty string"
+    elif type(item["core"]) is not bool:
+        problem = "core must be true or false"
+    elif type(item["aliases"]) is not list or not all(
+        type(alias) is str and alias for alias in item["aliases"]
+    ):
+        problem = "aliases must be a list of non-empty strings"
+    elif type(item["description"]) is not str:
+        problem = "description must be a string"
+    if problem:
+        raise ValueError(f"{name}: skill {key}: {problem}.")
+    return key, {field: item[field] for field in FIELDS}
+
+
+def _read(path):
+    try:
+        config = yaml.safe_load(path.read_text())
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"Cannot load {path.name}: {exc}") from exc
+    if not isinstance(config, dict) or type(config.get("skills")) is not list:
+        raise ValueError(f"{path.name} must contain a skills list.")
+    entries = {}
+    for item in config["skills"]:
+        key, fields = _entry(path.name, item)
+        if key in entries:
+            raise ValueError(f"{path.name}: duplicate skill id {key}.")
+        entries[key] = fields
+    return entries
+
+
+def load_config(config_dir: Path) -> None:
+    files = {
+        path.stem: _read(path)
+        for path in sorted((config_dir / "skill-definitions").glob("*.yaml"))
+    }
+    if "core" not in files:
+        raise ValueError("core.yaml is required in skill-definitions.")
+    core = files.pop("core")
+    active = {unit.code: unit for unit in departments()}
+    for code, entries in files.items():
+        if code not in active:
+            raise ValueError(f"{code}.yaml names an unknown department: {code}.")
+        if clash := core.keys() & entries.keys():
+            raise ValueError(f"{code}.yaml: skill id {min(clash)} is in core.yaml.")
+    with transaction.atomic():
+        for code, unit in active.items():
+            existing = {s.key: s for s in Skill.objects.filter(department=unit)}
+            for key, fields in {**core, **files.get(code, {})}.items():
+                skill = existing.get(key)
+                if skill is None:
+                    skill = Skill.objects.create(department=unit, key=key, **fields)
+                    event = ("config_create", {}, fields)
+                else:
+                    before, after = changed_fields(
+                        {field: getattr(skill, field) for field in FIELDS}, fields
+                    )
+                    if not after:
+                        continue
+                    version = skill.version
+                    for field, value in fields.items():
+                        setattr(skill, field, value)
+                    skill.version = version + 1
+                    skill.save()
+                    event = (
+                        "config_update",
+                        {**before, "version": version},
+                        {**after, "version": version + 1},
+                    )
+                record_change(None, "skill", str(skill.id), unit.pk, *event)
+
+
+def execute(job_id, run_id, **collect_options):
+    with job_context(job_id) as execution:
+        if execution is None:
+            status = job_status(job_id)
+            if status in ("cancelled", "failed"):
+                finish_run(
+                    run_id, status, "Cancelled" if status == "cancelled" else STALE
+                )
+            return
+        try:
+            _body(execution, job_id, run_id, collect_options)
+        except JobLockLost:
+            raise
+        except JobCancelled:
+            execution.check_lock()
+            finish_run(run_id, "cancelled", "Cancelled")
+            raise
+        except Exception as exc:  # not BaseException: that models a lost worker
+            execution.check_lock()
+            finish_run(run_id, "failed", str(exc))
+            raise
+
+
+def _thresholds(settings):
+    values = {"recent_days": 30, "prior_days": 90, "min_count": 5}
+    values.update({k: v for k, v in settings.items() if k in values})
+    recent, prior, minimum = values.values()
+    if not all(type(v) is int for v in values.values()):
+        raise ValueError("Invalid thresholds: every value must be a whole number.")
+    if not 1 <= recent < prior:
+        raise ValueError("Invalid thresholds: need 1 <= recent_days < prior_days.")
+    if minimum < 1:
+        raise ValueError("Invalid thresholds: min_count must be at least 1.")
+    return recent, prior, minimum
+
+
+def _snapshot(run_id, department_id):
+    with transaction.atomic():
+        row = RunSkills.objects.filter(run_id=run_id).first()
+        if row:
+            return row.skills
+        skills = [
+            {"id": s.id, "key": s.key, "name": s.name, "aliases": s.aliases}
+            for s in Skill.objects.filter(
+                department_id=department_id, status__in=["active", "watch"]
+            ).order_by("key")
+        ]
+        RunSkills.objects.create(run_id=run_id, skills=skills)
+        record_change(
+            None,
+            "run",
+            str(run_id),
+            department_id,
+            "skills_snapshot",
+            {},
+            {"count": len(skills), "skills": [s["id"] for s in skills]},
+        )
+        return skills
+
+
+def _body(execution, job_id, run_id, collect_options):
+    run = get_run(run_id)
+    if run["job_id"] != job_id:
+        raise RuntimeError(f"Run {run_id} does not belong to job {job_id}.")
+    recent_days, prior_days, min_count = _thresholds(run["settings"]["thresholds"])
+    weights = run["settings"]["weights"]
+    snapshot = _snapshot(run_id, run["department_id"])
+
+    def on_source(done, total):
+        execution.progress(done * 70 // total, f"Collected {done} of {total} sources")
+        execution.check_cancelled()
+
+    execution.check_cancelled()
+    collect_run(run_id, on_source=on_source, **collect_options)
+
+    defs = [
+        SkillDef(id=s["key"], name=s["name"], aliases=(s["name"], *s["aliases"]))
+        for s in snapshot
+    ]
+    counts = {s["key"]: dict.fromkeys(COUNTS, 0) for s in snapshot}
+    tags = []
+    recent, prior = timedelta(days=recent_days), timedelta(days=prior_days)
+    done = 0
+    for posting_id, title, text, posted_at in run_postings(run_id):
+        window = None
+        if posted_at is not None:
+            age = run["started_at"] - posted_at
+            if timedelta(0) <= age <= recent:
+                window = "recent"
+            elif recent < age <= prior:
+                window = "prior"
+        matched = tag(f"{title}\n{text}", defs)
+        for key, count in counts.items():
+            hit = key in matched
+            count["total"] += 1
+            count["tagged"] += hit
+            if window:
+                count[f"{window}_total"] += 1
+                count[f"{window}_tagged"] += hit
+        tags.extend((posting_id, key) for key in sorted(matched))
+        done += 1
+        if done % CANCEL_CHECK_EVERY == 0:
+            execution.check_cancelled()
+            execution.progress(
+                70 + min(25, done // CANCEL_CHECK_EVERY), f"Tagged {done} postings"
+            )
+
+    rows = score(
+        [SkillCounts(skill_id=key, coverage=None, **c) for key, c in counts.items()],
+        weights,
+        min_count,
+    )
+    ids = {s["key"]: s["id"] for s in snapshot}
+    now = timezone.now()
+    with transaction.atomic():
+        PostingTag.objects.bulk_create(
+            PostingTag(run_id=run_id, posting_id=posting_id, skill_id=ids[key])
+            for posting_id, key in tags
+        )
+        Score.objects.bulk_create(
+            Score(
+                skill_id=ids[row.skill_id],
+                run_id=run_id,
+                scored_at=now,
+                demand=row.demand,
+                growth=row.growth,
+                gap=row.gap,
+                expert=row.expert,
+                total=row.total,
+                rank=row.rank,
+                growth_label=row.growth_label,
+                counts={**counts[row.skill_id], "coverage": None},
+            )
+            for row in rows
+        )
+        summary = {"tag_count": len(tags), "score_count": len(rows)}
+        if not finish_run(run_id, "succeeded", summary=summary):
+            raise RuntimeError("The run was finished elsewhere.")
+        execution.complete()
