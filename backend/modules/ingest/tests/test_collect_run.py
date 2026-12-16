@@ -1,8 +1,9 @@
 import inspect
 from datetime import UTC, datetime
+from urllib.error import HTTPError
 
 import pytest
-from django.db import DataError
+from django.db import OperationalError
 
 from modules.ingest import services
 from modules.ingest.models import Posting, Run
@@ -80,7 +81,7 @@ def test_a_failing_source_is_recorded_and_the_others_are_kept(new_run, web):
     collect(run, web)
     run.refresh_from_db()
     assert run.source_results == {
-        "greenhouse:a": {"status": "failed", "error": "board is down"},
+        "greenhouse:a": {"status": "failed", "error": UNREADABLE},
         "lever:b": {"status": "ok", "postings": 1},
     }
     assert stored(run) == [("lever:b", "x")]
@@ -132,22 +133,133 @@ def test_a_repeated_id_inside_one_batch_is_stored_and_counted_once(new_run, web)
     assert run.posting_count == 2
 
 
-def test_a_failed_save_leaves_that_source_without_rows_or_record(new_run, web):
+UNREADABLE = "The job source could not be read."
+MALFORMED = "The job source returned malformed postings."
+
+
+def raw_job(**fields):
+    return {
+        "id": 1,
+        "title": "Engineer",
+        "location": {"name": "Denver"},
+        "absolute_url": "https://example.test/1",
+        "updated_at": "2026-11-01T12:30:00Z",
+        "content": "Use Python.",
+        **fields,
+    }
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        raw_job(id="x" * 300),  # too long for external_id
+        raw_job(title=None),
+        raw_job(location={"name": None}),
+        raw_job(title="a\x00b"),
+        raw_job(title="\ud800"),
+        raw_job(updated_at="2026-11-01T12:30:00"),  # no time zone
+    ],
+)
+def test_a_malformed_board_is_recorded_failed_and_later_boards_are_kept(
+    new_run, web, job
+):
+    run = new_run({"greenhouse": ["a", "b", "c"]})
+    web.greenhouse("a", 1)
+    web.pages[greenhouse_url("b")] = {"jobs": [raw_job(id=2), job]}
+    web.greenhouse("c", 3)
+    collect(run, web)
+    run.refresh_from_db()
+    assert run.source_results == {
+        "greenhouse:a": {"status": "ok", "postings": 1},
+        "greenhouse:b": {"status": "failed", "error": MALFORMED},
+        "greenhouse:c": {"status": "ok", "postings": 1},
+    }
+    assert stored(run) == [("greenhouse:a", "1"), ("greenhouse:c", "3")]
+    assert run.posting_count == 2
+
+
+def test_a_database_error_while_saving_raises_and_leaves_no_record(
+    new_run, web, monkeypatch
+):
     run = new_run({"greenhouse": ["a", "b"]})
     web.greenhouse("a", 1, 2)
-    web.greenhouse("b", "x" * 300)  # too long for external_id
-    with pytest.raises(DataError):
+    web.greenhouse("b", 3)
+    original = Posting.objects.bulk_create
+
+    def lose_connection_for_b(rows, *args, **kwargs):
+        rows = list(rows)
+        if rows[0].source == "greenhouse:b":
+            raise OperationalError("server closed the connection")
+        return original(rows, *args, **kwargs)
+
+    monkeypatch.setattr(Posting.objects, "bulk_create", lose_connection_for_b)
+    with pytest.raises(OperationalError):
         collect(run, web)
     run.refresh_from_db()
     assert stored(run) == [("greenhouse:a", "1"), ("greenhouse:a", "2")]
     assert run.source_results == {"greenhouse:a": {"status": "ok", "postings": 2}}
     assert run.posting_count == 2
-    web.greenhouse("b", 3)
+    monkeypatch.undo()
     web.calls.clear()
     collect(run, web)
     run.refresh_from_db()
     assert web.calls == [greenhouse_url("b")]
     assert run.posting_count == 3
+
+
+def test_a_source_finished_by_another_delivery_during_pacing_is_not_refetched(
+    new_run, web
+):
+    run = new_run({"greenhouse": ["a", "b"]})
+    web.greenhouse("a", 1)
+    web.greenhouse("b", 2)
+    replaced = []
+
+    def pace(seconds):
+        web.sleeps.append(seconds)
+        if not replaced:
+            replaced.append(True)
+            collect(run, web)  # a replacement delivery finishes board b
+            web.greenhouse("b", 3)  # a refetch by the first delivery would see this
+
+    services.collect_run(run.pk, fetch=web.fetch, sleep=pace)
+    assert web.calls == [greenhouse_url("a"), greenhouse_url("b")]
+    run.refresh_from_db()
+    assert stored(run) == [("greenhouse:a", "1"), ("greenhouse:b", "2")]
+    assert run.source_results["greenhouse:b"] == {"status": "ok", "postings": 1}
+    assert run.posting_count == 2
+
+
+@pytest.mark.parametrize(
+    "reason, error",
+    [
+        ("Not Found", "HTTP Error 404: Not Found"),
+        ("<html>internal proxy detail</html>", "HTTP Error 404: Not Found"),
+    ],
+)
+def test_an_http_error_keeps_its_status(new_run, web, reason, error):
+    run = new_run({"greenhouse": ["a"], "lever": ["b"]})
+    url = greenhouse_url("a")
+    web.pages[url] = HTTPError(url, 404, reason, {}, None)
+    web.lever("b", "x")
+    collect(run, web)
+    run.refresh_from_db()
+    assert run.source_results["greenhouse:a"] == {"status": "failed", "error": error}
+
+
+def test_an_unexpected_error_is_stored_as_a_short_generic_message(
+    new_run, web, run_events
+):
+    run = new_run({"greenhouse": ["a"], "lever": ["b"]})
+    web.fail(greenhouse_url("a"), "[Errno 2] /srv/internal/secret.pem")
+    web.lever("b", "x")
+    collect(run, web)
+    services.finish_run(run.pk, "failed", "stopped")
+    run.refresh_from_db()
+    expected = {"status": "failed", "error": UNREADABLE}
+    assert run.source_results["greenhouse:a"] == expected
+    finish = next(e for e in run_events(run.pk) if e["action"] == "finish")
+    assert finish["after"]["source_results"]["greenhouse:a"] == expected
 
 
 class Interrupted(Exception):

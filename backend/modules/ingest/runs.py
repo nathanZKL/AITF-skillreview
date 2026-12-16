@@ -1,3 +1,8 @@
+import logging
+import re
+from datetime import datetime
+from http import HTTPStatus
+
 from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.utils import timezone
@@ -11,6 +16,13 @@ from .models import Posting, Run
 from .services import _fetch, _sleep, _validate_name, collect
 
 STALE = "The job ended without finishing the run."
+UNREADABLE = "The job source could not be read."
+MALFORMED = "The job source returned malformed postings."
+logger = logging.getLogger(__name__)
+
+
+class SourcesError(ValueError):
+    pass
 
 
 def _key(source, name):
@@ -41,52 +53,55 @@ def parse_sources(sources):
     return parsed + [("hn", "")] * hn
 
 
+@transaction.atomic
 def start_run(department_id, user):
     if department_id not in department_ids_for(user):
         raise PermissionDenied("You cannot start runs for this department.")
     snapshot = get_settings(department_id)
     del snapshot["department"]
-    if not parse_sources(snapshot["sources"]):
-        raise ValueError("No job sources are set for this department.")
-    with transaction.atomic():
-        run = Run.objects.create(
-            department_id=department_id, settings=snapshot, started_by=user
-        )
-        job = enqueue(
-            "skills.run",
-            department_id,
-            {"run_id": run.id},
-            user,
-            idempotency_key="run",
-        )
-        if job.params.get("run_id") != run.id:
-            run.delete()
-            return Run.objects.get(pk=job.params["run_id"]), False
-        run.job_id = job.id
-        run.save()
-        stale = (
-            Run.objects.select_for_update()
-            .filter(department_id=department_id, status=Run.Status.RUNNING)
-            .exclude(pk=run.pk)
-            .exclude(job_id=None)
-        )
-        for other in stale:
-            status = job_status(other.job_id)
-            if status in ("failed", "cancelled"):
-                finish_run(other.id, status, STALE)
-        record_change(
-            user,
-            "run",
-            str(run.id),
-            department_id,
-            "start",
-            {},
-            {
-                "department": department_id,
-                "job": job.id,
-                "settings_version": snapshot["version"],
-            },
-        )
+    try:
+        if not parse_sources(snapshot["sources"]):
+            raise ValueError("No job sources are set for this department.")
+    except ValueError as exc:
+        raise SourcesError(str(exc)) from exc
+    run = Run.objects.create(
+        department_id=department_id, settings=snapshot, started_by=user
+    )
+    job = enqueue(
+        "skills.run",
+        department_id,
+        {"run_id": run.id},
+        user,
+        idempotency_key="run",
+    )
+    if job.params.get("run_id") != run.id:
+        run.delete()
+        return Run.objects.get(pk=job.params["run_id"]), False
+    run.job_id = job.id
+    run.save()
+    stale = (
+        Run.objects.select_for_update()
+        .filter(department_id=department_id, status=Run.Status.RUNNING)
+        .exclude(pk=run.pk)
+        .exclude(job_id=None)
+    )
+    for other in stale:
+        status = job_status(other.job_id)
+        if status in ("failed", "cancelled"):
+            finish_run(other.id, status, STALE)
+    record_change(
+        user,
+        "run",
+        str(run.id),
+        department_id,
+        "start",
+        {},
+        {
+            "department": department_id,
+            "job": job.id,
+            "settings_version": snapshot["version"],
+        },
+    )
     return run, True
 
 
@@ -102,8 +117,7 @@ def collect_run(run_id, on_source=None, fetch=_fetch, sleep=_sleep):
             if fetched:
                 sleep(1)
             fetched = True
-            result = collect([(source, name)], fetch=fetch, sleep=sleep)
-            _save_source(run_id, key, result)
+            _collect_source(run_id, source, name, fetch, sleep)
         if on_source:
             on_source(done, len(sources))
     results = _results(run_id)
@@ -115,22 +129,26 @@ def _results(run_id):
     return Run.objects.values_list("source_results", flat=True).get(pk=run_id)
 
 
-def _save_source(run_id, key, result):
+def _collect_source(run_id, source, name, fetch, sleep):
+    key = _key(source, name)
+    # The row lock spans fetch and save, so overlapping deliveries never refetch.
     with transaction.atomic():
         run = Run.objects.select_for_update().get(pk=run_id)
         if run.status != Run.Status.RUNNING:
             raise RuntimeError(f"Run {run_id} is not running.")
         if key in run.source_results:
             return
+        result = collect([(source, name)], fetch=fetch, sleep=sleep)
+        batch = {}
+        for p in result.postings:
+            batch.setdefault(p.external_id, p)
         if result.errors:
-            run.source_results[key] = {
-                "status": "failed",
-                "error": next(iter(result.errors.values())),
-            }
+            error = next(iter(result.errors.values()))
+            logger.warning("Job source %s failed: %s", key, error)
+            run.source_results[key] = {"status": "failed", "error": _public(error)}
+        elif not all(_valid(p) for p in batch.values()):
+            run.source_results[key] = {"status": "failed", "error": MALFORMED}
         else:
-            batch = {}
-            for p in result.postings:
-                batch.setdefault(p.external_id, p)
             rows = Posting.objects.bulk_create(
                 Posting(
                     run=run,
@@ -148,6 +166,41 @@ def _save_source(run_id, key, result):
             run.source_results[key] = {"status": "ok", "postings": len(rows)}
             run.posting_count += len(rows)
         run.save()
+
+
+def _public(error):
+    match = re.match(r"HTTP Error (\d{3}): ", error)
+    if not match:
+        return UNREADABLE
+    code = int(match[1])
+    try:
+        return f"HTTP Error {code}: {HTTPStatus(code).phrase}"
+    except ValueError:
+        return f"HTTP Error {code}"
+
+
+def _text(value):
+    if not isinstance(value, str) or "\x00" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _valid(p):
+    return (
+        all(
+            _text(value)
+            for value in (p.external_id, p.company, p.title, p.location, p.url, p.text)
+        )
+        and 0 < len(p.external_id) <= 255
+        and (
+            p.posted_at is None
+            or (isinstance(p.posted_at, datetime) and p.posted_at.tzinfo is not None)
+        )
+    )
 
 
 def run_postings(run_id):

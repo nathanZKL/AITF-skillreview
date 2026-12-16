@@ -14,7 +14,7 @@ from rest_framework.viewsets import GenericViewSet
 from modules.identity.services import department_ids_for, scope
 
 from .models import Run
-from .runs import start_run
+from .runs import SourcesError, start_run
 from .serializers import RunSerializer
 
 
@@ -39,7 +39,8 @@ class RunPagination(PageNumberPagination):
 
 
 def _department(value):
-    if type(value) is str and value.isascii() and value.isdigit():
+    # The length cap keeps int() under Python's digit limit.
+    if type(value) is str and value.isascii() and value.isdigit() and len(value) <= 18:
         value = int(value)
     if type(value) is not int or value < 1:
         raise DepartmentRequired
@@ -82,7 +83,7 @@ class RunViewSet(ListModelMixin, RetrieveModelMixin, GenericViewSet):
             run, created = start_run(department, request.user)
         except PermissionDenied as exc:
             raise APIPermissionDenied(str(exc)) from exc
-        except ValueError as exc:
+        except SourcesError as exc:
             raise InvalidSources(str(exc)) from exc
         return Response(
             self.get_serializer(run).data,

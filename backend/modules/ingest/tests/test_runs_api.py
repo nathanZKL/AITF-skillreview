@@ -2,7 +2,7 @@ import pytest
 from django.test import Client
 from rest_framework.test import APIClient
 
-from modules.ingest import services
+from modules.ingest import runs, services
 from modules.ingest.models import Posting, Run
 
 pytestmark = pytest.mark.django_db
@@ -78,7 +78,10 @@ def test_list_is_newest_first(access, client_for, new_run):
     assert [r["id"] for r in rows["results"]] == [second.pk, first.pk]
 
 
-@pytest.mark.parametrize("query", [{}, {"department": "abc"}, {"department": "0"}])
+@pytest.mark.parametrize(
+    "query",
+    [{}, {"department": "abc"}, {"department": "0"}, {"department": "1" * 4301}],
+)
 def test_list_requires_a_valid_department(access, client_for, query):
     response = client_for(access[2]).get("/api/v2/runs", query)
     assert response.status_code == 400
@@ -145,7 +148,15 @@ def test_post_for_another_department_is_forbidden(access, fake_task, set_sources
 
 @pytest.mark.parametrize(
     "body",
-    [{}, {"department": "x"}, {"department": None}, {"department": True}, [], [1]],
+    [
+        {},
+        {"department": "x"},
+        {"department": None},
+        {"department": True},
+        {"department": "1" * 4301},
+        [],
+        [1],
+    ],
 )
 def test_post_needs_a_department(access, fake_task, post, body):
     response = post(access[2], body)
@@ -238,3 +249,18 @@ def test_admin_changelists_open_for_the_admin_user(access):
     client.force_login(admin_user)
     for path in ("/admin/ingest/run/", "/admin/ingest/posting/"):
         assert client.get(path).status_code == 200
+
+
+def test_post_lets_errors_other_than_bad_sources_surface(
+    access, fake_task, set_sources, client_for, monkeypatch
+):
+    cs, _, faculty, _, _ = access
+    set_sources(cs, SOURCES)
+
+    def broken_enqueue(*args, **kwargs):
+        raise ValueError("Unknown job kind: skills.run.")
+
+    monkeypatch.setattr(runs, "enqueue", broken_enqueue)
+    with pytest.raises(ValueError, match="Unknown job kind"):
+        client_for(faculty).post("/api/v2/runs", {"department": cs.pk}, format="json")
+    assert not Run.objects.exists()
