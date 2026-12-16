@@ -63,3 +63,41 @@ def test_admin_pages_read_no_ingest_table(runs, web, cs_skills, access, model):
         with CaptureQueriesContext(connection) as queries:
             assert client.get(path).status_code == 200
         assert not [q["sql"] for q in queries if '"ingest_' in q["sql"]], path
+
+
+@pytest.mark.parametrize("model", MODELS, ids=lambda model: model.__name__)
+def test_admin_lists_sorted_by_any_column_read_no_ingest_table(
+    runs, web, cs_skills, access, model
+):
+    web.greenhouse("acme", ("1", "Python and SQL."))
+    runs.execute(runs.start())
+    registered = admin.site._registry[model]
+    # No search or filters may open another way into ingest tables.
+    assert not registered.search_fields and not registered.list_filter
+    client = Client()
+    client.force_login(access[4])
+    columns = range(len(registered.list_display))
+    for order in [f"{sign}{i}" for i in columns for sign in ("", "-")]:
+        path = f"/admin/skills/{model._meta.model_name}/?o={order}"
+        with CaptureQueriesContext(connection) as queries:
+            response = client.get(path)
+        assert response.status_code == 200, path
+        assert response.context["cl"].result_count == model.objects.count(), path
+        assert not [q["sql"] for q in queries if '"ingest_' in q["sql"]], path
+
+
+@pytest.mark.parametrize("model", MODELS[1:], ids=lambda model: model.__name__)
+@pytest.mark.parametrize(
+    "query", ["run=1", "run__id=1", "run__status=running", "posting__title=x"]
+)
+def test_admin_lookups_in_the_url_read_no_ingest_table(
+    runs, web, cs_skills, access, model, query
+):
+    web.greenhouse("acme", ("1", "Python and SQL."))
+    runs.execute(runs.start())
+    client = Client()
+    client.force_login(access[4])
+    path = f"/admin/skills/{model._meta.model_name}/?{query}"
+    with CaptureQueriesContext(connection) as queries:
+        client.get(path)
+    assert not [q["sql"] for q in queries if '"ingest_' in q["sql"]], path

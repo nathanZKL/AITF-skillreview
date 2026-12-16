@@ -21,6 +21,17 @@ class ReadOnlyAdmin(admin.ModelAdmin):
         return is_admin(request.user)
 
 
+class IngestIds:
+    # Sorting by an id attribute would sort by the relation and join ingest tables.
+    @admin.display(description="run", ordering="run_id")
+    def run_number(self, obj):
+        return obj.run_id
+
+    @admin.display(description="posting", ordering="posting_id")
+    def posting_number(self, obj):
+        return obj.posting_id
+
+
 @admin.register(Skill)
 class SkillAdmin(ReadOnlyAdmin):
     list_display = ("id", "department", "key", "name", "status", "version")
@@ -30,14 +41,16 @@ class SkillAdmin(ReadOnlyAdmin):
 
 
 @admin.register(RunSkills)
-class RunSkillsAdmin(ReadOnlyAdmin):
-    list_display = fields = readonly_fields = ("id", "run_id", "skills")
+class RunSkillsAdmin(IngestIds, ReadOnlyAdmin):
+    list_display = ("id", "run_number", "skills")
+    fields = readonly_fields = ("id", "run_id", "skills")
 
 
 @admin.register(PostingTag)
-class PostingTagAdmin(ReadOnlyAdmin):
+class PostingTagAdmin(IngestIds, ReadOnlyAdmin):
     # Raw ids: a relation here would make the admin join ingest tables.
-    list_display = fields = readonly_fields = ("id", "run_id", "posting_id", "skill_id")
+    list_display = ("id", "run_number", "posting_number", "skill_id")
+    fields = readonly_fields = ("id", "run_id", "posting_id", "skill_id")
 
     def get_queryset(self, request):
         return (
@@ -48,8 +61,8 @@ class PostingTagAdmin(ReadOnlyAdmin):
 
 
 @admin.register(Score)
-class ScoreAdmin(ReadOnlyAdmin):
-    list_display = ("id", "skill_id", "run_id", "rank", "total", "growth_label")
+class ScoreAdmin(IngestIds, ReadOnlyAdmin):
+    list_display = ("id", "skill_id", "run_number", "rank", "total", "growth_label")
     fields = readonly_fields = (
         "id",
         "skill_id",
