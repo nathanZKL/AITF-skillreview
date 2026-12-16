@@ -91,6 +91,10 @@ def cancel(job_id, user):
     return job
 
 
+def job_status(job_id: int) -> str:
+    return Job.objects.values_list("status", flat=True).get(pk=job_id)
+
+
 class JobCancelled(Exception):
     pass
 
@@ -103,6 +107,7 @@ class JobExecution:
     def __init__(self, job, backend_pid):
         self.job = job
         self.backend_pid = backend_pid
+        self.completed = False
 
     def check_lock(self):
         try:
@@ -130,6 +135,21 @@ class JobExecution:
         self.check_lock()
         if Job.objects.values_list("cancel_requested", flat=True).get(pk=self.job.pk):
             raise JobCancelled
+
+    def complete(self) -> None:
+        if not connection.in_atomic_block:
+            raise RuntimeError("complete() must run inside a transaction.")
+        self.check_lock()
+        if (
+            Job.objects.select_for_update()
+            .values_list("cancel_requested", flat=True)
+            .get(pk=self.job.pk)
+        ):
+            raise JobCancelled
+        Job.objects.filter(pk=self.job.pk).update(
+            status=Job.Status.SUCCEEDED, progress=100, finished_at=timezone.now()
+        )
+        self.completed = True
 
 
 def _unlock_job(job_id):
@@ -230,27 +250,37 @@ def job_context(job_id):
         )
         try:
             yield execution
-            execution.check_cancelled()
+            if execution.completed:
+                # The caller's transaction may have rolled back complete()'s write.
+                execution.check_lock()
+                if job_status(job_id) != Job.Status.SUCCEEDED:
+                    raise RuntimeError("Job completion was rolled back.")
+            else:
+                execution.check_cancelled()
         except JobLockLost:
             raise
+        # Final updates spare a success that complete() already committed.
         except JobCancelled:
             execution.check_lock()
-            Job.objects.filter(pk=job_id).update(
+            Job.objects.filter(pk=job_id, status=Job.Status.RUNNING).update(
                 status=Job.Status.CANCELLED,
                 message="Cancelled",
                 finished_at=timezone.now(),
             )
         except Exception as exc:
             execution.check_lock()
-            Job.objects.filter(pk=job_id).update(
+            Job.objects.filter(pk=job_id, status=Job.Status.RUNNING).update(
                 status=Job.Status.FAILED, message=str(exc), finished_at=timezone.now()
             )
             raise
         else:
-            execution.check_lock()
-            Job.objects.filter(pk=job_id).update(
-                status=Job.Status.SUCCEEDED, progress=100, finished_at=timezone.now()
-            )
+            if not execution.completed:
+                execution.check_lock()
+                Job.objects.filter(pk=job_id).update(
+                    status=Job.Status.SUCCEEDED,
+                    progress=100,
+                    finished_at=timezone.now(),
+                )
     except JobLockLost as exc:
         try:
             execution.check_lock()
@@ -258,7 +288,7 @@ def job_context(job_id):
             lock_lost = True
             _recover_lost_lock(job_id)
         else:
-            Job.objects.filter(pk=job_id).update(
+            Job.objects.filter(pk=job_id, status=Job.Status.RUNNING).update(
                 status=Job.Status.FAILED, message=str(exc), finished_at=timezone.now()
             )
         raise
