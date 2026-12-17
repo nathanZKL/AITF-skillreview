@@ -4,6 +4,7 @@ import string
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from functools import cache
+from pathlib import Path
 
 import numpy as np
 import spacy
@@ -447,3 +448,9 @@ def candidate_bar(
     passes = gate and status != "alias_review" and (emerging or status == "gap")
     burst_months = [m.month for m, flag in zip(series, flags) if flag]
     return BarResult(passes, emerging, z, burst_months, postings, employers)
+
+
+def load_config(config_dir: Path) -> None:
+    from . import pipeline
+
+    pipeline.load_config(config_dir)

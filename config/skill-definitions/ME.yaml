@@ -1,0 +1,97 @@
+# Draft starter list, to be replaced by the department's AI fluency file.
+skills:
+  - id: digital-twins
+    name: digital twins
+    core: false
+    aliases: [digital twin, virtual prototyping]
+    description: Builds data-driven virtual models of physical systems.
+  - id: physics-informed-ml
+    name: physics-informed machine learning
+    core: false
+    aliases: [physics-informed neural networks, PINN, PINNs, scientific machine learning]
+    description: Combines physical laws with machine learning models.
+  - id: surrogate-modeling
+    name: surrogate modeling
+    core: false
+    aliases: [surrogate models, reduced-order models, metamodeling]
+    description: Replaces costly simulations with fast learned approximations.
+  - id: ai-for-simulation
+    name: AI for simulation
+    core: false
+    aliases: [machine learning for CFD, machine learning for FEA, AI-accelerated simulation]
+    description: Uses machine learning to speed up or improve engineering simulations.
+  - id: generative-design
+    name: generative design
+    core: false
+    aliases: [AI-driven design, topology optimization]
+    description: Uses algorithms and AI to explore many engineering design options.
+  - id: predictive-maintenance
+    name: predictive maintenance
+    core: false
+    aliases: [condition monitoring, prognostics, remaining useful life]
+    description: Predicts equipment failures from sensor data before they happen.
+  - id: robotics-ai
+    name: AI for robotics
+    core: false
+    aliases: [robot learning, robot perception, autonomous robots]
+    description: Applies learning and perception to robot sensing, planning and control.
+  - id: autonomous-systems
+    name: autonomous systems
+    core: false
+    aliases: [autonomous vehicles, self-driving, motion planning]
+    description: Builds systems that sense, decide and act without human control.
+  - id: sensor-fusion
+    name: sensor fusion
+    core: false
+    aliases: [Kalman filter, multi-sensor fusion, perception systems]
+    description: Combines data from several sensors into one reliable estimate.
+  - id: learning-based-control
+    name: learning-based control
+    core: false
+    aliases: [machine learning for control, neural network control, data-driven control]
+    description: Designs control systems that learn from data.
+  - id: industrial-ai
+    name: industrial AI
+    core: false
+    aliases: [smart manufacturing, Industry 4.0, AI in manufacturing]
+    description: Applies AI to manufacturing processes, quality control and production.
+  - id: machine-vision-inspection
+    name: machine vision inspection
+    core: false
+    aliases: [visual inspection, automated optical inspection, defect detection]
+    description: Uses cameras and models to inspect parts and find defects.
+  - id: machine-learning
+    name: machine learning
+    core: false
+    aliases: [statistical learning, supervised learning, unsupervised learning]
+    description: Builds and evaluates models that learn patterns from data.
+  - id: deep-learning
+    name: deep learning
+    core: false
+    aliases: [deep neural networks, neural networks, convolutional neural networks]
+    description: Designs and trains multi-layer neural networks.
+  - id: computer-vision
+    name: computer vision
+    core: false
+    aliases: [image recognition, object detection, image segmentation, OpenCV]
+    description: Extracts information from images and video.
+  - id: reinforcement-learning
+    name: reinforcement learning
+    core: false
+    aliases: [deep reinforcement learning, policy gradient, Q-learning]
+    description: Trains agents that learn actions from rewards.
+  - id: edge-ai
+    name: edge AI
+    core: false
+    aliases: [TinyML, embedded machine learning, on-device inference]
+    description: Runs AI models on embedded and low-power devices.
+  - id: time-series-forecasting
+    name: time series forecasting
+    core: false
+    aliases: [time-series forecasting, forecasting models, sequence modeling]
+    description: Predicts future values from time-ordered data.
+  - id: anomaly-detection
+    name: anomaly detection
+    core: false
+    aliases: [outlier detection, fault detection]
+    description: Finds unusual patterns in data, such as faults or fraud.

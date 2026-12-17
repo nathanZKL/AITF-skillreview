@@ -119,6 +119,13 @@ Each record gives the choice, the reason, the alternatives rejected and its stat
 - **Reason:** Small, local parsers cover the supported formats and make unsupported files explicit for the uploader.
 - **Alternatives rejected:** Docling, LibreOffice conversion and Tesseract OCR.
 
+## 17. Stage 1 run pipeline
+
+- **Status:** Decided
+- **Choice:** `ingest` owns runs, postings and `POST /runs`, which queues the `skills.run` job. `skills` collects through `ingest`, tags known skills in each posting and scores them. A run's sources are `{"greenhouse": [...], "lever": [...], "hn": true}`, checked when the run starts. Collection resumes per source, and a failing source does not stop the others. A run copies its department's active and watch skills when it first runs, reuses that copy on retry, and never changes it. Tags, scores, run success and job success commit in one transaction. Postings, tags and scores are not logged row by row; the run's `finish` event holds the counts. Skill definitions come from `core.yaml` plus `<department code>.yaml`, a draft starter list until each department supplies its own.
+- **Reason:** A retry or a mid-run edit to a skill cannot change which skills a run scores, and a run is never left half written. Per-row logging of machine-written, immutable rows would add volume without information.
+- **Alternatives rejected:** Reading the live skill list on every retry. Committing tags and scores before the run is marked succeeded. Logging every posting, tag and score.
+
 ## Follow-ups
 
 - **Job stuck after a lost lock:** when a job loses its database connection, it tries its advisory lock on a new connection and, if free, marks itself failed so a person can re-run it. The worker-startup sweep and manual command keep a 2 h cutoff. A periodic sweep runs every 5 min with a 5 min cutoff, failing only `running` jobs with free advisory locks. Celery beat is embedded in the worker, with its schedule stored at `/tmp/celerybeat-schedule`, so no extra service is needed. After a whole-worker loss, the job is marked failed if a worker with beat sweeps before the roughly 1 h redelivery takes the lock; if redelivery takes the lock first, the job is retried. Recovery within about 10 min depends on a running worker with beat and a free worker slot; nothing sweeps while the whole worker is down or all slots are busy. There is an accepted race when only a child process dies: redelivery takes about 0.4 s, and a sweep in that gap can fail a job older than 5 min, requiring a person to re-run it. Concurrent sweeps are safe, but move beat to its own service if workers are scaled to avoid duplicate schedules.
