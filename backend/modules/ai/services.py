@@ -4,9 +4,10 @@ import json
 import math
 import os
 import re
+import subprocess
+import sys
 import time
 from dataclasses import dataclass
-from functools import lru_cache
 from http.client import HTTPException
 from pathlib import Path
 from string import Formatter
@@ -306,26 +307,42 @@ class Span:
     score: float
 
 
-@lru_cache(maxsize=1)
-def _span_model(model, revision):
-    # Nested tokenizer loads do not consistently forward local_files_only.
-    os.environ["HF_HUB_OFFLINE"] = "1"
-    os.environ["TRANSFORMERS_OFFLINE"] = "1"
-    try:
-        from gliner2 import GLiNER2
-        from huggingface_hub import snapshot_download
+# One model process at a time across all workers bounds memory.
+LOCAL_MODEL_LOCK = 7_265_001
 
-        snapshot = snapshot_download(
-            repo_id=model, revision=revision, local_files_only=True
-        )
-        return GLiNER2.from_pretrained(
-            snapshot, local_files_only=True, map_location="cpu"
-        )
-    except (ImportError, OSError, RuntimeError, ValueError) as error:
-        raise AIError(
-            "Local span model unavailable; run uv sync --group spans and "
-            f"preinstall {model} at revision {revision} in the local cache"
-        ) from error
+
+def run_local_model(command: str, input) -> object:
+    """Run a local model command in a child process, one at a time."""
+    from django.db import DatabaseError, connection
+
+    try:
+        request = json.dumps(input, ensure_ascii=False, allow_nan=False)
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_lock(%s)", [LOCAL_MODEL_LOCK])
+            try:
+                done = subprocess.run(
+                    [sys.executable, "-m", "modules.ai.local_models", command],
+                    input=request,
+                    capture_output=True,
+                    text=True,
+                    cwd=Path(__file__).resolve().parents[2],
+                    env={
+                        **os.environ,
+                        "HF_HUB_OFFLINE": "1",
+                        "TRANSFORMERS_OFFLINE": "1",
+                    },
+                )
+            finally:
+                cursor.execute("SELECT pg_advisory_unlock(%s)", [LOCAL_MODEL_LOCK])
+    except (DatabaseError, OSError, ValueError, TypeError) as error:
+        raise AIError(f"cannot run local model {command}: {error}") from error
+    if done.returncode != 0:
+        lines = [line for line in done.stderr.splitlines() if line.strip()]
+        raise AIError(lines[-1] if lines else f"local model {command} failed")
+    try:
+        return json.loads(done.stdout)
+    except ValueError as error:
+        raise AIError(f"local model {command} returned invalid JSON") from error
 
 
 def extract_spans(
@@ -344,17 +361,38 @@ def extract_spans(
     if "spans" not in config:
         raise AIError("Configure spans in ai.yaml and run uv sync --group spans")
     entry = {"provider": "gliner2", **config["spans"]}
-    spans = []
-    for offset in range(0, len(texts), 64):
-        batch = texts[offset : offset + 64]
-
-        def infer():
-            return _span_model(
-                entry["model"], entry["revision"]
-            ).batch_extract_entities(
-                batch, labels, include_spans=True, include_confidence=True
+    batches = [texts[offset : offset + 64] for offset in range(0, len(texts), 64)]
+    calls = []
+    try:
+        for batch in batches:
+            payload = {
+                "model": entry["model"],
+                "revision": entry["revision"],
+                "texts": batch,
+                "labels": labels,
+            }
+            calls.append(_begin(entry, "", purpose, {"text": ""}, payload))
+        output = (
+            run_local_model(
+                "spans",
+                {
+                    "model": entry["model"],
+                    "revision": entry["revision"],
+                    "labels": labels,
+                    "batches": batches,
+                },
             )
+            if batches
+            else []
+        )
+        if not isinstance(output, list) or len(output) != len(batches):
+            raise AIError("invalid local model output")
+    except AIError as error:
+        child_failure = error
+    else:
+        child_failure = None
 
+    def parse_for(batch):
         def parse(data):
             if not isinstance(data, list) or len(data) != len(batch):
                 raise ValueError("invalid span batch")
@@ -387,23 +425,22 @@ def extract_spans(
                 result.append(exact)
             return result
 
-        spans.extend(
-            _call(
-                entry,
-                "",
-                purpose,
-                {"text": ""},
-                None,
-                {
-                    "model": entry["model"],
-                    "revision": entry["revision"],
-                    "texts": batch,
-                    "labels": labels,
-                },
-                parse,
-                infer=infer,
-            )
-        )
+        return parse
+
+    spans, failure = [], child_failure
+    for index, (call, started) in enumerate(calls):
+
+        def respond():
+            if child_failure is not None:
+                raise child_failure
+            return json.dumps(output[index], ensure_ascii=False, allow_nan=False)
+
+        try:
+            spans.extend(_finish(call, started, respond, parse_for(batches[index])))
+        except AIError as error:
+            failure = failure or error
+    if failure is not None:
+        raise failure
     return spans
 
 
@@ -412,14 +449,12 @@ class _NoRedirect(HTTPRedirectHandler):
         raise AIError("redirect refused")
 
 
-def _call(entry, stage, purpose, fields, endpoint, payload, parse, *, infer=None):
+def _begin(entry, stage, purpose, fields, payload):
     # Import lazily so config validation also works before Django is initialized.
     from django.db import DatabaseError, connection, transaction
 
     from .models import AICall
 
-    if entry["provider"] != ("gliner2" if infer is not None else "ollama"):
-        raise AIError("provider not implemented")
     started = time.monotonic()
     try:
         if not connection.get_autocommit() or connection.in_atomic_block:
@@ -431,32 +466,24 @@ def _call(entry, stage, purpose, fields, endpoint, payload, parse, *, infer=None
                 purpose=purpose,
                 provider=entry["provider"],
                 model=entry["model"],
-                host="" if infer is not None else urlsplit(entry["base_url"]).hostname,
+                host=urlsplit(entry["base_url"]).hostname
+                if "base_url" in entry
+                else "",
                 field_names=sorted(fields),
                 request=request_text,
             )
     except (DatabaseError, ValueError, TypeError) as error:
         raise AIError(f"cannot write AI audit log: {error}") from error
+    return call, started
+
+
+def _finish(call, started, respond, parse):
+    from django.db import DatabaseError
+
+    from .models import AICall
+
     try:
-        if infer is not None:
-            call.response = json.dumps(infer(), ensure_ascii=False, allow_nan=False)
-        else:
-            request = Request(
-                entry["base_url"].rstrip("/") + endpoint,
-                data=request_text.encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            opener = build_opener(ProxyHandler({}), _NoRedirect())
-            try:
-                with opener.open(
-                    request, timeout=entry.get("timeout_seconds", 600)
-                ) as response:
-                    call.response = response.read().decode("utf-8")
-            except HTTPError as error:
-                call.response = error.read().decode("utf-8", errors="replace")
-                error.close()
-                raise
+        call.response = respond()
         result = parse(json.loads(call.response))
         call.status = AICall.Status.OK
     except (
@@ -479,3 +506,29 @@ def _call(entry, stage, purpose, fields, endpoint, payload, parse, *, infer=None
     if call.status == AICall.Status.ERROR:
         raise AIError(call.error)
     return result
+
+
+def _call(entry, stage, purpose, fields, endpoint, payload, parse):
+    if entry["provider"] != "ollama":
+        raise AIError("provider not implemented")
+    call, started = _begin(entry, stage, purpose, fields, payload)
+
+    def respond():
+        request = Request(
+            entry["base_url"].rstrip("/") + endpoint,
+            data=call.request.encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        opener = build_opener(ProxyHandler({}), _NoRedirect())
+        try:
+            with opener.open(
+                request, timeout=entry.get("timeout_seconds", 600)
+            ) as response:
+                return response.read().decode("utf-8")
+        except HTTPError as error:
+            call.response = error.read().decode("utf-8", errors="replace")
+            error.close()
+            raise
+
+    return _finish(call, started, respond, parse)
