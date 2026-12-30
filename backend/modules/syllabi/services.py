@@ -2,12 +2,14 @@
 
 import hashlib
 import io
+import json
 import math
-import multiprocessing
+import pickle
 import re
+import subprocess
 import sys
-import time
 import zipfile
+from collections import Counter
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -16,6 +18,11 @@ from xml.parsers import expat
 MAX_BYTES = 25 * 1024**2
 MAX_ZIP_BYTES = 50 * 1024**2
 MAX_TEXT = 2_000_000
+PASSAGE_CHARS = 800
+DIMENSIONS = 768
+# nomic-embed-text needs these task prefixes to rank well.
+DOC_PREFIX = "search_document: "
+QUERY_PREFIX = "search_query: "
 
 
 @dataclass(frozen=True)
@@ -188,13 +195,14 @@ def _parse_document(kind, content):
     return text.value(), None, False
 
 
-def _parse_child(connection, kind, content, parser):
+def _parse_result(kind, content, parser):
     try:
         if sys.platform == "linux":
             import resource
 
             resource.setrlimit(resource.RLIMIT_AS, (1024**3, 1024**3))
         text, pages, truncated = parser(kind, content)
+        text = _clean(text)
         if kind == "pdf" and pages and len(text) / pages < 200:
             status = "scanned"
         else:
@@ -208,7 +216,14 @@ def _parse_child(connection, kind, content, parser):
                 int(match["year"]) if match["year"] else 2000 + int(match["short_year"])
             )
             name = match["season"] or match["abbreviation"]
-            season = "fall" if name.lower().startswith("f") else "spring"
+            name = name.lower()
+            season = (
+                "fall"
+                if name.startswith("f")
+                else "summer"
+                if name.startswith("su")
+                else "spring"
+            )
             term = f"{year:04d}-{season}"
             if term not in terms:
                 terms.append(term)
@@ -216,32 +231,59 @@ def _parse_child(connection, kind, content, parser):
             bool(re.search(r"^[ \t]*" + heading + r"\b", text, re.I | re.M))
             for heading in _HEADINGS
         )
-        connection.send(
-            {
-                "status": status,
-                "text": text,
-                "pages": pages,
-                "truncated": truncated,
-                "chars_per_page": len(text) / pages if pages else None,
-                "course_codes": codes,
-                "terms": terms,
-                "looks_like_syllabus": headings >= 2,
-            }
-        )
+        return {
+            "status": status,
+            "text": text,
+            "pages": pages,
+            "truncated": truncated,
+            "chars_per_page": len(text) / pages if pages else None,
+            "course_codes": codes,
+            "terms": terms,
+            "looks_like_syllabus": headings >= 2,
+            "message": _MESSAGES.get(status, ""),
+        }
     except _Unsupported as error:
-        connection.send({"status": "unsupported", "message": str(error)})
+        return {"status": "unsupported", "message": _clean(str(error))}
     except Exception as error:
-        connection.send(
-            {"status": "error", "message": str(error)[:500] or type(error).__name__}
-        )
-    finally:
-        connection.close()
+        return {
+            "status": "error",
+            "message": _clean(str(error))[:500] or type(error).__name__,
+        }
+
+
+def _clean(text):
+    """PostgreSQL text holds neither NUL nor unpaired surrogates."""
+    return text.replace("\x00", "").encode("utf-8", "replace").decode("utf-8")
+
+
+def _child_main():
+    """Entry point of the parser child: a pickled job on stdin, JSON on stdout."""
+    kind, parser, content = pickle.load(sys.stdin.buffer)
+    output = sys.stdout.buffer
+    # Library prints must not corrupt the result stream.
+    sys.stdout = sys.stderr
+    output.write(json.dumps(_parse_result(kind, content, parser)).encode())
+    output.flush()
+
+
+# A plain subprocess, not multiprocessing: Celery prefork children are daemonic.
+_CHILD = (
+    "import json, sys; sys.path[:0] = json.loads(sys.argv[1]); "
+    "from modules.syllabi.services import _child_main; _child_main()"
+)
+_MESSAGES = {
+    "scanned": "The PDF has almost no text per page, so it looks scanned. "
+    "Upload a text PDF or a DOCX file.",
+    "legacy_doc": "Old Word .doc files cannot be read. Save it as DOCX or PDF.",
+    "empty": "The document contains no text.",
+    "unsupported": "Unsupported file type. Upload a PDF, DOCX or ODT file.",
+}
 
 
 _COURSE = re.compile(r"\b(CSCI|CSCY|ELEC|MECH|BIOE|CVEN)\s*(?:-\s*)?(\d{4})\b", re.I)
 _TERM = re.compile(
-    r"\b(?:(?P<season>(?i:Fall|Spring))\s*(?P<year>\d{4})"
-    r"|(?P<abbreviation>FA|SP|F['’])(?P<short_year>\d{2}))\b"
+    r"\b(?:(?P<season>(?i:Fall|Spring|Summer))\s*(?P<year>\d{4})"
+    r"|(?P<abbreviation>FA|SP|SU|F['’])(?P<short_year>\d{2}))\b"
 )
 _HEADINGS = (
     r"course\s+description",
@@ -258,8 +300,6 @@ _HEADINGS = (
 def extract(filename: str, content: bytes, timeout: float = 60) -> Extraction:
     """Never raise on corrupt input; kill and reap a parser that exceeds timeout."""
     digest, kind = "", "other"
-    process = None
-    receiver = sender = None
     try:
         digest = hashlib.sha256(content).hexdigest()
         suffix = Path(filename).suffix.lower().lstrip(".")
@@ -273,44 +313,61 @@ def extract(filename: str, content: bytes, timeout: float = 60) -> Extraction:
         if len(content) > MAX_BYTES:
             return Extraction(digest, kind, "unsupported", message="File exceeds 25 MB")
         if kind == "doc":
-            return Extraction(digest, kind, "legacy_doc")
+            return Extraction(
+                digest, kind, "legacy_doc", message=_MESSAGES["legacy_doc"]
+            )
         if kind not in {"pdf", "docx", "odt"}:
-            return Extraction(digest, kind, "unsupported")
+            return Extraction(
+                digest, kind, "unsupported", message=_MESSAGES["unsupported"]
+            )
         if not math.isfinite(timeout) or timeout <= 0:
             return Extraction(digest, kind, "error", message="Invalid parse timeout")
-        context = multiprocessing.get_context("spawn")
-        receiver, sender = context.Pipe(duplex=False)
-        process = context.Process(
-            target=_parse_child, args=(sender, kind, content, _parse_document)
-        )
-        deadline = time.monotonic() + timeout
-        process.start()
-        sender.close()
-        if not receiver.poll(max(0, deadline - time.monotonic())):
-            return Extraction(digest, kind, "error", message="parse timed out")
-        try:
-            result = receiver.recv()
-        except EOFError:
+        job = pickle.dumps((kind, _parse_document, content))
+        # -I and the empty env keep the worker's settings out of the child's environ.
+        # shortcut: the child shares the worker's user and network; sandbox it
+        # (no network, own uid) before production.
+        with subprocess.Popen(
+            [sys.executable, "-I", "-c", _CHILD, json.dumps(sys.path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={},
+        ) as process:
+            try:
+                output, _ = process.communicate(job, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                return Extraction(digest, kind, "error", message="parse timed out")
+            except BaseException:
+                process.kill()
+                raise
+        if not output:
             return Extraction(
                 digest, kind, "error", message="Parser exited without result"
             )
-        process.join(max(0, deadline - time.monotonic()))
+        result = json.loads(output)
+        if not _valid_result(result):
+            return Extraction(
+                digest, kind, "error", message="Parser gave no valid result"
+            )
         return Extraction(digest, kind, **result)
     except Exception as error:
         return Extraction(
             digest, kind, "error", message=str(error)[:500] or type(error).__name__
         )
-    finally:
-        if process is not None:
-            if process.pid is not None:
-                if process.is_alive():
-                    process.kill()
-                process.join()
-            process.close()
-        if receiver is not None:
-            receiver.close()
-        if sender is not None:
-            sender.close()
+
+
+def _valid_result(result):
+    """The child parsed hostile bytes, so check its answer like any input."""
+    if not isinstance(result, dict):
+        return False
+    lists = [result.get(key, []) for key in ("course_codes", "terms")]
+    return (
+        result.get("status") in {"ok", "scanned", "empty", "unsupported", "error"}
+        and all(type(result.get(key, "")) is str for key in ("text", "message"))
+        and all(type(v) is list and all(type(i) is str for i in v) for v in lists)
+    )
 
 
 def group_duplicates(items: list[tuple[str, Extraction]]) -> list[DuplicateGroup]:
@@ -373,3 +430,76 @@ def group_duplicates(items: list[tuple[str, Extraction]]) -> list[DuplicateGroup
                 keeps.add(keep)
         remaining.update(keeps)
     return [group for _, group in sorted(groups, key=lambda pair: pair[0])]
+
+
+def detect_course(text: str) -> str | None:
+    """The one code that appears, or the one that appears strictly most often."""
+    top = Counter(f"{m[1].upper()} {m[2]}" for m in _COURSE.finditer(text)).most_common(
+        2
+    )
+    if top and (len(top) == 1 or top[0][1] > top[1][1]):
+        return top[0][0]
+    return None
+
+
+def split_passages(text, size=PASSAGE_CHARS):
+    """Pack paragraphs into passages of about `size` chars; cut only oversized ones."""
+    pieces = []
+    for paragraph in re.split(r"\n\s*\n", text):
+        paragraph = paragraph.strip()
+        if len(paragraph) <= size:
+            pieces.append(paragraph)
+            continue
+        for line in paragraph.splitlines():  # PDF text often has no blank lines
+            line = line.strip()
+            pieces.extend(line[i : i + size] for i in range(0, len(line), size))
+    out, current = [], ""
+    for piece in filter(str.strip, pieces):
+        if current and len(current) + 1 + len(piece) > size:
+            out.append(current)
+            current = piece
+        else:
+            current = f"{current}\n{piece}" if current else piece
+    if current:
+        out.append(current)
+    return out
+
+
+def check_vector(vector) -> list[float]:
+    """Return the vector as floats, or raise ValueError unless it is usable."""
+    if (
+        not isinstance(vector, (list, tuple))
+        or len(vector) != DIMENSIONS
+        or any(type(v) not in (int, float) or not math.isfinite(v) for v in vector)
+        or not any(vector)
+    ):
+        raise ValueError(f"A vector needs {DIMENSIONS} finite numbers, not all zero.")
+    return [float(v) for v in vector]
+
+
+def indexed_courses(department_id: int) -> list[dict]:
+    """Courses with a current indexed syllabus, ordered by code."""
+    from . import _queries
+
+    return _queries.indexed_courses(department_id)
+
+
+def rank_courses(department_id: int, vector: list[float]) -> list[dict]:
+    """Per course with a current syllabus: its 3 best passages, best course first."""
+    from . import _queries
+
+    return _queries.rank_courses(department_id, vector)
+
+
+def course_passages(course_id: int) -> list[dict]:
+    """The passages of the course's current indexed syllabus, in text order."""
+    from . import _queries
+
+    return _queries.course_passages(course_id)
+
+
+def syllabus_state(department_id: int) -> str:
+    """A hash that changes when a department's current indexed syllabi change."""
+    from . import _queries
+
+    return _queries.syllabus_state(department_id)

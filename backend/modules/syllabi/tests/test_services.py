@@ -558,3 +558,77 @@ def test_prose_and_nonstandard_term_forms_do_not_create_terms(text):
 def test_full_season_names_accept_only_four_digit_years(text, expected):
     result = services.extract("term.odt", odt_bytes(text=text))
     assert result.terms == [expected]
+
+
+def _extract_in_daemon(queue):
+    result = services.extract("daemon.docx", docx_bytes())
+    queue.put((result.status, result.message, result.course_codes))
+
+
+def test_extract_works_inside_a_daemonic_process():
+    # Celery prefork children are daemonic and may not start multiprocessing children.
+    context = multiprocessing.get_context("spawn")
+    queue = context.Queue()
+    process = context.Process(target=_extract_in_daemon, args=(queue,), daemon=True)
+    process.start()
+    try:
+        status, message, codes = queue.get(timeout=60)
+    finally:
+        process.join(10)
+    assert (status, message) == ("ok", "")
+    assert codes == ["MECH 4035", "CSCI 1234"]
+
+
+@pytest.mark.parametrize(
+    "name,payload,status",
+    [
+        ("scan.pdf", pdf_bytes(""), "scanned"),
+        ("old.doc", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1rest", "legacy_doc"),
+        ("empty.docx", docx_bytes("  \n "), "empty"),
+        ("file.txt", b"hello", "unsupported"),
+    ],
+)
+def test_unreadable_files_explain_themselves(name, payload, status):
+    result = services.extract(name, payload)
+    assert result.status == status
+    assert result.message
+
+
+def nul_parser(kind, content):
+    return "Course\x00 Description \ud800 text", None, False
+
+
+def test_parsed_text_drops_nul_and_unpaired_surrogates(monkeypatch):
+    monkeypatch.setattr(services, "_parse_document", nul_parser)
+    result = services.extract("nul.docx", b"payload")
+    assert result.status == "ok", result.message
+    assert result.text == "Course Description ? text"
+    result.text.encode("utf-8")  # PostgreSQL text needs valid UTF-8 without NUL
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        '{"status": "ok", "text": 5}',
+        '{"status": "owned", "text": ""}',
+        '{"status": "ok", "text": "", "course_codes": [1]}',
+        '{"status": "ok", "text": "", "terms": "2025-fall"}',
+    ],
+)
+def test_parent_refuses_a_malformed_child_result(monkeypatch, output):
+    monkeypatch.setattr(services, "_CHILD", f"print({output!r})")
+    result = services.extract("child.docx", b"payload")
+    assert (result.status, result.text) == ("error", "")
+    assert result.message
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Summer 2026", "2026-summer"),
+        ("summer2026", "2026-summer"),
+        ("SU26", "2026-summer"),
+    ],
+)
+def test_summer_terms_are_recognized(text, expected):
+    assert services.extract("term.odt", odt_bytes(text=text)).terms == [expected]
