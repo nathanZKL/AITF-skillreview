@@ -524,6 +524,14 @@ tbody tr:last-child td {
   font-weight: 600;
 }
 
+/* A fieldset that only locks a form while it is saving; it draws nothing. */
+.form-lock {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
 .field-row {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));

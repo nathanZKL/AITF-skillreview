@@ -232,7 +232,7 @@ const startEdit = async (user: User, text = " Draft.") => {
 const openCreate = async (user: User) => {
   // The department load resets the dialog, so let it start before the dialog is opened.
   await flush();
-  await waitFor(() => expect(button("New skill").disabled).toBe(false));
+  await waitFor(() => expect(button("New skill").matches(":disabled")).toBe(false));
   await user.click(button("New skill"));
   await screen.findByRole("dialog");
 };
@@ -691,8 +691,8 @@ describe("interactions: override form", () => {
     await waitFor(() => expect(detailReads).toBe(2));
     // The list failed and the new score has not landed: the old run must not be overridden.
     expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Skills are down.");
-    expect(button("Save override").disabled).toBe(true);
-    expect(button("Clear override").disabled).toBe(true);
+    expect(button("Save override").matches(":disabled")).toBe(true);
+    expect(button("Clear override").matches(":disabled")).toBe(true);
     await user.click(button("Save override"));
     expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(0);
 
@@ -700,7 +700,7 @@ describe("interactions: override form", () => {
     await screen.findByText(/Computed total 0\.50/);
     // The draft is kept for run 12 until the reviewer moves it to the finished run.
     expect(field("Override total").value).toBe("0.9");
-    expect(button("Save override").disabled).toBe(true);
+    expect(button("Save override").matches(":disabled")).toBe(true);
     await user.click(button("Use this draft for run 13"));
     await user.click(button("Save override"));
     await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(1));
@@ -716,13 +716,13 @@ describe("interactions: override form", () => {
     await typeOverride(user);
     await finishRun(w);
     expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Skill is down.");
-    expect(button("Save override").disabled).toBe(true);
+    expect(button("Save override").matches(":disabled")).toBe(true);
 
     await user.click(button("Reload the score"));
     await screen.findByText(/Computed total 0\.50/);
-    expect(button("Save override").disabled).toBe(true);
+    expect(button("Save override").matches(":disabled")).toBe(true);
     await user.click(button("Use this draft for run 13"));
-    expect(button("Save override").disabled).toBe(false);
+    expect(button("Save override").matches(":disabled")).toBe(false);
     await user.click(button("Save override"));
     await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(1));
     expect(bodyOf(calls(mock, "POST", "/api/v2/skills/88/override")[0])).toMatchObject({ run: 13 });
@@ -872,14 +872,14 @@ describe("interactions: a finished run and the forms that depend on it", () => {
     await waitFor(() => expect(detailReads).toBe(2));
     await waitFor(() => expect(listReads()).toBe(2));
     expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Runs are down.");
-    // The score of run 12 is out of date: no override may be sent for it.
-    await user.type(field("Override total"), "0.9");
-    await user.type(field("Override reason"), "Board asked");
-    expect(button("Save override").disabled).toBe(true);
+    // The score of run 12 is out of date: the override is locked, so nothing can be sent for it.
+    expect(field("Override total").matches(":disabled")).toBe(true);
+    expect(button("Save override").matches(":disabled")).toBe(true);
 
     await reload.resolve(json(w.s88));
     await screen.findByText(/Computed total 0\.50/);
-    expect(button("Save override").disabled).toBe(false);
+    await user.type(field("Override total"), "0.9");
+    await user.type(field("Override reason"), "Board asked");
     await user.click(button("Save override"));
     await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(1));
     expect(bodyOf(calls(mock, "POST", "/api/v2/skills/88/override")[0])).toMatchObject({ run: 13, total: 0.9 });
@@ -910,7 +910,7 @@ describe("interactions: a finished run and the forms that depend on it", () => {
     await screen.findByText(/Computed total 0\.50/);
     expect(field("Override total").value).toBe("0.9");
     expect(field("Override reason").value).toBe("Board asked");
-    expect(button("Save override").disabled).toBe(true);
+    expect(button("Save override").matches(":disabled")).toBe(true);
 
     await user.click(button("Use this draft for run 13"));
     expect(field("Override total").value).toBe("0.9");
@@ -928,7 +928,7 @@ describe("interactions: a finished run and the forms that depend on it", () => {
     await screen.findByText(/not scored in the latest run/i);
     expect(field("Override total").value).toBe("0.9");
     expect(field("Override reason").value).toBe("Board asked");
-    expect(button("Save override").disabled).toBe(true);
+    expect(button("Save override").matches(":disabled")).toBe(true);
     await user.click(button("Save override"));
     expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(0);
   });
@@ -1032,5 +1032,301 @@ describe("interactions: a finished run and the forms that depend on it", () => {
     await user.click(button("Reload"));
     await screen.findByText("Theirs.");
     expect(field("Description").value).toBe("Deep learning. New.");
+  });
+});
+
+// The four rules the skill detail is built on. Each test drives one reply order and checks the exact body.
+const OVERRIDE = "/api/v2/skills/88/override";
+const overrideBodies = (mock: ReturnType<typeof world>["mock"]) => calls(mock, "POST", OVERRIDE).map(bodyOf);
+const patchBodies = (mock: ReturnType<typeof world>["mock"]) => calls(mock, "PATCH", "/api/v2/skills/88").map(bodyOf);
+const saveOverride = async (user: User, total = "0.9", reason = "Board asked") => {
+  await user.clear(field("Override total"));
+  await user.type(field("Override total"), total);
+  await user.clear(field("Override reason"));
+  await user.type(field("Override reason"), reason);
+  await user.click(button("Save override"));
+};
+
+describe("invariant 1: a form is locked while its write is pending", () => {
+  test("edit: nothing can be typed after Save, and the reply closes the form", async () => {
+    const user = setup();
+    const reply = deferred();
+    const { w, mock } = world({ "PATCH /api/v2/skills/88": () => reply.promise });
+    renderPage();
+    await startEdit(user, " One.");
+    w.s88 = skill({ description: "Deep learning. One.", version: 3 });
+    await user.click(button("Save skill"));
+    expect(field("Description").matches(":disabled")).toBe(true);
+    expect(button("Save skill").matches(":disabled")).toBe(true);
+    const editForm = within(button("Save skill").closest("form") as HTMLElement);
+    expect(editForm.getByRole("button", { name: "Cancel" }).matches(":disabled")).toBe(true);
+    await reply.resolve(json(skill({ description: "Deep learning. One.", version: 3 })));
+    await screen.findByText("Deep learning. One.");
+    expect(screen.queryByRole("button", { name: "Save skill" })).toBeNull();
+    expect(patchBodies(mock)).toEqual([{ version: 2, description: "Deep learning. One." }]);
+  });
+
+  test("override: the fields lock on Save, and the next draft sends the reply's version", async () => {
+    const user = setup();
+    const reply = deferred();
+    let posts = 0;
+    const { w, mock } = world({
+      "POST /api/v2/skills/88/override": () => (++posts === 1 ? reply.promise : json(score({ version: 3 }))),
+    });
+    renderPage();
+    await screen.findByLabelText("Override total");
+    await saveOverride(user, "0.6", "First");
+    w.s88 = { ...w.s88, score: score({ override_total: 0.6, override_reason: "First", version: 2 }) };
+    expect(field("Override total").matches(":disabled")).toBe(true);
+    expect(field("Override reason").matches(":disabled")).toBe(true);
+    expect(button("Clear override").matches(":disabled")).toBe(true);
+    await reply.resolve(json(score({ override_total: 0.6, override_reason: "First", version: 2 })));
+    await screen.findByText(/override 0\.60/);
+    await saveOverride(user, "0.7", "Second");
+    await waitFor(() => expect(overrideBodies(mock)).toHaveLength(2));
+    expect(overrideBodies(mock)).toEqual([
+      { run: 12, total: 0.6, reason: "First", version: 1 },
+      { run: 12, total: 0.7, reason: "Second", version: 2 },
+    ]);
+  });
+
+  test("clear: the fields lock until the reply lands", async () => {
+    const user = setup();
+    const reply = deferred();
+    const { w, mock } = world({ "POST /api/v2/skills/88/override": () => reply.promise });
+    w.s88 = skill({ score: score({ override_total: 0.75, override_reason: "Old", version: 2 }) });
+    renderPage();
+    await screen.findByText(/override 0\.75/);
+    await user.click(button("Clear override"));
+    w.s88 = { ...w.s88, score: score({ version: 3 }) };
+    expect(field("Override total").matches(":disabled")).toBe(true);
+    expect(button("Save override").matches(":disabled")).toBe(true);
+    await reply.resolve(json(score({ version: 3 })));
+    await screen.findByText(/no override/);
+    expect(overrideBodies(mock)).toEqual([{ run: 12, total: null, reason: "", version: 2 }]);
+  });
+
+  test("New skill: the dialog's fields lock while the create is pending", async () => {
+    const user = setup();
+    world({ "POST /api/v2/skills": () => new Promise<Response>(() => {}) });
+    renderPage("/skills?department=3");
+    await startCreate(user);
+    expect((dialog().getByLabelText("Name") as HTMLInputElement).matches(":disabled")).toBe(true);
+    expect((dialog().getByRole("button", { name: "Create skill" }) as HTMLButtonElement).matches(":disabled")).toBe(true);
+  });
+
+  test("improve: the instruction locks while the start is pending", async () => {
+    const user = setup();
+    world({ "POST /api/v2/skills/88/improve": () => new Promise<Response>(() => {}) });
+    renderPage();
+    await user.type(await screen.findByLabelText("Instruction"), "Shorter");
+    await user.click(button("Improve with AI"));
+    expect(field("Instruction").matches(":disabled")).toBe(true);
+    expect(button("Improve with AI").matches(":disabled")).toBe(true);
+  });
+});
+
+describe("invariant 2: skill replies never set the score", () => {
+  test("a PATCH reply after the new run's score, then a failed read: the override still goes to the new run", async () => {
+    const user = setup();
+    const reply = deferred();
+    const { w, mock } = world({
+      "PATCH /api/v2/skills/88": () => reply.promise,
+      "POST /api/v2/skills/88/override": () => json(SCORE_13),
+    });
+    let reads = 0;
+    w.detail88 = () => (++reads <= 2 ? json(w.s88) : down("Skill is down."));
+    renderPage();
+    await startEdit(user, " One.");
+    await user.click(button("Save skill"));
+    await finishRun(w);
+    await screen.findByText(/Computed total 0\.50/);
+    // The reply still carries run 12's score; it must not replace run 13's.
+    await reply.resolve(json(skill({ description: "Deep learning. One.", version: 3, score: SCORE_12 })));
+    await waitFor(() => expect(reads).toBe(3));
+    await screen.findByText("Deep learning. One.");
+    expect(screen.getByText(/Computed total 0\.50/)).toBeTruthy();
+    await saveOverride(user);
+    await waitFor(() => expect(overrideBodies(mock)).toHaveLength(1));
+    expect(overrideBodies(mock)).toEqual([{ run: 13, total: 0.9, reason: "Board asked", version: 1 }]);
+  });
+
+  test("a PATCH reply before the run, then a failed read of the run: overrides stay off until the run's score loads", async () => {
+    const user = setup();
+    const { w, mock } = world({
+      "PATCH /api/v2/skills/88": () => {
+        w.s88 = { ...w.s88, description: "Deep learning. One.", version: 3 };
+        return json(w.s88);
+      },
+      "POST /api/v2/skills/88/override": () => json(SCORE_13),
+    });
+    let reads = 0;
+    w.detail88 = () => (++reads === 3 ? down("Skill is down.") : json(w.s88));
+    renderPage();
+    await startEdit(user, " One.");
+    await user.click(button("Save skill"));
+    await screen.findByText("Deep learning. One.");
+    await finishRun(w);
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Skill is down.");
+    expect(field("Override total").matches(":disabled")).toBe(true);
+    await user.click(button("Reload the score"));
+    await screen.findByText(/Computed total 0\.50/);
+    await saveOverride(user);
+    await waitFor(() => expect(overrideBodies(mock)).toHaveLength(1));
+    expect(overrideBodies(mock)).toEqual([{ run: 13, total: 0.9, reason: "Board asked", version: 1 }]);
+  });
+
+  test("Reload of an edit conflict from before the run keeps the new run's score", async () => {
+    const user = setup();
+    const { w, mock } = world({
+      "PATCH /api/v2/skills/88": () =>
+        json({ error: { code: "version_conflict", message: "Skill changed." }, current: skill({ description: "Theirs.", version: 3 }) }, 409),
+      "POST /api/v2/skills/88/override": () => json(SCORE_13),
+    });
+    let reads = 0;
+    w.detail88 = () => (++reads <= 2 ? json(w.s88) : down("Skill is down."));
+    renderPage();
+    await startEdit(user, " Mine.");
+    await user.click(button("Save skill"));
+    expect((await screen.findByRole("alert")).textContent).toContain("Skill changed.");
+    await finishRun(w);
+    await screen.findByText(/Computed total 0\.50/);
+    await user.click(button("Reload"));
+    await screen.findAllByText("Theirs.");
+    expect(screen.getByText(/Computed total 0\.50/)).toBeTruthy();
+    expect(field("Description").value).toBe("Theirs.");
+    await saveOverride(user);
+    await waitFor(() => expect(overrideBodies(mock)).toHaveLength(1));
+    expect(overrideBodies(mock)).toEqual([{ run: 13, total: 0.9, reason: "Board asked", version: 1 }]);
+  });
+});
+
+describe("invariant 3: the override accepts typing only while its score is fresh", () => {
+  test("while the finished run's score loads the fields are locked and say why; the first keystroke after pins run 13", async () => {
+    const user = setup();
+    const load = deferred();
+    const { w, mock } = world({ "POST /api/v2/skills/88/override": () => json(SCORE_13) });
+    let reads = 0;
+    w.detail88 = () => (++reads === 2 ? load.promise : json(w.s88));
+    renderPage();
+    await screen.findByLabelText("Override total");
+    await finishRun(w);
+    await waitFor(() => expect(reads).toBe(2));
+    expect(field("Override total").matches(":disabled")).toBe(true);
+    expect(field("Override reason").matches(":disabled")).toBe(true);
+    expect(screen.getByText(/Loading the score of the finished run/)).toBeTruthy();
+    await load.resolve(json(w.s88));
+    await screen.findByText(/Computed total 0\.50/);
+    expect(field("Override total").matches(":disabled")).toBe(false);
+    await saveOverride(user);
+    await waitFor(() => expect(overrideBodies(mock)).toHaveLength(1));
+    expect(overrideBodies(mock)).toEqual([{ run: 13, total: 0.9, reason: "Board asked", version: 1 }]);
+  });
+
+  test("a failed load of the finished run's score keeps the fields locked until Reload the score works", async () => {
+    const user = setup();
+    const { w, mock } = world({ "POST /api/v2/skills/88/override": () => json(SCORE_13) });
+    let reads = 0;
+    w.detail88 = () => (++reads === 2 ? down("Skill is down.") : json(w.s88));
+    renderPage();
+    await screen.findByLabelText("Override total");
+    await finishRun(w);
+    await screen.findByText(/could not be reloaded/);
+    expect(field("Override total").matches(":disabled")).toBe(true);
+    await user.click(button("Reload the score"));
+    await screen.findByText(/Computed total 0\.50/);
+    await saveOverride(user);
+    await waitFor(() => expect(overrideBodies(mock)).toHaveLength(1));
+    expect(overrideBodies(mock)).toEqual([{ run: 13, total: 0.9, reason: "Board asked", version: 1 }]);
+  });
+});
+
+describe("invariant 4: only a click changes a draft's base", () => {
+  test("a refresh with another reviewer's version keeps the draft's version; Reload after its 409 moves it", async () => {
+    const user = setup();
+    let posts = 0;
+    const { w, mock } = world({
+      "POST /api/v2/skills/88/override": () =>
+        ++posts === 1
+          ? json({ error: { code: "version_conflict", message: "Score changed." }, current: score({ override_total: 0.7, override_reason: "Other", version: 2 }) }, 409)
+          : json(score({ override_total: 0.8, version: 3 })),
+    });
+    renderPage();
+    await typeOverride(user);
+    // Another reviewer overrode run 12; the job finished without a new run.
+    w.s88 = { ...w.s88, score: score({ override_total: 0.7, override_reason: "Other", version: 2 }) };
+    w.job = job({ status: "succeeded", progress: 100 });
+    w.run = run({ status: "succeeded" });
+    await tick(POLL_MS + 100);
+    await screen.findByText(/override 0\.70/);
+    await user.click(button("Save override"));
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Score changed.");
+    await user.click(button("Reload"));
+    await saveOverride(user, "0.8", "Mine");
+    await waitFor(() => expect(overrideBodies(mock)).toHaveLength(2));
+    expect(overrideBodies(mock)).toEqual([
+      { run: 12, total: 0.9, reason: "Board asked", version: 1 },
+      { run: 12, total: 0.8, reason: "Mine", version: 2 },
+    ]);
+  });
+
+  test("a run finishing during an override save: the reply does not touch run 13, and the next draft is for run 13", async () => {
+    const user = setup();
+    const reply = deferred();
+    let posts = 0;
+    const { w, mock } = world({
+      "POST /api/v2/skills/88/override": () => (++posts === 1 ? reply.promise : json(SCORE_13)),
+    });
+    renderPage();
+    await screen.findByLabelText("Override total");
+    await saveOverride(user, "0.6", "First");
+    await finishRun(w);
+    await screen.findByText(/Computed total 0\.50, no override/);
+    await reply.resolve(json(score({ override_total: 0.6, override_reason: "First", version: 2 })));
+    expect(screen.getByText(/Computed total 0\.50, no override/)).toBeTruthy();
+    expect(field("Override total").value).toBe("");
+    await saveOverride(user, "0.7", "Second");
+    await waitFor(() => expect(overrideBodies(mock)).toHaveLength(2));
+    expect(overrideBodies(mock)).toEqual([
+      { run: 12, total: 0.6, reason: "First", version: 1 },
+      { run: 13, total: 0.7, reason: "Second", version: 1 },
+    ]);
+  });
+
+  test("a run finishing after a save leaves no draft behind, and the next draft is for run 13", async () => {
+    const user = setup();
+    const { w, mock } = world({
+      "POST /api/v2/skills/88/override": () => {
+        const saved = posts++ === 0 ? score({ override_total: 0.6, override_reason: "First", version: 2 }) : SCORE_13;
+        w.s88 = { ...w.s88, score: saved };
+        return json(saved);
+      },
+    });
+    let posts = 0;
+    renderPage();
+    await screen.findByLabelText("Override total");
+    await saveOverride(user, "0.6", "First");
+    await screen.findByText(/override 0\.60/);
+    await finishRun(w);
+    await screen.findByText(/Computed total 0\.50, no override/);
+    expect(screen.queryByRole("button", { name: /Use this draft/ })).toBeNull();
+    await saveOverride(user, "0.7", "Second");
+    await waitFor(() => expect(overrideBodies(mock)).toHaveLength(2));
+    expect(overrideBodies(mock)[1]).toEqual({ run: 13, total: 0.7, reason: "Second", version: 1 });
+  });
+
+  test("a draft typed before a run is moved only by Use this draft, and then sends run 13's version", async () => {
+    const user = setup();
+    const { w, mock } = world({ "POST /api/v2/skills/88/override": () => json(SCORE_13) });
+    renderPage();
+    await typeOverride(user);
+    await finishRun(w);
+    await screen.findByText(/Computed total 0\.50/);
+    await user.click(button("Save override"));
+    expect(overrideBodies(mock)).toEqual([]);
+    await user.click(button("Use this draft for run 13"));
+    await user.click(button("Save override"));
+    await waitFor(() => expect(overrideBodies(mock)).toHaveLength(1));
+    expect(overrideBodies(mock)).toEqual([{ run: 13, total: 0.9, reason: "Board asked", version: 1 }]);
   });
 });

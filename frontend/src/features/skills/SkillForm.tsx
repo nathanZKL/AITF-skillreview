@@ -4,7 +4,7 @@ import { ACTIONS, DEPTHS, DIMENSIONS, LEVELS, STATUSES, type Skill } from "./typ
 
 type Props = {
   /** Present when editing; absent for a new skill. */
-  skill?: Skill;
+  skill?: Omit<Skill, "score">;
   submitLabel: string;
   /** Receives only what the person changed (edit) or filled in (new). Throws to report an error. */
   onSubmit: (payload: Record<string, unknown>) => Promise<void>;
@@ -20,7 +20,7 @@ const parseAliases = (text: string) =>
     .map((a) => a.trim())
     .filter(Boolean);
 
-const aliasText = (skill?: Skill) => (skill?.aliases ?? []).join("\n");
+const aliasText = (skill?: Omit<Skill, "score">) => (skill?.aliases ?? []).join("\n");
 
 function NotSetSelect({
   label,
@@ -58,7 +58,11 @@ export function SkillForm({ skill, submitLabel, onSubmit, onCancel }: Props) {
   const [level, setLevel] = useState(skill?.target_level ?? "");
   const [depth, setDepth] = useState(skill?.target_depth ?? "");
   const [actions, setActions] = useState<string[]>(skill?.actions ?? []);
-  const [errors, setErrors] = useState<{ name?: string; expert?: string; form?: string }>({});
+  const [errors, setErrors] = useState<{
+    name?: string;
+    expert?: string;
+    form?: string;
+  }>({});
   const [saving, setSaving] = useState(false);
 
   const submit = async (e: FormEvent) => {
@@ -110,79 +114,84 @@ export function SkillForm({ skill, submitLabel, onSubmit, onCancel }: Props) {
     try {
       await onSubmit(payload);
     } catch (err) {
-      setErrors({ form: err instanceof Error ? err.message : "Could not save the skill." });
+      setErrors({
+        form: err instanceof Error ? err.message : "Could not save the skill.",
+      });
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <form onSubmit={(e) => void submit(e)} className="stack" noValidate>
-      {errors.form && <p role="alert">{errors.form}</p>}
-      <Field label="Name" error={errors.name}>
-        <input value={name} onChange={(e) => setName(e.target.value)} maxLength={255} />
-      </Field>
-      {!skill && (
-        <Field label="Key" hint="Lowercase words joined by hyphens. Left blank, it is made from the name.">
-          <input value={key} onChange={(e) => setKey(e.target.value)} maxLength={100} />
+    <form onSubmit={(e) => void submit(e)} noValidate>
+      {/* Locked while the save is out, so nothing typed after submission can be lost. */}
+      <fieldset className="form-lock stack" disabled={saving}>
+        {errors.form && <p role="alert">{errors.form}</p>}
+        <Field label="Name" error={errors.name}>
+          <input value={name} onChange={(e) => setName(e.target.value)} maxLength={255} />
         </Field>
-      )}
-      <Field label="Description">
-        <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} />
-      </Field>
-      <Field label="Aliases" hint="One per line.">
-        <textarea value={aliases} onChange={(e) => setAliases(e.target.value)} rows={3} />
-      </Field>
-      <div className="field-row">
-        <Field label="Status">
-          <select value={status} onChange={(e) => setStatus(e.target.value)}>
-            {STATUSES.map((s) => (
-              <option key={s} value={s}>
-                {s}
-              </option>
-            ))}
-          </select>
-        </Field>
-        <Field label="Expert" hint="0 to 1. Blank means not set." error={errors.expert}>
-          <input value={expert} onChange={(e) => setExpert(e.target.value)} inputMode="decimal" />
-        </Field>
-      </div>
-      {skill && (
-        <>
-          <div className="field-row">
-            <NotSetSelect label="Dimension" value={dimension} choices={DIMENSIONS} onChange={setDimension} />
-            <NotSetSelect label="Target level" value={level} choices={LEVELS} onChange={setLevel} />
-            <NotSetSelect label="Target depth" value={depth} choices={DEPTHS} onChange={setDepth} />
-          </div>
-          <fieldset>
-            <legend>Actions</legend>
-            {ACTIONS.map((a) => (
-              <div key={a.value}>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={actions.includes(a.value)}
-                    onChange={(e) =>
-                      setActions((cur) => (e.target.checked ? [...cur, a.value] : cur.filter((v) => v !== a.value)))
-                    }
-                  />{" "}
-                  {a.label}
-                </label>
-              </div>
-            ))}
-          </fieldset>
-        </>
-      )}
-      <div className="field-row">
-        <button type="submit" className="button-primary" disabled={saving}>
-          {submitLabel}
-        </button>
-        {onCancel && (
-          <button type="button" onClick={onCancel}>
-            Cancel
-          </button>
+        {!skill && (
+          <Field label="Key" hint="Lowercase words joined by hyphens. Left blank, it is made from the name.">
+            <input value={key} onChange={(e) => setKey(e.target.value)} maxLength={100} />
+          </Field>
         )}
-      </div>
+        <Field label="Description">
+          <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} />
+        </Field>
+        <Field label="Aliases" hint="One per line.">
+          <textarea value={aliases} onChange={(e) => setAliases(e.target.value)} rows={3} />
+        </Field>
+        <div className="field-row">
+          <Field label="Status">
+            <select value={status} onChange={(e) => setStatus(e.target.value)}>
+              {STATUSES.map((s) => (
+                <option key={s} value={s}>
+                  {s}
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="Expert" hint="0 to 1. Blank means not set." error={errors.expert}>
+            <input value={expert} onChange={(e) => setExpert(e.target.value)} inputMode="decimal" />
+          </Field>
+        </div>
+        {skill && (
+          <>
+            <div className="field-row">
+              <NotSetSelect label="Dimension" value={dimension} choices={DIMENSIONS} onChange={setDimension} />
+              <NotSetSelect label="Target level" value={level} choices={LEVELS} onChange={setLevel} />
+              <NotSetSelect label="Target depth" value={depth} choices={DEPTHS} onChange={setDepth} />
+            </div>
+            <fieldset>
+              <legend>Actions</legend>
+              {ACTIONS.map((a) => (
+                <div key={a.value}>
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={actions.includes(a.value)}
+                      onChange={(e) =>
+                        setActions((cur) => (e.target.checked ? [...cur, a.value] : cur.filter((v) => v !== a.value)))
+                      }
+                    />{" "}
+                    {a.label}
+                  </label>
+                </div>
+              ))}
+            </fieldset>
+          </>
+        )}
+        <div className="field-row">
+          <button type="submit" className="button-primary" disabled={saving}>
+            {submitLabel}
+          </button>
+          {onCancel && (
+            <button type="button" onClick={onCancel}>
+              Cancel
+            </button>
+          )}
+        </div>
+      </fieldset>
     </form>
   );
 }

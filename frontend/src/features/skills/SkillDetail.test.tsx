@@ -650,8 +650,8 @@ describe("SkillDetail", () => {
     await user.type(screen.getByLabelText("Override reason"), "Why");
     await user.click(screen.getByRole("button", { name: "Save override" }));
     await waitFor(() => expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(1));
-    expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole("button", { name: "Clear override" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).matches(":disabled")).toBe(true);
+    expect((screen.getByRole("button", { name: "Clear override" }) as HTMLButtonElement).matches(":disabled")).toBe(true);
     await user.click(screen.getByRole("button", { name: "Save override" }));
     expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(1);
     finish(json(score({ version: 2 })));
@@ -669,7 +669,7 @@ describe("SkillDetail", () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Clear override" }));
     await waitFor(() => expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(1));
-    expect((screen.getByRole("button", { name: "Clear override" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Clear override" }) as HTMLButtonElement).matches(":disabled")).toBe(true);
     finish(json(score({ version: 5 })));
   });
 
@@ -685,7 +685,7 @@ describe("SkillDetail", () => {
     await user.type(await screen.findByLabelText("Instruction"), "Shorter");
     await user.click(screen.getByRole("button", { name: "Improve with AI" }));
     await waitFor(() => expect(callsTo(mock, "POST", `${SKILL}/improve`)).toHaveLength(1));
-    expect((screen.getByRole("button", { name: "Improve with AI" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Improve with AI" }) as HTMLButtonElement).matches(":disabled")).toBe(true);
     finish(json({ error: { code: "x", message: "stop" } }, 400));
   });
 
@@ -700,7 +700,7 @@ describe("SkillDetail", () => {
     await user.type(screen.getByLabelText("Description"), " More.");
     await user.click(screen.getByRole("button", { name: "Save skill" }));
     await waitFor(() => expect(callsTo(mock, "PATCH", SKILL)).toHaveLength(1));
-    expect((screen.getByRole("button", { name: "Save skill" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Save skill" }) as HTMLButtonElement).matches(":disabled")).toBe(true);
     finish(json(skill({ version: 3 })));
   });
 });
@@ -789,14 +789,14 @@ describe("SkillDetail interactions: drafts and automatic refreshes", () => {
     await user.type(screen.getByLabelText("Override reason"), "Why");
     rescored(1);
     await waitFor(() => expect(reads).toBe(2));
-    expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole("button", { name: "Clear override" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).matches(":disabled")).toBe(true);
+    expect((screen.getByRole("button", { name: "Clear override" }) as HTMLButtonElement).matches(":disabled")).toBe(true);
     release(json(skill({ score: score({ id: 701, run: 13, total: 0.5 }) })));
     await screen.findByText(/Computed total 0\.50/);
     // The draft was started on run 12; it waits for the reviewer to move it to run 13.
-    expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).matches(":disabled")).toBe(true);
     await user.click(screen.getByRole("button", { name: "Use this draft for run 13" }));
-    expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).matches(":disabled")).toBe(false);
     await user.click(screen.getByRole("button", { name: "Save override" }));
     await waitFor(() => expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(1));
     expect(bodyOf(callsTo(mock, "POST", `${SKILL}/override`)[0] as [string, RequestInit])).toMatchObject({ run: 13 });
