@@ -26,14 +26,15 @@ def _document():
         services.Paragraph(hostile),
         services.Bullets(["one", hostile]),
         services.Table(["Name", "Count"], [[hostile, 1], ["b", None]]),
-        # The skills export's ten columns, with one long unbroken token.
+        # The skills export's eleven columns, with one long unbroken token.
         services.Table(
             [
                 "Rank",
                 "Key",
                 "Skill",
                 "Status",
-                "Total",
+                "Computed total",
+                "Override total",
                 "Demand",
                 "Growth",
                 "Growth label",
@@ -47,6 +48,7 @@ def _document():
                     "RetrievalAugmentedGeneration",
                     "active",
                     0.8123,
+                    0.9,
                     0.7,
                     0.25,
                     "insufficient data",

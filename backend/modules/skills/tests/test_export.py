@@ -12,7 +12,8 @@ COLUMNS = [
     "Key",
     "Skill",
     "Status",
-    "Total",
+    "Computed total",
+    "Override total",
     "Demand",
     "Growth",
     "Growth label",
@@ -56,8 +57,8 @@ def test_without_a_finished_run_the_basis_is_none_and_the_scores_are_empty(
     table = table_of(doc)
     assert table.columns == COLUMNS
     assert table.rows == [
-        [None, "python", "Python", "active", None, None, None, None, None, None],
-        [None, "sql", "SQL", "active", None, None, None, None, None, None],
+        [None, "python", "Python", "active", None, None, None, None, None, None, None],
+        [None, "sql", "SQL", "active", None, None, None, None, None, None, None],
     ]
 
 
@@ -85,13 +86,14 @@ def test_the_table_holds_the_scores_as_floats_rounded_to_four_places(runs, score
             score.skill.name,
             "active",
             round(score.total, 4),
+            None,
             round(score.demand, 4),
             round(score.growth, 4),
             score.growth_label,
             round(score.gap, 4),
             round(score.expert, 4),
         ]
-        assert all(isinstance(row[i], float) for i in (4, 5, 6, 8, 9))
+        assert all(isinstance(row[i], float) for i in (4, 6, 7, 9, 10))
     assert (python[0], sql[0]) == (1, 2)
 
 
@@ -115,7 +117,7 @@ def test_rows_run_by_rank_then_name_then_id_with_unscored_skills_last(
     assert [row[1] for row in rows] == ["python", "sql"] + [s.key for s in tail]
     assert [row[0] for row in rows[:2]] == [1, 2]
     for row in rows[2:]:
-        assert row[0] is None and row[4:] == [None] * 6
+        assert row[0] is None and row[4:] == [None] * 7
 
 
 def test_only_the_departments_own_skills_are_listed(
@@ -126,3 +128,18 @@ def test_only_the_departments_own_skills_are_listed(
     keys = [row[1] for row in table_of(document(runs.cs)).rows]
     assert keys == ["python", "sql"]
     assert [row[1] for row in table_of(document(runs.me)).rows] == ["welding"]
+
+
+def test_export_rows_follow_the_list_order_and_numbering(runs, scored):
+    Score.objects.filter(run_id=scored.run, skill__key="sql").update(
+        override_total=1.0, override_reason="Asked"
+    )
+    response = runs.get("/api/v2/skills", department=runs.cs.pk)
+    listed = [s["key"] for s in response.json()["results"]]
+    rows = table_of(document(runs.cs)).rows
+    assert [row[1] for row in rows] == listed
+    assert [row[0] for row in rows] == [1, 2]
+    assert rows[0][4:6] == [
+        round(Score.objects.get(run_id=scored.run, skill__key="sql").total, 4),
+        1.0,
+    ]
