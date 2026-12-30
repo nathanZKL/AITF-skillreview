@@ -165,7 +165,7 @@ def test_retired_and_candidate_skills_are_untagged_and_unscored(
     assert set(runs.scores(started)) == {"python", "sql", "lua"}
     snapshot = RunSkills.objects.get(run_id=started.run).skills
     assert [item["key"] for item in snapshot] == ["lua", "python", "sql"]
-    assert set(snapshot[0]) == {"id", "key", "name", "aliases"}
+    assert set(snapshot[0]) == {"id", "key", "name", "aliases", "expert"}
 
 
 def test_scores_equal_score_called_on_hand_built_counts(runs, web, cs_skills):

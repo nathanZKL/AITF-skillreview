@@ -29,6 +29,7 @@ class SkillCounts:
     prior_tagged: int
     prior_total: int
     coverage: float | None
+    expert: float | None = None
 
 
 @dataclass(frozen=True)
@@ -197,7 +198,7 @@ def score(
             "demand": item.tagged / item.total if item.total else 0.0,
             "growth": growth,
             "gap": 1 - item.coverage if item.coverage is not None else 0.5,
-            "expert": 0.0,
+            "expert": item.expert or 0.0,
         }
         total = sum(weights[part] * values[part] for part in parts)
         rows.append(
@@ -454,3 +455,17 @@ def load_config(config_dir: Path) -> None:
     from . import pipeline
 
     pipeline.load_config(config_dir)
+
+
+def skills_for(department_id: int, ids: list[int] | None = None) -> list[dict]:
+    """The department's skills, best first, with the latest run's effective numbers."""
+    from . import queries
+
+    return queries.skills_for(department_id, ids)
+
+
+def skill_evidence(skill_id: int, run_id: int, limit: int | None = None) -> dict:
+    """Postings of the run tagged with the skill, as the ingest module serves them."""
+    from . import queries
+
+    return queries.skill_evidence(skill_id, run_id, limit)

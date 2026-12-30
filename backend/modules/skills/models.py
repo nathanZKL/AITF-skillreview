@@ -1,5 +1,11 @@
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
+
+DIMENSIONS = ("application", "technical_depth", "judgment_validation")
+TARGET_LEVELS = ("aware", "applied", "integrated", "specialist")
+TARGET_DEPTHS = ("encounter", "replicate", "compose", "originate")
+ACTIONS = ("formulate", "validate", "interrogate", "recognize_failure_modes")
 
 
 class Skill(models.Model):
@@ -19,6 +25,13 @@ class Skill(models.Model):
         max_length=16, choices=Status.choices, default=Status.ACTIVE
     )
     version = models.PositiveIntegerField(default=1)
+    expert = models.FloatField(null=True, blank=True)
+    # True once a person has changed the skill; the config loader then skips it.
+    edited = models.BooleanField(default=False)
+    dimension = models.CharField(max_length=32, blank=True, default="")
+    target_level = models.CharField(max_length=32, blank=True, default="")
+    target_depth = models.CharField(max_length=32, blank=True, default="")
+    actions = models.JSONField(default=list)
 
     class Meta:
         ordering = ["department_id", "key"]
@@ -61,6 +74,18 @@ class Score(models.Model):
     rank = models.IntegerField()
     growth_label = models.CharField(max_length=32)
     counts = models.JSONField()
+    # The computed numbers above never change; a person's override sits beside them.
+    override_total = models.FloatField(null=True, blank=True)
+    override_reason = models.TextField(blank=True)
+    override_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    override_at = models.DateTimeField(null=True, blank=True)
+    version = models.PositiveIntegerField(default=1)
 
     class Meta:
         constraints = [

@@ -11,13 +11,28 @@ from modules.history.services import changed_fields, record_change
 from modules.ingest.services import collect_run, finish_run, get_run, run_postings
 from modules.jobs.services import JobCancelled, JobLockLost, job_context, job_status
 
-from .models import PostingTag, RunSkills, Score, Skill
+from .models import (
+    ACTIONS,
+    DIMENSIONS,
+    TARGET_DEPTHS,
+    TARGET_LEVELS,
+    PostingTag,
+    RunSkills,
+    Score,
+    Skill,
+)
 from .services import SkillCounts, SkillDef, score, tag
 
 CANCEL_CHECK_EVERY = 500
 STALE = "The job ended without finishing the run."
 ENTRY_KEYS = {"id", "name", "core", "aliases", "description"}
-FIELDS = ("name", "aliases", "description", "core")
+OPTIONAL_KEYS = {"dimension", "target_level", "target_depth", "actions"}
+FIELDS = ("name", "aliases", "description", "core", *sorted(OPTIONAL_KEYS))
+CHOICES = {
+    "dimension": DIMENSIONS,
+    "target_level": TARGET_LEVELS,
+    "target_depth": TARGET_DEPTHS,
+}
 KEY = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
 COUNTS = (
     "tagged",
@@ -30,8 +45,15 @@ COUNTS = (
 
 
 def _entry(name, item):
-    if not isinstance(item, dict) or item.keys() != ENTRY_KEYS:
-        raise ValueError(f"{name}: each skill needs exactly {sorted(ENTRY_KEYS)}.")
+    if (
+        not isinstance(item, dict)
+        or not ENTRY_KEYS <= item.keys()
+        or item.keys() - ENTRY_KEYS - OPTIONAL_KEYS
+    ):
+        raise ValueError(
+            f"{name}: each skill needs {sorted(ENTRY_KEYS)} "
+            f"and may add {sorted(OPTIONAL_KEYS)}."
+        )
     key = item["id"]
     if type(key) is not str or len(key) > 100 or not KEY.fullmatch(key):
         raise ValueError(f"{name}: invalid skill id {key!r}.")
@@ -46,9 +68,20 @@ def _entry(name, item):
         problem = "aliases must be a list of non-empty strings"
     elif type(item["description"]) is not str:
         problem = "description must be a string"
+    for field, allowed in CHOICES.items():
+        if item.get(field) not in (None, *allowed):
+            problem = f"{field} must be one of {', '.join(allowed)} or null"
+    actions = item.get("actions", [])
+    if type(actions) is not list or len(set(map(str, actions))) != len(actions):
+        problem = "actions must be a list without duplicates"
+    elif any(action not in ACTIONS for action in actions):
+        problem = f"actions must come from {', '.join(ACTIONS)}"
     if problem:
         raise ValueError(f"{name}: skill {key}: {problem}.")
-    return key, {field: item[field] for field in FIELDS}
+    fields = {field: item[field] for field in FIELDS if field in ENTRY_KEYS}
+    fields.update({field: item.get(field) or "" for field in CHOICES})
+    fields["actions"] = list(actions)
+    return key, fields
 
 
 def _read(path):
@@ -86,9 +119,15 @@ def load_config(config_dir: Path) -> None:
             existing = {s.key: s for s in Skill.objects.filter(department=unit)}
             for key, fields in {**core, **files.get(code, {})}.items():
                 skill = existing.get(key)
+                if skill is not None and skill.edited:
+                    continue
                 if skill is None:
                     skill = Skill.objects.create(department=unit, key=key, **fields)
-                    event = ("config_create", {}, fields)
+                    # Unset optional keys are left out so the log reads as before.
+                    shown = {
+                        k: v for k, v in fields.items() if k not in OPTIONAL_KEYS or v
+                    }
+                    event = ("config_create", {}, shown)
                 else:
                     before, after = changed_fields(
                         {field: getattr(skill, field) for field in FIELDS}, fields
@@ -159,7 +198,13 @@ def _snapshot(run_id, department_id):
         if row:
             return row.skills
         skills = [
-            {"id": s.id, "key": s.key, "name": s.name, "aliases": s.aliases}
+            {
+                "id": s.id,
+                "key": s.key,
+                "name": s.name,
+                "aliases": s.aliases,
+                "expert": s.expert,
+            }
             for s in Skill.objects.filter(
                 department_id=department_id, status__in=["active", "watch"]
             ).order_by("key")
@@ -195,6 +240,7 @@ def _body(execution, run, collect_options):
         for s in snapshot
     ]
     counts = {s["key"]: dict.fromkeys(COUNTS, 0) for s in snapshot}
+    experts = {s["key"]: s.get("expert") for s in snapshot}
     tags = []
     recent, prior = timedelta(days=recent_days), timedelta(days=prior_days)
     done = 0
@@ -223,7 +269,10 @@ def _body(execution, run, collect_options):
             )
 
     rows = score(
-        [SkillCounts(skill_id=key, coverage=None, **c) for key, c in counts.items()],
+        [
+            SkillCounts(skill_id=key, coverage=None, expert=experts[key], **c)
+            for key, c in counts.items()
+        ],
         weights,
         min_count,
     )

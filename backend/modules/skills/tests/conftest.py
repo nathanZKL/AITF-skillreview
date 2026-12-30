@@ -53,6 +53,23 @@ def make_entry(id_, name=None, aliases=(), core=False, description="A skill."):
 
 
 @pytest.fixture
+def changes(access):
+    """The change log read back through the history API, oldest first."""
+
+    def read(item_type=None, action=None):
+        client = APIClient()
+        client.force_login(access[4])
+        params = {"page_size": 1000}
+        if item_type:
+            params["item_type"] = item_type
+        rows = client.get("/api/v2/history", params).json()["results"]
+        rows = [row for row in rows if action in (None, row["action"])]
+        return sorted(rows, key=lambda row: row["id"])
+
+    return read
+
+
+@pytest.fixture
 def entry():
     return make_entry
 

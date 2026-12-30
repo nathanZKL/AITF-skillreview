@@ -43,3 +43,4 @@ allowlist:
   embed_text: [text]
   span_extract: [text]
   candidate_name: [phrases, evidence, nearest_entries]
+  improve_skill: [name, aliases, description, instruction]

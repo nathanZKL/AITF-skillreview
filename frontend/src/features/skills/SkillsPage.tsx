@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { apiGet, apiPost } from "../../api/client";
 import { isActive, useJob } from "../../api/useJob";
 import { useDepartment } from "../../app/department";
 import { DepartmentSelect } from "../../components/DepartmentSelect";
+import { Dialog } from "../../components/Dialog";
+import { Field } from "../../components/Field";
 import { JobProgress } from "../../components/JobProgress";
 import { Page as PageLayout } from "../../components/Page";
 import { StatusBadge } from "../../components/StatusBadge";
 import { Table } from "../../components/Table";
-import type { Page, Run, Skill } from "./types";
+import { SkillDetail } from "./SkillDetail";
+import { SkillForm } from "./SkillForm";
+import { STATUSES, type Page, type Run, type Skill } from "./types";
 
 export { POLL_MS } from "../../api/useJob";
 
@@ -38,13 +42,27 @@ async function allSkills(departmentId: number, isActive: () => boolean): Promise
   return skills;
 }
 
-function SkillRow({ skill }: { skill: Skill }) {
+// The override sits next to the computed total, so both numbers stay visible.
+const totalText = (s: Skill["score"]) =>
+  !s
+    ? DASH
+    : s.override_total == null
+      ? s.total.toFixed(2)
+      : `${s.override_total.toFixed(2)} (computed ${s.total.toFixed(2)})`;
+
+const matches = (skill: Skill, status: string, text: string) =>
+  (status === "" || skill.status === status) &&
+  [skill.name, skill.key, ...skill.aliases].some((v) => v.toLowerCase().includes(text.toLowerCase()));
+
+function SkillRow({ skill, to }: { skill: Skill; to: string }) {
   const s = skill.score;
   return (
     <tr>
       <td className="num">{s ? s.rank : DASH}</td>
-      <td>{skill.name}</td>
-      <td className="num">{s ? s.total.toFixed(2) : DASH}</td>
+      <td>
+        <Link to={to}>{skill.name}</Link>
+      </td>
+      <td className="num">{totalText(s)}</td>
       <td className="num">{s ? s.demand.toFixed(2) : DASH}</td>
       <td className="num">{s ? `${s.growth.toFixed(2)} (${s.growth_label})` : DASH}</td>
       <td className="num">{s ? s.gap.toFixed(2) : DASH}</td>
@@ -87,6 +105,11 @@ function LatestRun({ run }: { run: Run }) {
 
 export function SkillsPage() {
   const { departmentId, withDepartment } = useDepartment();
+  const [params, setParams] = useSearchParams();
+  const { pathname } = useLocation();
+  const [statusFilter, setStatusFilter] = useState("");
+  const [textFilter, setTextFilter] = useState("");
+  const [creating, setCreating] = useState(false);
   const [skills, setSkills] = useState<Skill[] | null>(null);
   // undefined until the runs list arrives; null when the department has no run.
   const [run, setRun] = useState<Run | null | undefined>(undefined);
@@ -104,9 +127,21 @@ export function SkillsPage() {
   const [loading, setLoading] = useState(true);
   // Bumped on every department load, so a Start run or Cancel that finishes after a switch is ignored.
   const loadCount = useRef(0);
+  const shownDepartment = useRef<number | undefined>(undefined);
 
   useEffect(() => {
     if (departmentId === undefined) return;
+    // An open skill belongs to the department it was opened in.
+    if (shownDepartment.current !== undefined && shownDepartment.current !== departmentId)
+      setParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("skill");
+          return next;
+        },
+        { replace: true },
+      );
+    shownDepartment.current = departmentId;
     let active = true;
     loadCount.current += 1;
     setSkills(null);
@@ -209,6 +244,40 @@ export function SkillsPage() {
 
   // A watched run blocks Start until it is finished, so a new start cannot drop the run detail or
   // the skills refresh of a succeeded job. A failed or cancelled job can be restarted at once.
+  const skillParam = Number(params.get("skill"));
+  const openId = Number.isInteger(skillParam) && skillParam > 0 ? skillParam : null;
+  // Links keep every query parameter (the department) and only add or drop `skill`.
+  const linkWith = (id: number | null) => {
+    const next = new URLSearchParams(params);
+    if (id === null) next.delete("skill");
+    else next.set("skill", String(id));
+    const query = next.toString();
+    return query ? `${pathname}?${query}` : pathname;
+  };
+
+  const refreshSkills = () => {
+    if (departmentId === undefined) return;
+    allSkills(departmentId, () => true).then(setSkills, (e: unknown) =>
+      setSkillsError(message(e, "Could not load skills.")),
+    );
+  };
+
+  const createSkill = async (payload: Record<string, unknown>) => {
+    const created = await apiPost<Skill>("/skills", { department: departmentId, ...payload });
+    setCreating(false);
+    refreshSkills();
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("skill", String(created.id));
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
+  const shown = skills?.filter((s) => matches(s, statusFilter, textFilter)) ?? [];
+
   const restartable = job?.status === "failed" || job?.status === "cancelled";
   const busy = starting || (watching && !jobError && !restartable);
 
@@ -219,6 +288,9 @@ export function SkillsPage() {
       actions={
         <>
           <DepartmentSelect />
+          <button type="button" disabled={departmentId === undefined} onClick={() => setCreating(true)}>
+            New skill
+          </button>
           <button
             type="button"
             className="button-primary"
@@ -239,13 +311,40 @@ export function SkillsPage() {
         </div>
       )}
       {job && <JobProgress job={job} label="Run progress" onCancel={() => void cancel()} />}
-      {run ? <LatestRun run={run} /> : run === null && <p>No run yet.</p>}
-      {skills && (
-        <Table caption="Skills by priority" columns={COLUMNS}>
-          {skills.map((s) => (
-            <SkillRow key={s.id} skill={s} />
-          ))}
-        </Table>
+      <Dialog open={creating} title="New skill" onClose={() => setCreating(false)}>
+        <SkillForm submitLabel="Create skill" onSubmit={createSkill} />
+      </Dialog>
+      {openId !== null ? (
+        <SkillDetail key={openId} skillId={openId} backTo={linkWith(null)} onChanged={refreshSkills} />
+      ) : (
+        <>
+          {run ? <LatestRun run={run} /> : run === null && <p>No run yet.</p>}
+          {skills && (
+            <>
+              <div className="field-row">
+                <Field label="Status">
+                  <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                    <option value="">All</option>
+                    {STATUSES.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="Search skills" hint="Name, key or alias.">
+                  <input type="search" value={textFilter} onChange={(e) => setTextFilter(e.target.value)} />
+                </Field>
+              </div>
+              {skills.length > 0 && shown.length === 0 && <p>No skills match.</p>}
+              <Table caption="Skills by priority" columns={COLUMNS}>
+                {shown.map((s) => (
+                  <SkillRow key={s.id} skill={s} to={linkWith(s.id)} />
+                ))}
+              </Table>
+            </>
+          )}
+        </>
       )}
     </PageLayout>
   );
