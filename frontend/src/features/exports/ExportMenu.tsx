@@ -16,7 +16,14 @@ const message = (e: unknown, fallback: string) => (e instanceof Error ? e.messag
 
 type Props = { kind: string; formats: string[]; department: number; params?: Record<string, unknown> };
 
-export function ExportMenu({ kind, formats, department, params }: Props) {
+export function ExportMenu(props: Props) {
+  // One session per item, compared by value: a new item remounts the session, which drops its
+  // state and every pending reply, while a re-render with equal params keeps it.
+  const item = JSON.stringify([props.kind, props.department, props.params ?? {}]);
+  return <ExportSession key={item} {...props} />;
+}
+
+function ExportSession({ kind, formats, department, params }: Props) {
   const [created, setCreated] = useState<Export | null>(null);
   // The export as fetched after its job succeeded; the download link needs its status.
   const [finished, setFinished] = useState<Export | null>(null);
@@ -24,21 +31,16 @@ export function ExportMenu({ kind, formats, department, params }: Props) {
   const [settled, setSettled] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Bumped when kind or department changes and on unmount, so replies to an older click are ignored.
-  const generation = useRef(0);
+  // False once the session is gone, so replies to its requests are ignored.
+  const alive = useRef(true);
   const { job, error: jobError, cancel } = useJob(created?.job);
 
   useEffect(() => {
-    generation.current += 1;
-    setCreated(null);
-    setFinished(null);
-    setSettled(false);
-    setStarting(false);
-    setError(null);
+    alive.current = true;
     return () => {
-      generation.current += 1;
+      alive.current = false;
     };
-  }, [kind, department]);
+  }, []);
 
   useEffect(() => {
     if (!created || !job || isActive(job)) return;
@@ -65,7 +67,6 @@ export function ExportMenu({ kind, formats, department, params }: Props) {
   }, [job, created]);
 
   const start = async (format: string) => {
-    const current = generation.current;
     setError(null);
     setCreated(null);
     setFinished(null);
@@ -73,21 +74,19 @@ export function ExportMenu({ kind, formats, department, params }: Props) {
     setStarting(true);
     try {
       const made = await apiPost<Export>("/exports", { kind, format, department, params: params ?? {} });
-      if (current !== generation.current) return;
-      setCreated(made);
+      if (alive.current) setCreated(made);
     } catch (e) {
-      if (current === generation.current) setError(message(e, "Could not start the export."));
+      if (alive.current) setError(message(e, "Could not start the export."));
     } finally {
-      if (current === generation.current) setStarting(false);
+      if (alive.current) setStarting(false);
     }
   };
 
   const onCancel = async () => {
-    const current = generation.current;
     try {
       await cancel();
     } catch (e) {
-      if (current === generation.current) setError(message(e, "Could not cancel the export."));
+      if (alive.current) setError(message(e, "Could not cancel the export."));
     }
   };
 

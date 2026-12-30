@@ -1,3 +1,5 @@
+import { useEffect } from "react";
+import { POLL_MS } from "../../api/useJob";
 import { usePaged } from "../../api/usePaged";
 import { useDepartment } from "../../app/department";
 import { DepartmentSelect } from "../../components/DepartmentSelect";
@@ -39,13 +41,29 @@ function ExportRow({ item }: { item: Export }) {
 
 export function ExportsPage() {
   const { departmentId } = useDepartment();
-  const { data, error, page, setPage } = usePaged<Export>(
+  const { data, error, page, setPage, reload } = usePaged<Export>(
     departmentId ? `/exports?department=${departmentId}` : null,
   );
+  const waiting = data?.results.some((e) => e.status === "queued" || e.status === "running") ?? false;
+
+  // Each loaded page with unfinished rows schedules one refresh. A new department or page clears
+  // data, and a failed refresh leaves none, so the timer stops with them.
+  useEffect(() => {
+    if (!waiting) return;
+    const timer = setTimeout(reload, POLL_MS);
+    return () => clearTimeout(timer);
+  }, [waiting, data, reload]);
 
   return (
     <Page title="Exports" description="Files prepared for sharing." actions={<DepartmentSelect />}>
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <div role="alert">
+          <p>{error}</p>
+          <button type="button" onClick={reload}>
+            Try again
+          </button>
+        </div>
+      )}
       {data && data.results.length === 0 && (
         <EmptyState title="No exports yet.">
           <p>Use an Export button on a screen to prepare a file.</p>

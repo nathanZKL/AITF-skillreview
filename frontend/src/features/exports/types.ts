@@ -11,4 +11,5 @@ export type Export = {
   meta: Record<string, unknown>;
   created_at: string;
   finished_at: string | null;
+  version: number;
 };

@@ -38,6 +38,7 @@ const exported = (overrides: Record<string, unknown> = {}) => ({
   meta: {},
   created_at: "2026-12-16T18:04:11Z",
   finished_at: null,
+  version: 1,
   ...overrides,
 });
 
@@ -203,5 +204,138 @@ describe("ExportMenu", () => {
 
     // Only the POST (and csrf) went out; no job was followed.
     expect(mock.mock.calls.filter(([u]) => String(u).includes("/jobs/"))).toHaveLength(0);
+  });
+
+  describe("a new item identified by params", () => {
+    const ITEM_1 = { version_id: 1 };
+    const ITEM_2 = { version_id: 2 };
+    const menu = (params: Record<string, unknown>) => (
+      <ExportMenu kind="skills" formats={["xlsx", "csv"]} department={3} params={params} />
+    );
+    const xlsx = () => screen.getByRole("button", { name: "Excel (.xlsx)" }) as HTMLButtonElement;
+    const settle = () => new Promise((r) => setTimeout(r, 30));
+
+    test("ignores the reply to a POST made for the previous item", async () => {
+      let reply: (r: Response) => void = () => {};
+      const mock = stubApi({
+        "POST /api/v2/exports": () => new Promise<Response>((resolve) => (reply = resolve)),
+        "GET /api/v2/jobs/41": () => json(job()),
+        "GET /api/v2/exports/7": () => json(READY),
+      });
+      const { rerender } = render(menu(ITEM_1));
+
+      await userEvent.click(xlsx());
+      rerender(menu(ITEM_2));
+      reply(json(exported({ params: ITEM_1 }), 202));
+      await settle();
+
+      expect(screen.queryByRole("link")).toBeNull();
+      expect(screen.queryByText(/Job:/)).toBeNull();
+      expect(xlsx().disabled).toBe(false);
+      expect(mock.mock.calls.filter(([u]) => String(u).includes("/jobs/"))).toHaveLength(0);
+    });
+
+    test("drops the job and download of the previous item when it finishes after the switch", async () => {
+      let finish: (r: Response) => void = () => {};
+      const mock = stubApi({
+        "POST /api/v2/exports": () => json(exported(), 202),
+        "GET /api/v2/jobs/41": () => json(job({ status: "running" })),
+        "GET /api/v2/exports/7": () => new Promise<Response>((resolve) => (finish = resolve)),
+      });
+      const { rerender } = render(menu(ITEM_1));
+      await userEvent.click(xlsx());
+      await screen.findByText(/Job: running/);
+
+      rerender(menu(ITEM_2));
+      finish(json(READY));
+      await settle();
+
+      expect(screen.queryByText(/Job:/)).toBeNull();
+      expect(screen.queryByRole("link")).toBeNull();
+      expect(xlsx().disabled).toBe(false);
+      // The old job is no longer followed.
+      const polls = mock.mock.calls.filter(([u]) => String(u) === "/api/v2/jobs/41").length;
+      await new Promise((r) => setTimeout(r, 50));
+      expect(mock.mock.calls.filter(([u]) => String(u) === "/api/v2/jobs/41")).toHaveLength(polls);
+    });
+
+    test("clears the download link of the previous item", async () => {
+      stubApi({
+        "POST /api/v2/exports": () => json(exported(), 202),
+        "GET /api/v2/jobs/41": () => json(job()),
+        "GET /api/v2/exports/7": () => json(READY),
+      });
+      const { rerender } = render(menu(ITEM_1));
+      await userEvent.click(xlsx());
+      await screen.findByRole("link", { name: /skills-cs-7\.xlsx/ });
+
+      rerender(menu(ITEM_2));
+
+      expect(screen.queryByRole("link")).toBeNull();
+      expect(screen.queryByText(/Job:/)).toBeNull();
+    });
+
+    test("clears an error of a failed follow-up request for the previous item", async () => {
+      stubApi({
+        "POST /api/v2/exports": () => json(exported(), 202),
+        "GET /api/v2/jobs/41": () => json(job()),
+        "GET /api/v2/exports/7": () => json({ error: { code: "server_error", message: "Lookup failed." } }, 500),
+      });
+      const { rerender } = render(menu(ITEM_1));
+      await userEvent.click(xlsx());
+      expect((await screen.findByRole("alert")).textContent).toContain("Lookup failed.");
+
+      rerender(menu(ITEM_2));
+
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    test("ignores a failed cancel that returns after the switch", async () => {
+      let refuse: (r: Response) => void = () => {};
+      stubApi({
+        "POST /api/v2/exports": () => json(exported(), 202),
+        "GET /api/v2/jobs/41": () => json(job({ status: "running" })),
+        "POST /api/v2/jobs/41/cancel": () => new Promise<Response>((resolve) => (refuse = resolve)),
+      });
+      const { rerender } = render(menu(ITEM_1));
+      await userEvent.click(xlsx());
+      await userEvent.click(await screen.findByRole("button", { name: "Cancel" }));
+
+      rerender(menu(ITEM_2));
+      refuse(json({ error: { code: "conflict", message: "Cannot cancel." } }, 409));
+      await settle();
+
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+
+    test("keeps the export when params are a new object with the same values", async () => {
+      stubApi({
+        "POST /api/v2/exports": () => json(exported(), 202),
+        "GET /api/v2/jobs/41": () => json(job()),
+        "GET /api/v2/exports/7": () => json(READY),
+      });
+      const { rerender } = render(menu({ version_id: 1 }));
+      await userEvent.click(xlsx());
+      await screen.findByRole("link", { name: /skills-cs-7\.xlsx/ });
+
+      rerender(menu({ version_id: 1 }));
+
+      expect(screen.getByRole("link", { name: /skills-cs-7\.xlsx/ })).toBeTruthy();
+    });
+
+    test("a change of kind starts over too", async () => {
+      stubApi({
+        "POST /api/v2/exports": () => json(exported(), 202),
+        "GET /api/v2/jobs/41": () => json(job()),
+        "GET /api/v2/exports/7": () => json(READY),
+      });
+      const { rerender } = render(menu(ITEM_1));
+      await userEvent.click(xlsx());
+      await screen.findByRole("link", { name: /skills-cs-7\.xlsx/ });
+
+      rerender(<ExportMenu kind="coverage" formats={["xlsx"]} department={3} params={ITEM_1} />);
+
+      expect(screen.queryByRole("link")).toBeNull();
+    });
   });
 });
