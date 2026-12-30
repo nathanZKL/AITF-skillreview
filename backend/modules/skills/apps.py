@@ -10,3 +10,4 @@ class SkillsConfig(AppConfig):
 
     def ready(self):
         import_module("modules.skills.tasks")
+        import_module("modules.skills.export")
