@@ -1,12 +1,431 @@
+import { useEffect, useRef, useState } from "react";
+import { ApiError, VersionConflictError, apiGet, apiPatch, apiPost, apiUpload } from "../../api/client";
+import { isActive, useJob } from "../../api/useJob";
+import { usePaged } from "../../api/usePaged";
+import { useDepartment } from "../../app/department";
+import { ConflictNotice } from "../../components/ConflictNotice";
+import { DepartmentSelect } from "../../components/DepartmentSelect";
+import { Dialog } from "../../components/Dialog";
 import { EmptyState } from "../../components/EmptyState";
+import { Field } from "../../components/Field";
+import { JobProgress } from "../../components/JobProgress";
 import { Page } from "../../components/Page";
+import { StatusBadge } from "../../components/StatusBadge";
+import { Table } from "../../components/Table";
+import type { Course, Syllabus, SyllabusDetail } from "./types";
+
+const MAX_BYTES = 25 * 1024 * 1024;
+const EXTENSIONS = [".pdf", ".docx", ".odt"];
+const COLUMNS = [
+  { label: "File" },
+  { label: "Course" },
+  { label: "Term" },
+  { label: "Status" },
+  { label: "Current" },
+  { label: "Uploaded" },
+  { label: "Actions" },
+];
+
+const message = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
+// Field errors arrive in details as well as in the message.
+function apiMessage(e: unknown, fallback: string) {
+  if (!(e instanceof ApiError)) return fallback;
+  const fields = e.details && typeof e.details === "object" ? Object.values(e.details).flat() : [];
+  return [e.message, ...fields].join(" ");
+}
+
+/** The reason the file cannot be uploaded, or null when it can. */
+function rejection(f: File): string | null {
+  const name = f.name.toLowerCase();
+  if (!EXTENSIONS.some((ext) => name.endsWith(ext))) return "Only .pdf, .docx or .odt files are accepted.";
+  if (f.size > MAX_BYTES) return "The file is larger than 25 MB.";
+  return null;
+}
+
+type FileStatus = { name: string; text: string };
+
+function UploadPanel({
+  departmentId,
+  onDone,
+}: {
+  departmentId: number;
+  onDone: () => void;
+}) {
+  const [files, setFiles] = useState<File[]>([]);
+  const [statuses, setStatuses] = useState<FileStatus[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [inputKey, setInputKey] = useState(0);
+
+  const upload = async () => {
+    const batch = files;
+    const set = (i: number, text: string) =>
+      setStatuses((cur) => cur.map((s, n) => (n === i ? { ...s, text } : s)));
+    setBusy(true);
+    setStatuses(batch.map((f) => ({ name: f.name, text: rejection(f) ?? "waiting" })));
+    for (const [i, f] of batch.entries()) {
+      if (rejection(f)) continue;
+      set(i, "uploading");
+      const form = new FormData();
+      form.append("department", String(departmentId));
+      form.append("file", f);
+      try {
+        const created = await apiUpload<Syllabus & { duplicate: boolean }>("/syllabi", form);
+        set(i, created.duplicate ? "already uploaded" : "uploaded");
+      } catch (e) {
+        set(i, message(e, "Upload failed."));
+      }
+    }
+    setBusy(false);
+    setFiles([]);
+    setInputKey((n) => n + 1);
+    onDone();
+  };
+
+  return (
+    <section aria-labelledby="upload-heading" className="panel">
+      <h2 id="upload-heading">Upload syllabi</h2>
+      <Field label="Syllabus files" hint="PDF, DOCX or ODT, up to 25 MB each.">
+        <input
+          key={inputKey}
+          type="file"
+          multiple
+          accept={EXTENSIONS.join(",")}
+          onChange={(e) => setFiles([...(e.target.files ?? [])])}
+        />
+      </Field>
+      <p>
+        <button
+          type="button"
+          className="button-primary"
+          disabled={busy || files.length === 0}
+          onClick={() => void upload()}
+        >
+          Upload
+        </button>
+      </p>
+      <div role="status" aria-label="Upload status">
+        {statuses.length > 0 && (
+          <ul>
+            {statuses.map((s, i) => (
+              <li key={i}>{`${s.name}: ${s.text}`}</li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function EditDialog({
+  syllabus,
+  departmentId,
+  onClose,
+  onSaved,
+  onReload,
+}: {
+  syllabus: Syllabus;
+  departmentId: number;
+  onClose: () => void;
+  onSaved: () => void;
+  onReload: () => void;
+}) {
+  const [courses, setCourses] = useState<Course[] | null>(null);
+  const [choice, setChoice] = useState(syllabus.course ? String(syllabus.course.id) : "");
+  const [code, setCode] = useState("");
+  const [title, setTitle] = useState("");
+  const [term, setTerm] = useState(syllabus.term);
+  // The version the user last saw; a 409 followed by Reload moves it to the server's.
+  const [version, setVersion] = useState(syllabus.version);
+  const [error, setError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<number | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    apiGet<Course[]>(`/courses?department=${departmentId}`).then(
+      (list) => active && setCourses(list),
+      (e: unknown) => active && setError(message(e, "Could not load the courses.")),
+    );
+    return () => {
+      active = false;
+    };
+  }, [departmentId]);
+
+  const courseChanged = choice === "new" || (choice !== "" && Number(choice) !== syllabus.course?.id);
+  const dirty = courseChanged || term !== syllabus.term;
+
+  const save = async () => {
+    setError(null);
+    setConflict(null);
+    setSaving(true);
+    try {
+      let courseId = courseChanged ? Number(choice) : undefined;
+      if (choice === "new") {
+        const created = await apiPost<Course>("/courses", { department: departmentId, code, title });
+        // Selected from here on, so a retry after a failed PATCH does not create it twice.
+        setCourses((cur) => [...(cur ?? []), created]);
+        setChoice(String(created.id));
+        courseId = created.id;
+      }
+      await apiPatch<SyllabusDetail>(`/syllabi/${syllabus.id}`, {
+        version,
+        ...(courseId !== undefined && { course: courseId }),
+        ...(term !== syllabus.term && { term }),
+      });
+      onSaved();
+    } catch (e) {
+      if (e instanceof VersionConflictError) {
+        const current = e.current as Syllabus | undefined;
+        setConflict(current?.version ?? version);
+      } else setError(apiMessage(e, "Could not save."));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog open title={`Edit ${syllabus.filename}`} onClose={onClose}>
+      <Field label="Course">
+        <select value={choice} disabled={courses === null} onChange={(e) => setChoice(e.target.value)}>
+          <option value="">Choose a course</option>
+          {(courses ?? []).map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.code} - {c.title}
+            </option>
+          ))}
+          <option value="new">Create a new course</option>
+        </select>
+      </Field>
+      {choice === "new" && (
+        <div className="field-row">
+          <Field label="Course code" hint="Like CSCI 1301.">
+            <input value={code} onChange={(e) => setCode(e.target.value)} />
+          </Field>
+          <Field label="Course title">
+            <input value={title} onChange={(e) => setTitle(e.target.value)} />
+          </Field>
+        </div>
+      )}
+      <Field label="Term (optional)" hint="Like 2025-fall, 2026-spring or 2026-summer. Leave empty for none.">
+        <input value={term} onChange={(e) => setTerm(e.target.value)} />
+      </Field>
+      {error && <p role="alert">{error}</p>}
+      {conflict !== null && (
+        <ConflictNotice
+          message="Another person changed this syllabus."
+          onReload={() => {
+            setVersion(conflict);
+            setConflict(null);
+            onReload();
+          }}
+        />
+      )}
+      <p>
+        <button type="button" className="button-primary" disabled={!dirty || saving} onClick={() => void save()}>
+          Save
+        </button>
+      </p>
+    </Dialog>
+  );
+}
+
+function ViewDialog({ syllabus, onClose }: { syllabus: Syllabus; onClose: () => void }) {
+  const [detail, setDetail] = useState<SyllabusDetail | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    apiGet<SyllabusDetail>(`/syllabi/${syllabus.id}`).then(
+      (d) => active && setDetail(d),
+      (e: unknown) => active && setError(message(e, "Could not load the syllabus.")),
+    );
+    return () => {
+      active = false;
+    };
+  }, [syllabus.id]);
+
+  return (
+    <Dialog open title={syllabus.filename} onClose={onClose}>
+      {error && <p role="alert">{error}</p>}
+      {!detail && !error && <p className="loading">Loading the text…</p>}
+      {detail && (
+        <>
+          <p>
+            {detail.course ? `${detail.course.code} - ${detail.course.title}` : "No course"}
+            {detail.term && `, ${detail.term}`}. {detail.passage_count} passages.{" "}
+            <a href={`/api/v2/syllabi/${detail.id}/file`} download>
+              Download original file
+            </a>
+          </p>
+          {/* Focusable so keyboard users can scroll it. */}
+          <pre
+            aria-label="Parsed text"
+            tabIndex={0}
+            style={{ whiteSpace: "pre-wrap", maxHeight: "50vh", overflow: "auto" }}
+          >
+            {detail.text}
+          </pre>
+          {!detail.text && <p>No text was extracted from this file.</p>}
+        </>
+      )}
+    </Dialog>
+  );
+}
+
+function SyllabusRow({
+  s,
+  onEdit,
+  onView,
+  onRetry,
+  onFinished,
+}: {
+  s: Syllabus;
+  onEdit: () => void;
+  onView: () => void;
+  onRetry: () => void;
+  onFinished: () => void;
+}) {
+  const following = (s.status === "uploaded" || s.status === "parsing") && s.job !== null;
+  const { job, cancel } = useJob(following ? s.job : null);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const fired = useRef<number | null>(null);
+
+  useEffect(() => {
+    // Once per job: the reloaded row may briefly still show the old status.
+    if (job && !isActive(job) && fired.current !== job.id) {
+      fired.current = job.id;
+      onFinished();
+    }
+  }, [job, onFinished]);
+
+  return (
+    <tr>
+      <td>{s.filename}</td>
+      <td>{s.course ? `${s.course.code} - ${s.course.title}` : "No course"}</td>
+      <td>{s.term || "—"}</td>
+      <td>
+        <StatusBadge status={s.status} />
+        {s.message && <p>{s.message}</p>}
+        {following && job && (
+          <JobProgress
+            job={job}
+            label={`Progress of ${s.filename}`}
+            onCancel={() => cancel().catch((e: unknown) => setCancelError(message(e, "Could not cancel.")))}
+          />
+        )}
+        {cancelError && <p role="alert">{cancelError}</p>}
+      </td>
+      <td>{s.is_current ? "Current" : "—"}</td>
+      <td>
+        <time dateTime={s.uploaded_at}>{new Date(s.uploaded_at).toLocaleDateString()}</time>
+      </td>
+      <td>
+        <button type="button" onClick={onView}>
+          View
+        </button>{" "}
+        <button type="button" onClick={onEdit}>
+          Edit
+        </button>
+        {s.status === "failed" && (
+          <>
+            {" "}
+            <button type="button" onClick={onRetry}>
+              Try again
+            </button>
+          </>
+        )}
+      </td>
+    </tr>
+  );
+}
 
 export function SyllabiPage() {
+  const { departmentId } = useDepartment();
+  const list = usePaged<Syllabus>(departmentId === undefined ? null : `/syllabi?department=${departmentId}`);
+  const [editing, setEditing] = useState<Syllabus | null>(null);
+  const [viewing, setViewing] = useState<Syllabus | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState(false);
+  const { reload } = list;
+
+  const retry = async (s: Syllabus) => {
+    setError(null);
+    setConflict(false);
+    setNotice(null);
+    try {
+      await apiPost(`/syllabi/${s.id}/retry`, { version: s.version });
+      setNotice(`Trying ${s.filename} again.`);
+      reload();
+    } catch (e) {
+      if (e instanceof VersionConflictError) setConflict(true);
+      else setError(apiMessage(e, "Could not try again."));
+    }
+  };
+
+  const results = list.data?.results ?? [];
   return (
-    <Page title="Syllabi" description="Course syllabi and the skills they teach.">
-      <EmptyState title="This screen is not built yet.">
-        <p>It will list uploaded syllabi and show which skills each one covers.</p>
-      </EmptyState>
+    <Page title="Syllabi" description="Course syllabi and the skills they teach." actions={<DepartmentSelect />}>
+      {departmentId !== undefined && (
+        <UploadPanel departmentId={departmentId} onDone={reload} />
+      )}
+      {notice && <p role="status">{notice}</p>}
+      {error && <p role="alert">{error}</p>}
+      {list.error && <p role="alert">{list.error}</p>}
+      {conflict && (
+        <ConflictNotice
+          message="Another person changed this syllabus."
+          onReload={() => {
+            setConflict(false);
+            reload();
+          }}
+        />
+      )}
+      {list.loading && <p className="loading">Loading syllabi…</p>}
+      {list.data && results.length === 0 && (
+        <EmptyState title="No syllabi yet.">
+          <p>Upload a syllabus above to get started.</p>
+        </EmptyState>
+      )}
+      {results.length > 0 && (
+        <Table caption="Syllabi" columns={COLUMNS}>
+          {results.map((s) => (
+            <SyllabusRow
+              key={s.id}
+              s={s}
+              onEdit={() => setEditing(s)}
+              onView={() => setViewing(s)}
+              onRetry={() => void retry(s)}
+              onFinished={reload}
+            />
+          ))}
+        </Table>
+      )}
+      {list.data && (list.data.previous || list.data.next) && (
+        <p>
+          <button type="button" disabled={!list.data.previous} onClick={() => list.setPage(list.page - 1)}>
+            Previous page
+          </button>{" "}
+          <button type="button" disabled={!list.data.next} onClick={() => list.setPage(list.page + 1)}>
+            Next page
+          </button>
+        </p>
+      )}
+      {editing && departmentId !== undefined && (
+        <EditDialog
+          key={editing.id}
+          syllabus={editing}
+          departmentId={departmentId}
+          onClose={() => setEditing(null)}
+          onSaved={() => {
+            setNotice(`Saved ${editing.filename}.`);
+            setEditing(null);
+            reload();
+          }}
+          onReload={reload}
+        />
+      )}
+      {viewing && <ViewDialog key={viewing.id} syllabus={viewing} onClose={() => setViewing(null)} />}
     </Page>
   );
 }
