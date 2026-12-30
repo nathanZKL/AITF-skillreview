@@ -588,7 +588,7 @@ describe("SkillsPage Start run and polling", () => {
     expect(tableRows().map((r) => r[1])).toEqual(["PyTorch", "Kubernetes"]);
   });
 
-  test("a run detail that arrives after unmount fetches no skills", async () => {
+  test("a run detail that arrives after unmount fetches nothing more", async () => {
     let finishRun: (res: Response) => void = () => {};
     const { mock } = runningScene(
       { job: job({ status: "succeeded", progress: 100 }) },
@@ -601,12 +601,15 @@ describe("SkillsPage Start run and polling", () => {
     );
     const { unmount } = renderPage();
     await waitFor(() => expect(calls(mock, "GET", RUN_12)).toHaveLength(1));
+    // The succeeded job refreshes the list at once, without waiting for the run detail.
+    await waitFor(() => expect(calls(mock, "GET", SKILLS_3)).toHaveLength(2));
 
     unmount();
+    const before = mock.mock.calls.length;
     await act(async () => finishRun(json(run())));
     await tick(100);
 
-    expect(calls(mock, "GET", SKILLS_3)).toHaveLength(1);
+    expect(mock.mock.calls.length).toBe(before);
   });
 
   test("a skills refresh stops following next after unmount", async () => {

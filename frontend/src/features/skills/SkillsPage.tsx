@@ -196,40 +196,37 @@ export function SkillsPage() {
     };
   }, [departmentId]);
 
-  // On a final job: fetch the run, refresh the scores of a succeeded one, then stop watching.
+  // On a final job the run detail reads again; on a succeeded one, the open skill and the list too,
+  // each on its own, so a failing run read cannot leave old scores on screen. Watching (which blocks
+  // Start run) stops once every read has settled.
   useEffect(() => {
     // After a switch this effect runs once more with the old run before it is cleared.
     if (!watching || !followed || followed.department !== departmentId) return;
     if (!job || isActive(job)) return;
     let active = true;
-    void (async () => {
-      try {
-        const finished = await apiGet<Run>(`/runs/${followed.id}`);
-        if (!active) return;
-        setRun(finished);
-        if (finished.status === "succeeded") {
-          // The open skill reads its own new score; a failing list must not hold it back.
-          setRescored((n) => n + 1);
-          const read = ++skillsRead.current;
-          try {
-            const latest = await allSkills(followed.department, () => active);
-            if (!active) return;
-            // A refresh started meanwhile may hold newer scores.
-            if (read === skillsRead.current) {
-              setSkills(latest);
-              setSkillsError(null);
-            }
-          } catch (e) {
-            if (!active) return;
-            if (read === skillsRead.current) setSkillsError(message(e, "Could not load skills."));
-          }
-        }
-      } catch (e) {
-        if (!active) return;
-        setError(message(e, "Could not follow the run."));
-      }
-      setWatching(false);
-    })();
+    const reads: Promise<unknown>[] = [
+      apiGet<Run>(`/runs/${followed.id}`).then(
+        (finished) => active && setRun(finished),
+        (e: unknown) => active && setError(message(e, "Could not follow the run.")),
+      ),
+    ];
+    if (job.status === "succeeded") {
+      setRescored((n) => n + 1);
+      const read = ++skillsRead.current;
+      // A department switch or a newer refresh bumps the counter, and a left page clears `alive`.
+      const fresh = () => alive.current && read === skillsRead.current;
+      reads.push(
+        allSkills(followed.department, fresh).then(
+          (latest) => {
+            if (!fresh()) return;
+            setSkills(latest);
+            setSkillsError(null);
+          },
+          (e: unknown) => fresh() && setSkillsError(message(e, "Could not load skills.")),
+        ),
+      );
+    }
+    void Promise.all(reads).then(() => active && setWatching(false));
     return () => {
       active = false;
     };

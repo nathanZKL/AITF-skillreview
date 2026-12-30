@@ -51,28 +51,35 @@ const fmt = (n: number) => n.toFixed(2);
 const message = (e: unknown, fallback: string) => (e instanceof ApiError ? e.message : fallback);
 type Form = "edit" | "override";
 
+/** An override draft: a field the reviewer has not touched is undefined and shows the current score. */
+type OverrideDraft = { total?: string; reason?: string; base?: Score };
+
 function OverrideForm({
-  score,
-  disabled,
+  draft,
+  current,
+  blocked,
+  onChange,
   onSave,
 }: {
-  score: Score;
-  /** True while the score shown may be older than the last finished run. */
-  disabled: boolean;
+  draft: OverrideDraft;
+  /** The latest score, or null when the latest run did not score this skill. */
+  current: Score | null;
+  /** True while a save would go to a score that is not the one shown. */
+  blocked: boolean;
+  onChange: (field: "total" | "reason", value: string) => void;
   /** Receives the score the draft started from, so a concurrent change is refused by the server. */
   onSave: (base: Score, total: number | null, reason: string) => Promise<void>;
 }) {
-  const [total, setTotal] = useState(score.override_total == null ? "" : String(score.override_total));
-  const [reason, setReason] = useState("");
   const [errors, setErrors] = useState<{ total?: string; reason?: string }>({});
   const [saving, setSaving] = useState(false);
-  // The score this draft started from. Only a newer run moves it; a refresh of the same run does not.
-  const [base, setBase] = useState(score);
-  if (score.run !== base.run) setBase(score);
-  const has = base.override_total != null;
+  const base = draft.base ?? current;
+  const total = draft.total ?? (current?.override_total == null ? "" : String(current.override_total));
+  const reason = draft.reason ?? "";
+  const off = blocked || !base;
 
   // One request at a time, so a second click cannot send the same version twice.
   const send = async (value: number | null, why: string) => {
+    if (off || !base) return;
     setSaving(true);
     try {
       await onSave(base, value, why);
@@ -83,7 +90,7 @@ function OverrideForm({
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
-    if (disabled) return;
+    if (off) return;
     const value = total.trim() === "" ? NaN : Number(total);
     const problems: typeof errors = {};
     if (!(value >= 0 && value <= 1)) problems.total = "Enter a total between 0 and 1.";
@@ -96,16 +103,20 @@ function OverrideForm({
   return (
     <form onSubmit={(e) => void save(e)} className="stack" noValidate>
       <Field label="Override total" hint="0 to 1. The computed total is kept." error={errors.total}>
-        <input value={total} onChange={(e) => setTotal(e.target.value)} inputMode="decimal" />
+        <input value={total} onChange={(e) => onChange("total", e.target.value)} inputMode="decimal" />
       </Field>
       <Field label="Override reason" error={errors.reason}>
-        <input value={reason} onChange={(e) => setReason(e.target.value)} />
+        <input value={reason} onChange={(e) => onChange("reason", e.target.value)} />
       </Field>
       <div className="field-row">
-        <button type="submit" className="button-primary" disabled={saving || disabled}>
+        <button type="submit" className="button-primary" disabled={saving || off}>
           Save override
         </button>
-        <button type="button" disabled={!has || saving || disabled} onClick={() => void send(null, reason.trim())}>
+        <button
+          type="button"
+          disabled={base?.override_total == null || saving || off}
+          onClick={() => void send(null, reason.trim())}
+        >
           Clear override
         </button>
       </div>
@@ -122,15 +133,16 @@ export function SkillDetail({ skillId, backTo, onChanged, rescoreKey = 0 }: Prop
   const [scoresError, setScoresError] = useState<string | null>(null);
   const [evidenceError, setEvidenceError] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
-  const [conflict, setConflict] = useState<{ text: string; forms: Form[] } | null>(null);
-  const [editing, setEditing] = useState(false);
-  // The skill the edit form started from. Its version is the one a save sends, whatever refreshed since.
-  const [editBase, setEditBase] = useState<Skill | null>(null);
-  // Changing a key starts the form again from the values it was given.
-  const [editKey, setEditKey] = useState(0);
-  const [overrideKey, setOverrideKey] = useState(0);
-  // Forms to start again once the next skill read lands: set by Reload and by a save, never by a refresh.
-  const resetForms = useRef({ edit: false, override: false });
+  // The form a 409 came from, the edit session it belongs to and the server's current values.
+  const [conflict, setConflict] = useState<{ text: string; form?: Form; session?: number; current: unknown } | null>(
+    null,
+  );
+  // One edit session: the skill it started from, whose version a save sends whatever refreshed since.
+  // Only Cancel, a successful save or Reload after its own conflict ends or restarts it.
+  const [edit, setEdit] = useState<{ base: Skill; session: number } | null>(null);
+  const sessions = useRef(0);
+  // The override draft lives here, so a score that changes or disappears never unmounts it.
+  const [draft, setDraft] = useState<OverrideDraft>({});
   // The rescoreKey the skill on screen was read for; behind it, the shown score may be out of date.
   const [loadedKey, setLoadedKey] = useState<number | null>(null);
   const [reloads, setReloads] = useState(0);
@@ -153,12 +165,6 @@ export function SkillDetail({ skillId, backTo, onChanged, rescoreKey = 0 }: Prop
         setSkill(s);
         setLoadedKey(rescoreKey);
         setError(null);
-        if (resetForms.current.edit) {
-          setEditBase(s);
-          setEditKey((n) => n + 1);
-        }
-        if (resetForms.current.override) setOverrideKey((n) => n + 1);
-        resetForms.current = { edit: false, override: false };
       },
       (e: unknown) => active && setError(message(e, "Could not load the skill.")),
     );
@@ -200,39 +206,54 @@ export function SkillDetail({ skillId, backTo, onChanged, rescoreKey = 0 }: Prop
   }, [job]);
 
   // Runs a write; a stale version shows the conflict notice, any other failure an alert.
-  // `forms` start again from the new values after a successful write, or when Reload follows a conflict.
-  const write = async (action: () => Promise<unknown>, fallback: string, forms: Form[] = []) => {
+  // The action applies the server's reply itself, so a form opened before the next read starts from it.
+  const write = async (action: () => Promise<unknown>, fallback: string, form?: Form) => {
     setProblem(null);
     setConflict(null);
+    const session = edit?.session;
     try {
       await action();
-      for (const f of forms) resetForms.current[f] = true;
       reload();
       onChanged();
       return true;
     } catch (e) {
-      if (e instanceof VersionConflictError) setConflict({ text: e.message, forms });
+      if (e instanceof VersionConflictError) setConflict({ text: e.message, form, session, current: e.current });
       else setProblem(message(e, fallback));
       return false;
     }
   };
 
   const save = async (payload: Record<string, unknown>) => {
-    if (!editBase) return;
+    if (!edit) return;
+    const { base, session } = edit;
     const ok = await write(
-      () => apiPatch(`/skills/${skillId}`, { version: editBase.version, ...payload }),
+      async () => setSkill(await apiPatch<Skill>(`/skills/${skillId}`, { version: base.version, ...payload })),
       "Could not save the skill.",
-      ["edit"],
+      "edit",
     );
-    if (ok) setEditing(false);
+    if (ok) setEdit((e) => (e?.session === session ? null : e));
   };
 
+  const withScore = (fresh: Score) => (s: Skill | null) =>
+    s && s.score?.run === fresh.run ? { ...s, score: fresh } : s;
+
   const override = async (base: Score, total: number | null, reason: string) => {
-    await write(
-      () => apiPost(`/skills/${skillId}/override`, { run: base.run, total, reason, version: base.version ?? 1 }),
+    const submitted = draft;
+    const ok = await write(
+      async () => {
+        const saved = await apiPost<Score>(`/skills/${skillId}/override`, {
+          run: base.run,
+          total,
+          reason,
+          version: base.version ?? 1,
+        });
+        setSkill(withScore(saved));
+      },
       "Could not save the override.",
-      ["override"],
+      "override",
     );
+    // Typing that happened while the save was out is a new draft and stays.
+    if (ok) setDraft((d) => (d === submitted ? {} : d));
   };
 
   const improve = async () => {
@@ -265,6 +286,12 @@ export function SkillDetail({ skillId, backTo, onChanged, rescoreKey = 0 }: Prop
   const latest = skill.score;
   // A run finished but its score has not been read yet: the one shown is for an older run.
   const stale = loadedKey !== rescoreKey;
+  const dirty = draft.total !== undefined || draft.reason !== undefined;
+  // A draft started on an older run waits for the reviewer to move it to the latest one.
+  const moved = draft.base && latest && draft.base.run !== latest.run ? latest : null;
+  // The first keystroke fixes the score the draft is for; an out-of-date score is not one.
+  const changeDraft = (field: "total" | "reason", value: string) =>
+    setDraft((d) => ({ ...d, base: d.base ?? (stale ? undefined : (latest ?? undefined)), [field]: value }));
   return (
     <div className="stack">
       <p>
@@ -276,8 +303,17 @@ export function SkillDetail({ skillId, backTo, onChanged, rescoreKey = 0 }: Prop
         <ConflictNotice
           message={conflict.text}
           onReload={() => {
-            for (const f of conflict.forms) resetForms.current[f] = true;
+            const { form, session, current } = conflict;
             setConflict(null);
+            // The 409 carries the other person's values; the form that hit it starts again from them.
+            if (form === "edit" && current) {
+              setSkill(current as Skill);
+              setEdit((e) => (e && e.session === session ? { base: current as Skill, session: ++sessions.current } : e));
+            }
+            if (form === "override" && current) {
+              setSkill(withScore(current as Score));
+              setDraft({});
+            }
             reload();
           }}
         />
@@ -316,16 +352,10 @@ export function SkillDetail({ skillId, backTo, onChanged, rescoreKey = 0 }: Prop
           <dt>Actions</dt>
           <dd>{skill.actions?.length ? skill.actions.map((a) => labelOf(ACTIONS, a)).join(", ") : NOT_SET}</dd>
         </dl>
-        {editing && editBase ? (
-          <SkillForm key={editKey} skill={editBase} submitLabel="Save skill" onSubmit={save} onCancel={() => setEditing(false)} />
+        {edit ? (
+          <SkillForm key={edit.session} skill={edit.base} submitLabel="Save skill" onSubmit={save} onCancel={() => setEdit(null)} />
         ) : (
-          <button
-            type="button"
-            onClick={() => {
-              setEditBase(skill);
-              setEditing(true);
-            }}
-          >
+          <button type="button" onClick={() => setEdit({ base: skill, session: ++sessions.current })}>
             Edit
           </button>
         )}
@@ -334,25 +364,39 @@ export function SkillDetail({ skillId, backTo, onChanged, rescoreKey = 0 }: Prop
       <section aria-labelledby="override-heading" className="panel">
         <h2 id="override-heading">Override the total</h2>
         {latest ? (
-          <>
-            <p>
-              Computed total {fmt(latest.total)}
-              {latest.override_total != null ? `, override ${fmt(latest.override_total)}` : ", no override"}
-            </p>
-            {stale && (
-              <p>
-                {error ? "The score could not be reloaded, so overrides are off. " : "Loading the score of the finished run. "}
-                {error && (
-                  <button type="button" onClick={reload}>
-                    Reload the score
-                  </button>
-                )}
-              </p>
-            )}
-            <OverrideForm key={overrideKey} score={latest} disabled={stale} onSave={override} />
-          </>
+          <p>
+            Computed total {fmt(latest.total)}
+            {latest.override_total != null ? `, override ${fmt(latest.override_total)}` : ", no override"}
+          </p>
         ) : (
-          <p>Not scored yet.</p>
+          <p>{dirty ? "This skill is not scored in the latest run, so the draft cannot be saved." : "Not scored yet."}</p>
+        )}
+        {stale && (latest || dirty) && (
+          <p>
+            {error ? "The score could not be reloaded, so overrides are off. " : "Loading the score of the finished run. "}
+            {error && (
+              <button type="button" onClick={reload}>
+                Reload the score
+              </button>
+            )}
+          </p>
+        )}
+        {moved && draft.base && (
+          <p>
+            This draft was started for run {draft.base.run}, and run {moved.run} has finished since.{" "}
+            <button type="button" onClick={() => setDraft((d) => ({ ...d, base: moved }))}>
+              Use this draft for run {moved.run}
+            </button>
+          </p>
+        )}
+        {(latest || dirty) && (
+          <OverrideForm
+            draft={draft}
+            current={latest}
+            blocked={stale || moved !== null || !latest}
+            onChange={changeDraft}
+            onSave={override}
+          />
         )}
       </section>
 

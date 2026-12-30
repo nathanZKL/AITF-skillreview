@@ -793,6 +793,9 @@ describe("SkillDetail interactions: drafts and automatic refreshes", () => {
     expect((screen.getByRole("button", { name: "Clear override" }) as HTMLButtonElement).disabled).toBe(true);
     release(json(skill({ score: score({ id: 701, run: 13, total: 0.5 }) })));
     await screen.findByText(/Computed total 0\.50/);
+    // The draft was started on run 12; it waits for the reviewer to move it to run 13.
+    expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).disabled).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Use this draft for run 13" }));
     expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).disabled).toBe(false);
     await user.click(screen.getByRole("button", { name: "Save override" }));
     await waitFor(() => expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(1));
