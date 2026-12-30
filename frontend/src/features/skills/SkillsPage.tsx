@@ -1,14 +1,27 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiGet, apiPost } from "../../api/client";
-import { useAuth } from "../../app/auth";
-import type { Job, Page, Run, Skill } from "./types";
+import { isActive, useJob } from "../../api/useJob";
+import { useDepartment } from "../../app/department";
+import { DepartmentSelect } from "../../components/DepartmentSelect";
+import { JobProgress } from "../../components/JobProgress";
+import { Page as PageLayout } from "../../components/Page";
+import { StatusBadge } from "../../components/StatusBadge";
+import { Table } from "../../components/Table";
+import type { Page, Run, Skill } from "./types";
 
-export const POLL_MS = 2000;
+export { POLL_MS } from "../../api/useJob";
 
 const DASH = "—";
-const COLUMNS = ["Rank", "Skill", "Total", "Demand", "Growth", "Gap", "Expert"];
-const isActive = (job: Job) => job.status === "queued" || job.status === "running";
+const COLUMNS = [
+  { label: "Rank", numeric: true },
+  { label: "Skill" },
+  { label: "Total", numeric: true },
+  { label: "Demand", numeric: true },
+  { label: "Growth", numeric: true },
+  { label: "Gap", numeric: true },
+  { label: "Expert", numeric: true },
+];
 const message = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
 
 // The table is one ranked list, so follow `next` to the last page, unless the caller is gone.
@@ -29,13 +42,13 @@ function SkillRow({ skill }: { skill: Skill }) {
   const s = skill.score;
   return (
     <tr>
-      <td>{s ? s.rank : DASH}</td>
+      <td className="num">{s ? s.rank : DASH}</td>
       <td>{skill.name}</td>
-      <td>{s ? s.total.toFixed(2) : DASH}</td>
-      <td>{s ? s.demand.toFixed(2) : DASH}</td>
-      <td>{s ? `${s.growth.toFixed(2)} (${s.growth_label})` : DASH}</td>
-      <td>{s ? s.gap.toFixed(2) : DASH}</td>
-      <td>{s ? s.expert.toFixed(2) : DASH}</td>
+      <td className="num">{s ? s.total.toFixed(2) : DASH}</td>
+      <td className="num">{s ? s.demand.toFixed(2) : DASH}</td>
+      <td className="num">{s ? `${s.growth.toFixed(2)} (${s.growth_label})` : DASH}</td>
+      <td className="num">{s ? s.gap.toFixed(2) : DASH}</td>
+      <td className="num">{s ? s.expert.toFixed(2) : DASH}</td>
     </tr>
   );
 }
@@ -45,9 +58,11 @@ function LatestRun({ run }: { run: Run }) {
     r.status === "failed" ? [[key, r.error]] : [],
   );
   return (
-    <section aria-labelledby="latest-run-heading">
+    <section aria-labelledby="latest-run-heading" className="panel">
       <h2 id="latest-run-heading">Latest run</h2>
-      <p>Status: {run.status}</p>
+      <p>
+        Status: <StatusBadge status={run.status} />
+      </p>
       <p>
         Started: <time dateTime={run.started_at}>{new Date(run.started_at).toLocaleString()}</time>
       </p>
@@ -71,16 +86,15 @@ function LatestRun({ run }: { run: Run }) {
 }
 
 export function SkillsPage() {
-  const { user } = useAuth();
-  const departments = user?.departments ?? [];
-  const [selected, setSelected] = useState<number | null>(null);
-  const departmentId = selected ?? departments[0]?.id;
+  const { departmentId, withDepartment } = useDepartment();
   const [skills, setSkills] = useState<Skill[] | null>(null);
   // undefined until the runs list arrives; null when the department has no run.
   const [run, setRun] = useState<Run | null | undefined>(undefined);
-  // The run whose job is being polled; cleared once the job reaches a final status.
-  const [watch, setWatch] = useState<Run | null>(null);
-  const [job, setJob] = useState<Job | null>(null);
+  // The run whose job is shown; kept after the job ends so its last state stays visible.
+  const [followed, setFollowed] = useState<Run | null>(null);
+  // True from the run starting until its final state and scores have landed.
+  const [watching, setWatching] = useState(false);
+  const { job, error: jobError, cancel: cancelJob, restart: restartJob } = useJob(followed?.job);
   const [error, setError] = useState<string | null>(null);
   // Kept apart from `error` so a successful refresh can clear it without hiding other errors.
   const [skillsError, setSkillsError] = useState<string | null>(null);
@@ -97,8 +111,8 @@ export function SkillsPage() {
     loadCount.current += 1;
     setSkills(null);
     setRun(undefined);
-    setWatch(null);
-    setJob(null);
+    setFollowed(null);
+    setWatching(false);
     setError(null);
     setSkillsError(null);
     setStartError(null);
@@ -119,7 +133,10 @@ export function SkillsPage() {
         if (!active) return;
         const latest = runPage.results[0] ?? null;
         setRun(latest);
-        if (latest?.status === "running") setWatch(latest);
+        if (latest?.status === "running") {
+          setFollowed(latest);
+          setWatching(true);
+        }
       },
       (e: unknown) => {
         if (active) setError(message(e, "Could not load runs."));
@@ -133,42 +150,33 @@ export function SkillsPage() {
     };
   }, [departmentId]);
 
+  // On a final job: fetch the run, refresh the scores of a succeeded one, then stop watching.
   useEffect(() => {
-    // After a switch this effect runs once more with the old watch before it is cleared.
-    if (!watch || watch.department !== departmentId) return;
+    // After a switch this effect runs once more with the old run before it is cleared.
+    if (!watching || !followed || followed.department !== departmentId) return;
+    if (!job || isActive(job)) return;
     let active = true;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const poll = async () => {
+    void (async () => {
       try {
-        const next = await apiGet<Job>(`/jobs/${watch.job}`);
-        if (!active) return;
-        setJob(next);
-        if (isActive(next)) {
-          timer = setTimeout(() => void poll(), POLL_MS);
-          return;
-        }
-        const finished = await apiGet<Run>(`/runs/${watch.id}`);
+        const finished = await apiGet<Run>(`/runs/${followed.id}`);
         if (!active) return;
         setRun(finished);
         if (finished.status === "succeeded") {
-          const rescored = await allSkills(watch.department, () => active);
+          const rescored = await allSkills(followed.department, () => active);
           if (!active) return;
           setSkills(rescored);
           setSkillsError(null);
         }
-        setWatch(null);
       } catch (e) {
         if (!active) return;
         setError(message(e, "Could not follow the run."));
-        setWatch(null);
       }
-    };
-    void poll();
+      setWatching(false);
+    })();
     return () => {
       active = false;
-      clearTimeout(timer);
     };
-  }, [watch, departmentId]);
+  }, [job, watching, followed, departmentId]);
 
   const start = async () => {
     setStartError(null);
@@ -178,8 +186,10 @@ export function SkillsPage() {
       const started = await apiPost<Run>("/runs", { department: departmentId });
       if (load !== loadCount.current) return;
       setRun(started);
-      setJob(null);
-      setWatch(started);
+      setFollowed(started);
+      setWatching(true);
+      // The server may hand back the job already followed, whose polling stopped on an error.
+      restartJob();
     } catch (e) {
       if (load !== loadCount.current) return;
       setStartError(message(e, "Could not start the run."));
@@ -191,7 +201,7 @@ export function SkillsPage() {
   const cancel = async () => {
     const load = loadCount.current;
     try {
-      await apiPost(`/jobs/${job?.id}/cancel`);
+      await cancelJob();
     } catch (e) {
       if (load === loadCount.current) setError(message(e, "Could not cancel the run."));
     }
@@ -200,66 +210,43 @@ export function SkillsPage() {
   // A watched run blocks Start until it is finished, so a new start cannot drop the run detail or
   // the skills refresh of a succeeded job. A failed or cancelled job can be restarted at once.
   const restartable = job?.status === "failed" || job?.status === "cancelled";
-  const busy = starting || (watch !== null && !restartable);
+  const busy = starting || (watching && !jobError && !restartable);
 
   return (
-    <main>
-      <h1>Skills</h1>
-      <label>
-        Department
-        <select value={departmentId} onChange={(e) => setSelected(Number(e.target.value))}>
-          {departments.map((d) => (
-            <option key={d.id} value={d.id}>
-              {d.code} - {d.name}
-            </option>
-          ))}
-        </select>
-      </label>
-      <button type="button" disabled={busy || loading || departmentId === undefined} onClick={() => void start()}>
-        Start run
-      </button>
+    <PageLayout
+      title="Skills"
+      description="Skills ranked by demand, growth, gap and expert input."
+      actions={
+        <>
+          <DepartmentSelect />
+          <button
+            type="button"
+            className="button-primary"
+            disabled={busy || loading || departmentId === undefined}
+            onClick={() => void start()}
+          >
+            Start run
+          </button>
+        </>
+      }
+    >
       {error && <p role="alert">{error}</p>}
+      {jobError && <p role="alert">{jobError}</p>}
       {skillsError && <p role="alert">{skillsError}</p>}
       {startError && (
         <div role="alert">
-          {startError} <Link to="/settings">Edit job sources in Settings</Link>
+          {startError} <Link to={withDepartment("/settings")}>Edit job sources in Settings</Link>
         </div>
       )}
-      {job && (
-        <p>
-          Job: {job.status}
-          {job.message && ` - ${job.message}`}
-        </p>
-      )}
-      {job && isActive(job) && (
-        <>
-          <progress max={100} value={job.progress} aria-label="Run progress" />
-          <button type="button" onClick={() => void cancel()}>
-            Cancel
-          </button>
-        </>
-      )}
+      {job && <JobProgress job={job} label="Run progress" onCancel={() => void cancel()} />}
       {run ? <LatestRun run={run} /> : run === null && <p>No run yet.</p>}
       {skills && (
-        <table>
-          <caption>Skills by priority</caption>
-          <thead>
-            <tr>
-              {COLUMNS.map((c) => (
-                <th key={c} scope="col">
-                  {c}
-                </th>
-              ))}
-            </tr>
-          </thead>
-          <tbody>
-            {skills.map((s) => (
-              <SkillRow key={s.id} skill={s} />
-            ))}
-          </tbody>
-        </table>
+        <Table caption="Skills by priority" columns={COLUMNS}>
+          {skills.map((s) => (
+            <SkillRow key={s.id} skill={s} />
+          ))}
+        </Table>
       )}
-      <Link to="/">Back to home</Link>
-    </main>
+    </PageLayout>
   );
 }

@@ -7,6 +7,20 @@ export type Me = {
   departments: { id: number; code: string; name: string }[];
 };
 
+export type Paged<T> = { count: number; next: string | null; previous: string | null; results: T[] };
+
+export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+export type Job = {
+  id: number;
+  kind: string;
+  status: JobStatus;
+  progress: number;
+  message: string;
+  department: number;
+  created_at: string;
+  finished_at: string | null;
+};
+
 export class ApiError extends Error {
   status: number;
   code: string;
@@ -62,15 +76,20 @@ async function write<T>(method: string, path: string, body?: unknown): Promise<T
     await fetch(`${BASE}/auth/csrf`, { credentials: "same-origin" });
     token = readCookie("csrftoken");
   }
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const headers: Record<string, string> = {};
   if (token) headers["X-CSRFToken"] = token;
-  return request<T>(path, {
-    method,
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  // FormData must go out without a Content-Type so the browser sets the multipart boundary.
+  let payload: FormData | string | undefined;
+  if (body instanceof FormData) payload = body;
+  else if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    payload = JSON.stringify(body);
+  }
+  return request<T>(path, { method, headers, body: payload });
 }
 
 export const apiGet = <T>(path: string) => request<T>(path, {});
 export const apiPost = <T>(path: string, body?: unknown) => write<T>("POST", path, body);
 export const apiPatch = <T>(path: string, body: unknown) => write<T>("PATCH", path, body);
+export const apiDelete = <T>(path: string, body?: unknown) => write<T>("DELETE", path, body);
+export const apiUpload = <T>(path: string, form: FormData) => write<T>("POST", path, form);

@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { Link } from "react-router-dom";
 import { ApiError, VersionConflictError, apiGet, apiPatch } from "../../api/client";
-import { useAuth } from "../../app/auth";
+import { useDepartment } from "../../app/department";
+import { ConflictNotice } from "../../components/ConflictNotice";
+import { DepartmentSelect } from "../../components/DepartmentSelect";
+import { Field } from "../../components/Field";
+import { Page } from "../../components/Page";
 
 type Settings = { version: number; weights: Record<string, number>; sources: unknown };
 type SourceMap = { greenhouse?: string[]; lever?: string[]; hn?: boolean };
@@ -58,10 +61,7 @@ const WEIGHTS = [
 ] as const;
 
 export function SettingsPage() {
-  const { user } = useAuth();
-  const departments = user?.departments ?? [];
-  const [selected, setSelected] = useState<number | null>(null);
-  const departmentId = selected ?? departments[0]?.id;
+  const { departments, departmentId } = useDepartment();
   const [version, setVersion] = useState(0);
   const [values, setValues] = useState<Record<string, string>>({});
   const [sourcesText, setSourcesText] = useState("");
@@ -75,10 +75,18 @@ export function SettingsPage() {
   // Bumped on every load, so a save that finishes after a switch or reload is ignored.
   const loadCount = useRef(0);
 
+  const reset = () => {
+    setSaved(false);
+    setError(null);
+    setConflict(false);
+  };
+
   useEffect(() => {
     if (departmentId === undefined) return;
     let active = true;
     loadCount.current += 1;
+    // A department switch or Reload starts clean.
+    reset();
     setLoaded(false);
     apiGet<Settings>(`/departments/${departmentId}/settings`)
       .then((settings) => {
@@ -100,12 +108,6 @@ export function SettingsPage() {
       active = false;
     };
   }, [departmentId, reloads]);
-
-  const reset = () => {
-    setSaved(false);
-    setError(null);
-    setConflict(false);
-  };
 
   const submit = async (body: { weights: Record<string, number> } | { sources: SourceMap }) => {
     reset();
@@ -146,47 +148,36 @@ export function SettingsPage() {
   };
 
   return (
-    <main>
-      <h1>Settings</h1>
-      {departments.length > 1 && (
-        <label>
-          Department
-          <select
-            value={departmentId}
-            onChange={(e) => {
-              reset();
-              setSelected(Number(e.target.value));
-            }}
-          >
-            {departments.map((d) => (
-              <option key={d.id} value={d.id}>
-                {d.code} - {d.name}
-              </option>
-            ))}
-          </select>
-        </label>
-      )}
+    <Page
+      title="Settings"
+      description="Score weights and job sources for a department."
+      actions={departments.length > 1 && <DepartmentSelect />}
+    >
       {loaded && (
-        <form onSubmit={save}>
-          {WEIGHTS.map(([key, label]) => (
-            <label key={key}>
-              {label}
-              <input
-                type="number"
-                step="any"
-                value={values[key]}
-                onChange={(e) => setValues({ ...values, [key]: e.target.value })}
-              />
-            </label>
-          ))}
-          <button type="submit">Save</button>
+        <form onSubmit={save} className="panel stack">
+          <h2>Score weights</h2>
+          <div className="field-row">
+            {WEIGHTS.map(([key, label]) => (
+              <Field key={key} label={label}>
+                <input
+                  type="number"
+                  step="any"
+                  value={values[key]}
+                  onChange={(e) => setValues({ ...values, [key]: e.target.value })}
+                />
+              </Field>
+            ))}
+          </div>
+          <div>
+            <button type="submit" className="button-primary">Save</button>
+          </div>
         </form>
       )}
       {loaded && (
-        <form onSubmit={saveSources}>
-          <label>
-            Job sources
+        <form onSubmit={saveSources} className="panel stack">
+          <Field label="Job sources" hint="One per line: greenhouse:<board>, lever:<company> or hn.">
             <textarea
+              rows={6}
               value={sourcesText}
               onChange={(e) => {
                 setSourcesText(e.target.value);
@@ -194,28 +185,20 @@ export function SettingsPage() {
                 setError(null);
               }}
             />
-          </label>
-          <p>One per line: greenhouse:&lt;board&gt;, lever:&lt;company&gt; or hn.</p>
-          <button type="submit">Save sources</button>
+          </Field>
+          <div>
+            <button type="submit" className="button-primary">Save sources</button>
+          </div>
         </form>
       )}
       {saved && <p role="status">Settings saved.</p>}
       {error && <p role="alert">{error}</p>}
       {conflict && (
-        <div role="alert">
-          Another person changed these settings.
-          <button
-            type="button"
-            onClick={() => {
-              reset();
-              setReloads((n) => n + 1);
-            }}
-          >
-            Reload
-          </button>
-        </div>
+        <ConflictNotice
+          message="Another person changed these settings."
+          onReload={() => setReloads((n) => n + 1)}
+        />
       )}
-      <Link to="/">Back to home</Link>
-    </main>
+    </Page>
   );
 }

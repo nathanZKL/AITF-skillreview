@@ -814,6 +814,41 @@ describe("SkillsPage Start run and polling", () => {
     expect(calls(mock, "GET", JOB_41)).toHaveLength(jobCalls);
   });
 
+  test("after a 503 on the job, a start that returns the same job polls it again and clears the alert", async () => {
+    const user = setup();
+    let jobCalls = 0;
+    const { s, mock } = runningScene(
+      { post: () => json(RUNNING, 200) },
+      {
+        [`GET ${JOB_41}`]: () =>
+          ++jobCalls === 1
+            ? json({ error: { code: "unavailable", message: "Jobs are down.", details: {} } }, 503)
+            : json(s.job),
+      },
+    );
+    renderPage();
+    expect((await screen.findByRole("alert")).textContent).toContain("Jobs are down.");
+    await waitFor(() => expect(startButton().disabled).toBe(false));
+
+    await user.click(startButton());
+
+    expect(await screen.findByText(/Job: running/)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("progressbar", { name: "Run progress" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
+    expect(startButton().disabled).toBe(true);
+
+    s.run = run({ posting_count: 2300 });
+    s.skills = [skill({ score: score({ rank: 1, total: 0.9 }) }), KUBERNETES];
+    s.job = job({ status: "succeeded", progress: 100 });
+    await tick(POLL_MS + 100);
+
+    await waitFor(() => expect(region().textContent).toContain("Postings: 2300"));
+    await waitFor(() => expect(tableRows()[0][0]).toBe("1"));
+    expect(calls(mock, "GET", SKILLS_3)).toHaveLength(2);
+    expect(startButton().disabled).toBe(false);
+  });
+
   test("unmounting stops polling", async () => {
     const { mock } = runningScene();
     const { unmount } = renderPage();
