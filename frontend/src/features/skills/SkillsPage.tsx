@@ -94,7 +94,7 @@ export function SkillsPage() {
   const [followed, setFollowed] = useState<Run | null>(null);
   // True from the run starting until its final state and scores have landed.
   const [watching, setWatching] = useState(false);
-  const { job, error: jobError, cancel: cancelJob } = useJob(followed?.job);
+  const { job, error: jobError, cancel: cancelJob, restart: restartJob } = useJob(followed?.job);
   const [error, setError] = useState<string | null>(null);
   // Kept apart from `error` so a successful refresh can clear it without hiding other errors.
   const [skillsError, setSkillsError] = useState<string | null>(null);
@@ -188,6 +188,8 @@ export function SkillsPage() {
       setRun(started);
       setFollowed(started);
       setWatching(true);
+      // The server may hand back the job already followed, whose polling stopped on an error.
+      restartJob();
     } catch (e) {
       if (load !== loadCount.current) return;
       setStartError(message(e, "Could not start the run."));

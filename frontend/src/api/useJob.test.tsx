@@ -139,6 +139,27 @@ describe("useJob", () => {
     expect(count(mock, JOB7)).toBe(1);
   });
 
+  test("restart polls the same id again and clears its error", async () => {
+    let calls = 0;
+    const mock = stubApi({
+      [`GET ${JOB7}`]: () =>
+        ++calls === 1
+          ? json({ error: { code: "unavailable", message: "Job store is down." } }, 503)
+          : json(job(7, "running")),
+    });
+    const { result } = renderHook(() => useJob(7));
+    await advance(0);
+    expect(result.current.error).toBe("Job store is down.");
+
+    act(() => result.current.restart());
+    await advance(0);
+
+    expect(result.current.error).toBeNull();
+    expect(result.current.job?.status).toBe("running");
+    await advance(POLL_MS + 100);
+    expect(count(mock, JOB7)).toBe(3);
+  });
+
   test("cancel posts with the CSRF header and polling continues", async () => {
     const mock = stubApi({
       [`GET ${JOB7}`]: () => json(job(7, "running")),

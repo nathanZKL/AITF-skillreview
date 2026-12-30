@@ -9,6 +9,8 @@ export function usePaged<T>(path: string | null) {
   const [result, setResult] = useState<Result<T> | null>(null);
   const [reloads, setReloads] = useState(0);
 
+  // Reset on every path change, so coming back to a path does not reuse its old page.
+  if (chosen.path !== path) setChosen({ path, n: 1 });
   const page = chosen.path === path ? chosen.n : 1;
   const url =
     path === null ? null : page === 1 ? path : `${path}${path.includes("?") ? "&" : "?"}page=${page}`;

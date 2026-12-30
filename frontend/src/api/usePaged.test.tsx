@@ -62,6 +62,28 @@ describe("usePaged", () => {
     expect(urls(mock)).toContain("/api/v2/syllabi?page=2");
   });
 
+  test("going to another path and back starts again at page 1", async () => {
+    const mock = stubApi({
+      "/api/v2/syllabi?department=3": () => json(page("cs1")),
+      "/api/v2/syllabi?department=3&page=2": () => json(page("cs2")),
+      "/api/v2/syllabi?department=4": () => json(page("me1")),
+    });
+    const { result, rerender } = renderHook(({ p }: { p: string }) => usePaged<string>(p), {
+      initialProps: { p: "/syllabi?department=3" },
+    });
+    await waitFor(() => expect(result.current.data?.results).toEqual(["cs1"]));
+    act(() => result.current.setPage(2));
+    await waitFor(() => expect(result.current.data?.results).toEqual(["cs2"]));
+
+    rerender({ p: "/syllabi?department=4" });
+    await waitFor(() => expect(result.current.data?.results).toEqual(["me1"]));
+    rerender({ p: "/syllabi?department=3" });
+
+    await waitFor(() => expect(result.current.data?.results).toEqual(["cs1"]));
+    expect(result.current.page).toBe(1);
+    expect(urls(mock).filter((u) => u === "/api/v2/syllabi?department=3&page=2")).toHaveLength(1);
+  });
+
   test("changing the path resets to page 1 and data is null until the new reply", async () => {
     let release: (r: Response) => void = () => undefined;
     stubApi({

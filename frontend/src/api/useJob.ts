@@ -9,6 +9,8 @@ type Followed = { id: number; job: Job | null; error: string | null };
 export function useJob(jobId: number | null | undefined) {
   // Stored with its id so a different id never shows the previous job or error.
   const [followed, setFollowed] = useState<Followed | null>(null);
+  // Bumped by restart, so the same id can be followed again after polling stopped.
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (jobId == null) return;
@@ -31,12 +33,17 @@ export function useJob(jobId: number | null | undefined) {
       active = false;
       clearTimeout(timer);
     };
-  }, [jobId]);
+  }, [jobId, attempt]);
+
+  const restart = useCallback(() => {
+    setFollowed(null);
+    setAttempt((n) => n + 1);
+  }, []);
 
   const cancel = useCallback(async () => {
     await apiPost(`/jobs/${jobId}/cancel`);
   }, [jobId]);
 
   const mine = followed?.id === jobId ? followed : null;
-  return { job: mine?.job ?? null, error: mine?.error ?? null, cancel };
+  return { job: mine?.job ?? null, error: mine?.error ?? null, cancel, restart };
 }
