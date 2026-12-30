@@ -112,22 +112,39 @@ def mark_handled(consumer, event_id):
 def raise_flag(department_id, item_type, item_id, title, message, event_id=None):
     _in_transaction()
     if event_id is None:
-        return Flag.objects.create(
+        flag = Flag.objects.create(
             department_id=department_id,
             item_type=item_type,
             item_id=str(item_id),
             title=title,
             message=message,
         )
-    with transaction.atomic():
-        flag, _ = Flag.objects.get_or_create(
-            item_type=item_type,
-            item_id=str(item_id),
-            event_id=event_id,
-            defaults={
-                "department_id": department_id,
-                "title": title,
-                "message": message,
+        created = True
+    else:
+        with transaction.atomic():
+            flag, created = Flag.objects.get_or_create(
+                item_type=item_type,
+                item_id=str(item_id),
+                event_id=event_id,
+                defaults={
+                    "department_id": department_id,
+                    "title": title,
+                    "message": message,
+                },
+            )
+    if created:
+        record_change(
+            None,
+            "flag",
+            str(flag.id),
+            flag.department_id,
+            "create",
+            {},
+            {
+                "title": flag.title,
+                "message": flag.message,
+                "event": flag.event_id,
+                "version": flag.version,
             },
         )
     return flag

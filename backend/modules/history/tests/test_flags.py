@@ -136,6 +136,26 @@ def test_raise_flag_is_idempotent_per_item_and_event(access):
     assert one.item_id == "7"
     assert one.resolved_at is None
     assert one.version == 1
+    assert created_entries() == [
+        (str(flag.pk), "create", cs, None, {}, flag_after(flag))
+        for flag in (one, other)
+    ]
+
+
+def created_entries():
+    return [
+        (c.item_id, c.action, c.department_id, c.actor_id, c.before, c.after)
+        for c in ChangeEvent.objects.filter(item_type="flag").order_by("id")
+    ]
+
+
+def flag_after(flag):
+    return {
+        "title": flag.title,
+        "message": flag.message,
+        "event": flag.event_id,
+        "version": 1,
+    }
 
 
 def test_raise_flag_without_event_always_creates(access):
@@ -144,6 +164,9 @@ def test_raise_flag_without_event_always_creates(access):
         one = services.raise_flag(cs, "skill", "1", "T", "")
         two = services.raise_flag(cs, "skill", "1", "T", "")
     assert one.pk != two.pk
+    assert created_entries() == [
+        (str(flag.pk), "create", cs, None, {}, flag_after(flag)) for flag in (one, two)
+    ]
 
 
 @pytest.mark.django_db(transaction=True)
@@ -178,7 +201,7 @@ def test_resolve_flags_only_open_flags_of_item_in_user_departments(access):
     assert flags["cs2"].version == 1  # was already resolved, untouched
     assert flags["cs_other_item"].resolved_at is None
     assert flags["me1"].resolved_at is None
-    changes = ChangeEvent.objects.filter(item_type="flag")
+    changes = ChangeEvent.objects.filter(item_type="flag", action="resolve")
     assert [(c.item_id, c.action, c.department_id, c.actor_id) for c in changes] == [
         (str(flags["cs1"].pk), "resolve", access["cs"].pk, access["faculty"].pk)
     ]
@@ -189,7 +212,7 @@ def test_resolve_flags_only_open_flags_of_item_in_user_departments(access):
 def test_resolve_flags_spans_every_department_of_the_user(access):
     flags = make_flags(access)
     assert services.resolve_flags("skill", 1, access["multi"]) == 3
-    assert ChangeEvent.objects.filter(item_type="flag").count() == 3
+    assert ChangeEvent.objects.filter(item_type="flag", action="resolve").count() == 3
     flags["cs_other_item"].refresh_from_db()
     assert flags["cs_other_item"].resolved_at is None
 
@@ -292,8 +315,9 @@ def test_resolve_with_current_version(client, access):
     assert flag.resolved_at is not None
     assert flag.resolved_by_id == access["faculty"].pk
     assert flag.version == 2
-    change = ChangeEvent.objects.get(item_type="flag", item_id=str(flag.pk))
-    assert change.action == "resolve"
+    change = ChangeEvent.objects.get(
+        item_type="flag", item_id=str(flag.pk), action="resolve"
+    )
     assert change.department_id == access["cs"].pk
     assert change.actor_id == access["faculty"].pk
 
@@ -309,7 +333,7 @@ def test_resolve_stale_version_is_409_with_current(client, access):
     assert body["current"]["version"] == 1
     flag.refresh_from_db()
     assert flag.resolved_at is None
-    assert not ChangeEvent.objects.filter(item_type="flag").exists()
+    assert not ChangeEvent.objects.filter(item_type="flag", action="resolve").exists()
 
 
 def test_resolve_other_departments_flag_is_404(client, access):
