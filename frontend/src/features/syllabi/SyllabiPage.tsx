@@ -294,8 +294,15 @@ function SyllabusRow({
   const { job, cancel } = useJob(following ? s.job : null);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const fired = useRef<number | null>(null);
-  // Uploaded or parsing, but its job ended (say, cancelled before it started): retry is allowed.
-  const stranded = (s.status === "uploaded" || s.status === "parsing") && (s.job === null || (job !== null && !isActive(job)));
+  // Its job ended without finishing it: show it failed, as the server does after a reload.
+  // A succeeded job is only the list catching up, never a failure.
+  const stranded = following && job !== null && (job.status === "failed" || job.status === "cancelled");
+  const status = stranded ? "failed" : s.status;
+  const reason = stranded
+    ? job.status === "cancelled"
+      ? "Indexing was cancelled before it finished. Try again."
+      : "Indexing stopped before it finished. Try again."
+    : s.message;
 
   useEffect(() => {
     // Once per job: the reloaded row may briefly still show the old status.
@@ -311,9 +318,9 @@ function SyllabusRow({
       <td>{s.course ? `${s.course.code} - ${s.course.title}` : "No course"}</td>
       <td>{s.term || "—"}</td>
       <td>
-        <StatusBadge status={s.status} />
-        {s.message && <p>{s.message}</p>}
-        {following && job && (
+        <StatusBadge status={status} />
+        {reason && <p>{reason}</p>}
+        {following && job && !stranded && (
           <JobProgress
             job={job}
             label={`Progress of ${s.filename}`}
@@ -333,7 +340,7 @@ function SyllabusRow({
         <button type="button" onClick={onEdit}>
           Edit
         </button>
-        {(s.status === "failed" || stranded) && (
+        {status === "failed" && (
           <>
             {" "}
             <button type="button" onClick={onRetry}>

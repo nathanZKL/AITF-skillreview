@@ -281,7 +281,7 @@ describe("progress", () => {
     vi.useRealTimers();
   });
 
-  test("an uploaded row whose job already ended offers Try again", async () => {
+  test("a row whose job was cancelled before it started shows failed, its reason and Try again", async () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     const stranded = syllabus({ id: 12, filename: "stranded.pdf", status: "uploaded", job: 6, is_current: false, version: 4 });
     const { mock } = scene([stranded], {
@@ -291,9 +291,29 @@ describe("progress", () => {
     });
     renderPage();
     const retry = await screen.findByRole("button", { name: "Try again" });
+    const cells = within(row("stranded.pdf"));
+    expect(cells.getByText("failed")).toBeTruthy();
+    expect(cells.queryByText("uploaded")).toBeNull();
+    expect(cells.getByText(/cancelled before it finished/i)).toBeTruthy();
     await user.click(retry);
     await waitFor(() => expect(calls(mock, "POST", "/api/v2/syllabi/12/retry")).toHaveLength(1));
     expect(body(calls(mock, "POST", "/api/v2/syllabi/12/retry")[0])).toEqual({ version: 4 });
+  });
+
+  test("a job that succeeded is never shown as failed while the list catches up", async () => {
+    const parsing = syllabus({ id: 13, filename: "done.pdf", status: "parsing", job: 8, is_current: false });
+    const { mock } = scene([parsing], {
+      "GET /api/v2/jobs/8": () =>
+        json({ id: 8, kind: "syllabi.index", status: "succeeded", progress: 100, message: "Saving", department: 3, created_at: "x", finished_at: "y" }),
+    });
+    renderPage();
+    await screen.findByText("done.pdf");
+    // The job has ended and the list was reloaded, still with the old status.
+    await waitFor(() => expect(calls(mock, "GET", LIST).length).toBeGreaterThan(1));
+    expect(calls(mock, "GET", "/api/v2/jobs/8").length).toBeGreaterThan(0);
+    const cells = within(row("done.pdf"));
+    expect(cells.queryByText("failed")).toBeNull();
+    expect(cells.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
   test("an active job shows progress and the list reloads when it finishes", async () => {

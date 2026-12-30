@@ -35,22 +35,27 @@ def execute(job_id, syllabus_id):
             _run(execution, syllabus_id)
         except JobLockLost:
             raise
+        # _fail checks the lock first: after JobLockLost the job writes nothing.
         except JobCancelled:
-            _fail(syllabus_id, CANCELLED)
+            _fail(execution, syllabus_id, CANCELLED)
             raise
         except Exception as exc:
-            _fail(syllabus_id, str(exc)[:500] or type(exc).__name__)
+            _fail(execution, syllabus_id, str(exc)[:500] or type(exc).__name__)
             raise
 
 
-def _fail(syllabus_id, message):
-    _transition(syllabus_id, "fail", status=Syllabus.Status.FAILED, message=message)
+def _fail(execution, syllabus_id, message):
+    _transition(
+        execution, syllabus_id, "fail", status=Syllabus.Status.FAILED, message=message
+    )
 
 
-def _transition(syllabus_id, action, **fields):
+def _transition(execution, syllabus_id, action, **fields):
     """Lock, change, bump and log one job step, so stale edits get a 409."""
     with transaction.atomic():
         row = lock_syllabus(Syllabus.objects.all(), syllabus_id)
+        # A job that lost its lock may have been redelivered: it writes nothing.
+        execution.check_lock()
         before = _snapshot(row)
         for field, value in fields.items():
             setattr(row, field, value)
@@ -68,7 +73,9 @@ def _transition(syllabus_id, action, **fields):
 
 def _run(execution, syllabus_id):
     syllabus = Syllabus.objects.get(pk=syllabus_id)
-    _transition(syllabus_id, "parse", status=Syllabus.Status.PARSING, message="")
+    _transition(
+        execution, syllabus_id, "parse", status=Syllabus.Status.PARSING, message=""
+    )
     execution.progress(5, "Reading the file")
     content = files.open(syllabus.file_key)
     execution.check_cancelled()
@@ -120,6 +127,7 @@ def _store_text(execution, syllabus, extraction):
     course = None
     if code and not Syllabus.objects.values_list("course_id").get(pk=syllabus.pk)[0]:
         with transaction.atomic():
+            execution.check_lock()
             course, created = Course.objects.get_or_create(
                 department_id=syllabus.department_id, code=code
             )
@@ -138,6 +146,7 @@ def _store_text(execution, syllabus, extraction):
         row = lock_syllabus(
             Syllabus.objects.all(), syllabus.pk, *filter(None, [course and course.pk])
         )
+        execution.check_lock()
         before = _snapshot(row)
         row.text = extraction.text
         # A person's edit made while the job ran wins: fill only what is empty.
@@ -176,6 +185,7 @@ def _store_text(execution, syllabus, extraction):
 def _save(execution, syllabus_id, pieces, vectors, message):
     with transaction.atomic():
         syllabus = lock_syllabus(Syllabus.objects.all(), syllabus_id)
+        execution.check_lock()
         before = _snapshot(syllabus)
         Passage.objects.filter(syllabus=syllabus).delete()
         Passage.objects.bulk_create(

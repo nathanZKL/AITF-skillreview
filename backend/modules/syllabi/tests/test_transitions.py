@@ -135,8 +135,8 @@ def test_retry_does_not_reuse_a_job_that_is_still_finishing(
     real = indexing._fail
     replies = []
 
-    def then_a_person_retries(syllabus_id, message):
-        real(syllabus_id, message)
+    def then_a_person_retries(execution, syllabus_id, message):
+        real(execution, syllabus_id, message)
         replies.append(
             desk.send(
                 "post",

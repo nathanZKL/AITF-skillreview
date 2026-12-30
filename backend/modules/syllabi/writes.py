@@ -199,7 +199,12 @@ def update_syllabus(user, syllabus_id, version, changes):
             syllabus.term, syllabus.term_set_by_person = term, True
         if _snapshot(syllabus) == before and not first_term_edit:
             return syllabus
-        if old_course is None and syllabus.status == Syllabus.Status.NEEDS_COURSE:
+        # Only a course is what needs_course waits for; a term alone queues nothing.
+        if (
+            old_course is None
+            and syllabus.course_id is not None
+            and syllabus.status == Syllabus.Status.NEEDS_COURSE
+        ):
             syllabus.status, syllabus.message = Syllabus.Status.UPLOADED, ""
             _queue(syllabus, user)
         syllabus.version += 1
