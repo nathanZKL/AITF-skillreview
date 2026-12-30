@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 from django.db import DatabaseError, connection, transaction
 
-from modules.ai import services
+from modules.ai import local_models, services
 from modules.ai.models import AICall
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -88,6 +88,15 @@ def spans(monkeypatch, tmp_path):
         "huggingface_hub",
         SimpleNamespace(snapshot_download=cached_snapshot),
     )
+
+    def in_process(command, request):
+        # Stands in for the child process: same code, same JSON round trip.
+        try:
+            return local_models.run(command, json.loads(json.dumps(request)))
+        except Exception as error:
+            raise services.AIError(str(error) or type(error).__name__) from error
+
+    monkeypatch.setattr(services, "_run_local_model", in_process)
     # Each test owns its cache; no model can leak between configurations.
     if hasattr(services, "_span_model"):
         services._span_model.cache_clear()

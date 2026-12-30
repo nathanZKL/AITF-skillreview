@@ -23,7 +23,27 @@ dependencies = [
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "pytest-django>=4.11,<5", "ruff>=0.11,<1"]
-spans = ["gliner2[local]==2.2.0"]
+# Local models for the worker image only. torch is listed so it comes from the CPU index;
+# 2.16 drops torch.jit.script, which the text front end of kokoro (curated-transformers) uses.
+spans = ["gliner2[local]==2.2.0", "torch>=2.15,<2.16"]
+video = [
+    "kokoro==0.9.4",
+    "faster-whisper==1.2.1",
+    "pillow>=13,<14",
+    "soundfile>=0.14,<1",
+    "av>=15,<16",
+    "en-core-web-sm",
+    "torch>=2.15,<2.16",
+]
+
+[tool.uv.sources]
+en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.pytest.ini_options]
 addopts = "--import-mode=importlib"

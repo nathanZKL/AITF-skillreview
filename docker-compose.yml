@@ -38,7 +38,9 @@ services:
       - minio_data:/data
 
   api:
-    build: ./backend
+    build:
+      context: ./backend
+      target: api
     environment: &backend_environment
       DATABASE_URL: postgresql://${POSTGRES_USER:-aitf}:${POSTGRES_PASSWORD:-change-me-local-db-password}@db:5432/${POSTGRES_DB:-aitf}
       REDIS_URL: redis://redis:6379/0
@@ -74,12 +76,15 @@ services:
       retries: 30
 
   worker:
-    build: ./backend
+    build:
+      context: ./backend
+      target: worker
     command: ["celery", "-A", "aitf", "worker", "-B", "--schedule", "/tmp/celerybeat-schedule", "--concurrency=3", "--loglevel=info"]
     environment: *backend_environment
     extra_hosts: *ollama_host
     volumes:
       - ./config:/config:ro
+      - models_data:/models
     depends_on:
       db:
         condition: service_healthy
@@ -102,3 +107,4 @@ volumes:
   postgres_data:
   minio_data:
   static_files:
+  models_data:
