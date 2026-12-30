@@ -8,7 +8,8 @@ FETCH = "python manage.py models_fetch"
 KOKORO = (
     "hexgrad/Kokoro-82M",
     "f3ff3571791e39611d31c381e3a41a3af07b4987",
-    ["config.json", "kokoro-v1_0.pth", "voices/af_heart.pt"],
+    # Two clearly different English voices, so a dialogue has two speakers.
+    ["config.json", "kokoro-v1_0.pth", "voices/af_heart.pt", "voices/am_michael.pt"],
 )
 WHISPER = (
     "Systran/faster-whisper-small.en",
@@ -57,6 +58,8 @@ def spans(request):
 
 
 COMMANDS = {"spans": spans}
+# Seconds before the parent kills a child, so a hung model cannot hold the lock.
+TIMEOUTS = {"spans": 30 * 60}
 
 
 def run(command, request):

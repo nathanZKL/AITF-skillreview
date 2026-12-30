@@ -311,10 +311,27 @@ class Span:
 LOCAL_MODEL_LOCK = 7_265_001
 
 
+# Commands that receive allowlisted data run only through their audited function.
+_AUDITED_COMMANDS = {"spans": "extract_spans"}
+
+
 def run_local_model(command: str, input) -> object:
     """Run a local model command in a child process, one at a time."""
+    if command in _AUDITED_COMMANDS:
+        raise AIError(f"run {command} through {_AUDITED_COMMANDS[command]}")
+    return _run_local_model(command, input)
+
+
+def _run_local_model(command, input):
     from django.db import DatabaseError, connection
 
+    from . import local_models
+
+    if not connection.get_autocommit() or connection.in_atomic_block:
+        raise AIError("local models require autocommit outside a transaction")
+    if command not in local_models.TIMEOUTS:
+        raise AIError("unknown local model command")
+    timeout = local_models.TIMEOUTS[command]
     try:
         request = json.dumps(input, ensure_ascii=False, allow_nan=False)
         with connection.cursor() as cursor:
@@ -331,9 +348,14 @@ def run_local_model(command: str, input) -> object:
                         "HF_HUB_OFFLINE": "1",
                         "TRANSFORMERS_OFFLINE": "1",
                     },
+                    timeout=timeout,
                 )
             finally:
                 cursor.execute("SELECT pg_advisory_unlock(%s)", [LOCAL_MODEL_LOCK])
+    except subprocess.TimeoutExpired:
+        raise AIError(
+            f"local model {command} was stopped after its {timeout} s limit"
+        ) from None
     except (DatabaseError, OSError, ValueError, TypeError) as error:
         raise AIError(f"cannot run local model {command}: {error}") from error
     if done.returncode != 0:
@@ -373,7 +395,7 @@ def extract_spans(
             }
             calls.append(_begin(entry, "", purpose, {"text": ""}, payload))
         output = (
-            run_local_model(
+            _run_local_model(
                 "spans",
                 {
                     "model": entry["model"],

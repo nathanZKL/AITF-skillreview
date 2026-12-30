@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from django.core.management import CommandError, call_command
-from django.db import DatabaseError, connection
+from django.db import DatabaseError, connection, transaction
 
 from modules.ai import services
 from modules.ai.models import AICall
@@ -22,7 +22,7 @@ SPANS_REVISION = "f9634218e53580c56edf0de97ca1a7d3f1c2354e"
 KOKORO = (
     "hexgrad/Kokoro-82M",
     "f3ff3571791e39611d31c381e3a41a3af07b4987",
-    ["config.json", "kokoro-v1_0.pth", "voices/af_heart.pt"],
+    ["config.json", "kokoro-v1_0.pth", "voices/af_heart.pt", "voices/am_michael.pt"],
 )
 WHISPER = (
     "Systran/faster-whisper-small.en",
@@ -138,7 +138,7 @@ def test_model_run_waits_while_another_connection_holds_the_lock(monkeypatch):
 
     def run():
         try:
-            results.append(services.run_local_model("spans", {}))
+            results.append(services._run_local_model("spans", {}))
             done.set()
             proceed.wait(10)  # keep this session open: only an unlock frees the lock
         finally:
@@ -168,7 +168,7 @@ def test_model_run_waits_while_another_connection_holds_the_lock(monkeypatch):
 def test_child_failure_without_stderr_names_the_command(monkeypatch):
     monkeypatch.setattr(services.subprocess, "run", lambda *a, **k: completed(1))
     with pytest.raises(services.AIError, match="spans"):
-        services.run_local_model("spans", {})
+        services._run_local_model("spans", {})
 
 
 def test_child_failure_reports_last_stderr_line(monkeypatch):
@@ -176,7 +176,7 @@ def test_child_failure_reports_last_stderr_line(monkeypatch):
         services.subprocess, "run", lambda *a, **k: completed(1, "noise\nboom\n\n")
     )
     with pytest.raises(services.AIError, match="^boom$"):
-        services.run_local_model("spans", {})
+        services._run_local_model("spans", {})
 
 
 def test_unknown_command_is_refused_by_the_child():
@@ -194,7 +194,7 @@ def test_failed_run_finalizes_every_batch_row(config, monkeypatch, reply):
             raise services.AIError("synthetic child failure")
         return reply
 
-    monkeypatch.setattr(services, "run_local_model", run_local_model)
+    monkeypatch.setattr(services, "_run_local_model", run_local_model)
     with pytest.raises(services.AIError):
         services.extract_spans([str(i) for i in range(70)], ["tool"])
     assert pending_at_start == [2]
@@ -207,7 +207,7 @@ def test_lock_failure_is_an_ai_error(monkeypatch):
 
     monkeypatch.setattr(connection, "cursor", broken_cursor)
     with pytest.raises(services.AIError, match="lock failure"):
-        services.run_local_model("spans", {})
+        services._run_local_model("spans", {})
 
 
 def test_child_start_failure_finalizes_every_batch_row(config, monkeypatch):
@@ -223,7 +223,7 @@ def test_child_start_failure_finalizes_every_batch_row(config, monkeypatch):
 def test_one_bad_batch_keeps_the_other_batch_response(config, monkeypatch):
     good = [{"entities": {"tool": []}} for _ in range(6)]
     monkeypatch.setattr(
-        services, "run_local_model", lambda command, request: [[], good]
+        services, "_run_local_model", lambda command, request: [[], good]
     )
     with pytest.raises(services.AIError, match="invalid span batch"):
         services.extract_spans([str(i) for i in range(70)], ["tool"])
@@ -247,7 +247,7 @@ def test_audit_failure_on_second_batch_finalizes_first_and_skips_child(
         pytest.fail("child must not start")
 
     monkeypatch.setattr(AICall.objects, "create", flaky_create)
-    monkeypatch.setattr(services, "run_local_model", run_local_model)
+    monkeypatch.setattr(services, "_run_local_model", run_local_model)
     with pytest.raises(services.AIError, match="audit"):
         services.extract_spans([str(i) for i in range(70)], ["tool"])
     assert list(AICall.objects.values_list("status", flat=True)) == ["error"]
@@ -297,6 +297,10 @@ def test_models_fetch_downloads_the_three_pinned_snapshots_and_repeats(
         ]
     ]
     assert hub.calls == expected * 2
+    # Two clearly different English voices, so a dialogue works offline.
+    assert {"voices/af_heart.pt", "voices/am_michael.pt"} <= set(
+        hub.calls[1]["allow_patterns"]
+    )
     assert f"{KOKORO[0]} {KOKORO[1]}: /cache/{KOKORO[0]}" in out.getvalue()
 
 
@@ -330,3 +334,92 @@ def test_snapshot_looks_up_only_the_fetched_files(monkeypatch):
             "allow_patterns": local_models.KOKORO[2],
         }
     ]
+
+
+def no_child(*args, **kwargs):
+    pytest.fail("the child must not start")
+
+
+def lock_is_free():
+    other = connection.copy()
+    try:
+        with other.cursor() as cursor:
+            cursor.execute(
+                "SELECT pg_try_advisory_lock(%s)", [services.LOCAL_MODEL_LOCK]
+            )
+            return cursor.fetchone()[0]
+    finally:
+        other.close()
+
+
+def test_direct_spans_call_cannot_bypass_the_audited_path(config, monkeypatch):
+    monkeypatch.setattr(services.subprocess, "run", no_child)
+    request = {
+        "model": SPANS_MODEL,
+        "revision": SPANS_REVISION,
+        "labels": ["tool"],
+        "batches": [["PyTorch"]],
+    }
+    with pytest.raises(services.AIError, match="extract_spans"):
+        services.run_local_model("spans", request)
+    assert not AICall.objects.exists()
+
+
+@pytest.mark.parametrize("command", ["spans", "nothing"])
+def test_local_model_refused_inside_a_transaction(monkeypatch, command):
+    monkeypatch.setattr(services.subprocess, "run", no_child)
+    with transaction.atomic(), pytest.raises(services.AIError, match="autocommit"):
+        services._run_local_model(command, {})
+    transaction.set_autocommit(False)
+    try:
+        with pytest.raises(services.AIError, match="autocommit"):
+            services._run_local_model(command, {})
+    finally:
+        transaction.set_autocommit(True)
+    assert lock_is_free()
+
+
+def test_every_command_has_a_time_limit():
+    from modules.ai import local_models
+
+    assert set(local_models.TIMEOUTS) == set(local_models.COMMANDS)
+    assert all(
+        type(limit) is int and limit > 0 for limit in local_models.TIMEOUTS.values()
+    )
+
+
+def test_hung_child_is_killed_and_releases_the_lock(monkeypatch, tmp_path):
+    from modules.ai import local_models
+
+    use_fake_packages(monkeypatch, tmp_path, CACHED)
+    (tmp_path / "gliner2" / "__init__.py").write_text(
+        "import time\n\nclass GLiNER2:\n    @classmethod\n"
+        "    def from_pretrained(cls, *args, **kwargs):\n        time.sleep(60)\n"
+    )
+    monkeypatch.setitem(local_models.TIMEOUTS, "spans", 2)
+    request = {
+        "model": SPANS_MODEL,
+        "revision": SPANS_REVISION,
+        "labels": ["tool"],
+        "batches": [["x"]],
+    }
+    with pytest.raises(services.AIError, match=r"spans.*\b2 s"):
+        services._run_local_model("spans", request)
+    assert lock_is_free()
+
+
+def test_timeout_finalizes_every_batch_row(config, monkeypatch):
+    from modules.ai import local_models
+
+    seen = []
+
+    def hang(args, **kwargs):
+        seen.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    monkeypatch.setattr(services.subprocess, "run", hang)
+    with pytest.raises(services.AIError, match="spans"):
+        services.extract_spans([str(i) for i in range(70)], ["tool"])
+    assert seen == [local_models.TIMEOUTS["spans"]]
+    assert list(AICall.objects.values_list("status", flat=True)) == ["error"] * 2
+    assert lock_is_free()

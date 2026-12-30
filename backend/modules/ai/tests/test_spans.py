@@ -96,7 +96,7 @@ def spans(monkeypatch, tmp_path):
         except Exception as error:
             raise services.AIError(str(error) or type(error).__name__) from error
 
-    monkeypatch.setattr(services, "run_local_model", in_process)
+    monkeypatch.setattr(services, "_run_local_model", in_process)
     # Each test owns its cache; no model can leak between configurations.
     if hasattr(services, "_span_model"):
         services._span_model.cache_clear()
