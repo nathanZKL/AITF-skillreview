@@ -46,9 +46,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   if (failed) {
     return (
-      <main>
-        <p role="alert">The service is unavailable right now.</p>
-        <button type="button" onClick={retry}>Try again</button>
+      <main className="auth-page">
+        <div className="auth-panel">
+          <p role="alert">The service is unavailable right now.</p>
+          <button type="button" onClick={retry}>Try again</button>
+        </div>
       </main>
     );
   }

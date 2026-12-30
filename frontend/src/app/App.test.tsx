@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { describe, expect, test, vi } from "vitest";
@@ -177,7 +177,7 @@ describe("App routing and sign-in", () => {
 
     renderAt("/");
 
-    const link = await screen.findByRole("link", { name: "Skills" });
+    const link = within(await screen.findByRole("main")).getByRole("link", { name: "Skills" });
     expect(link.getAttribute("href")).toBe("/skills");
   });
 

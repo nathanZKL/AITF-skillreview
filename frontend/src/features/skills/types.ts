@@ -1,4 +1,7 @@
-export type Page<T> = { count: number; next: string | null; previous: string | null; results: T[] };
+import type { Paged } from "../../api/client";
+
+export type { Job, JobStatus } from "../../api/client";
+export type Page<T> = Paged<T>;
 export type RunStatus = "running" | "succeeded" | "failed" | "cancelled";
 export type SourceResult = { status: "ok"; postings: number } | { status: "failed"; error: string };
 export type Sources = { greenhouse?: string[]; lever?: string[]; hn?: boolean };
@@ -41,15 +44,4 @@ export type Skill = {
   status: "candidate" | "active" | "watch" | "retired";
   version: number;
   score: Score | null;
-};
-export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
-export type Job = {
-  id: number;
-  kind: string;
-  status: JobStatus;
-  progress: number;
-  message: string;
-  department: number;
-  created_at: string;
-  finished_at: string | null;
 };

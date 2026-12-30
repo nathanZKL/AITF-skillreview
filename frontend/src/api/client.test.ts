@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "vitest";
-import { ApiError, VersionConflictError, apiGet, apiPatch, apiPost } from "./client";
+import { ApiError, VersionConflictError, apiDelete, apiGet, apiPatch, apiPost, apiUpload } from "./client";
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -148,5 +148,52 @@ describe("responses", () => {
     expect(conflict.status).toBe(409);
     expect(conflict.code).toBe("version_conflict");
     expect(conflict.current).toEqual(current);
+  });
+});
+
+describe("apiUpload and apiDelete", () => {
+  test("apiUpload posts the FormData unchanged with CSRF and no Content-Type", async () => {
+    document.cookie = "csrftoken=uptok; path=/";
+    const mock = stubFetch(() => json({ id: 1 }));
+    const form = new FormData();
+    form.append("file", new Blob(["x"]), "a.pdf");
+
+    const result = await apiUpload("/syllabi", form);
+
+    expect(result).toEqual({ id: 1 });
+    const [url, init] = callAt(mock, 0);
+    expect(url).toBe("/api/v2/syllabi");
+    expect(init?.method).toBe("POST");
+    expect(init?.credentials).toBe("same-origin");
+    expect(init?.body).toBe(form);
+    expect(headerOf(init, "X-CSRFToken")).toBe("uptok");
+    expect(headerOf(init, "Content-Type")).toBeNull();
+  });
+
+  test("apiDelete with a body sends DELETE, CSRF, JSON body and Content-Type", async () => {
+    document.cookie = "csrftoken=deltok; path=/";
+    const mock = stubFetch(() => json({ ok: true }));
+
+    await apiDelete("/syllabi/1", { version: 2 });
+
+    const [url, init] = callAt(mock, 0);
+    expect(url).toBe("/api/v2/syllabi/1");
+    expect(init?.method).toBe("DELETE");
+    expect(headerOf(init, "X-CSRFToken")).toBe("deltok");
+    expect(headerOf(init, "Content-Type")).toBe("application/json");
+    expect(JSON.parse(String(init?.body))).toEqual({ version: 2 });
+  });
+
+  test("apiDelete without a body sends no body and no Content-Type", async () => {
+    document.cookie = "csrftoken=deltok; path=/";
+    const mock = stubFetch(() => new Response(null, { status: 204 }));
+
+    await expect(apiDelete("/syllabi/1")).resolves.toBeUndefined();
+
+    const [, init] = callAt(mock, 0);
+    expect(init?.method).toBe("DELETE");
+    expect(headerOf(init, "X-CSRFToken")).toBe("deltok");
+    expect(init?.body ?? null).toBeNull();
+    expect(headerOf(init, "Content-Type")).toBeNull();
   });
 });

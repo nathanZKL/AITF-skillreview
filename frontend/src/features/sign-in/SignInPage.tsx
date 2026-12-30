@@ -2,6 +2,7 @@ import { useState, type SubmitEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { ApiError } from "../../api/client";
 import { useAuth } from "../../app/auth";
+import { Field } from "../../components/Field";
 
 export function SignInPage() {
   const { signIn } = useAuth();
@@ -25,29 +26,34 @@ export function SignInPage() {
   };
 
   return (
-    <main>
-      <h1>Sign in</h1>
-      <form onSubmit={onSubmit}>
-        <label htmlFor="username">Username</label>
-        <input
-          id="username"
-          autoComplete="username"
-          required
-          value={username}
-          onChange={(e) => setUsername(e.target.value)}
-        />
-        <label htmlFor="password">Password</label>
-        <input
-          id="password"
-          type="password"
-          autoComplete="current-password"
-          required
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-        />
-        {error && <p role="alert">{error}</p>}
-        <button type="submit" disabled={submitting}>Sign in</button>
-      </form>
+    <main className="auth-page">
+      <div className="auth-panel">
+        <p className="auth-brand">AITF Skill Review</p>
+        <h1>Sign in</h1>
+        <form onSubmit={onSubmit} className="stack">
+          <Field label="Username">
+            <input
+              autoComplete="username"
+              required
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+            />
+          </Field>
+          <Field label="Password">
+            <input
+              type="password"
+              autoComplete="current-password"
+              required
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+            />
+          </Field>
+          {error && <p role="alert">{error}</p>}
+          <button type="submit" className="button-primary" disabled={submitting}>
+            Sign in
+          </button>
+        </form>
+      </div>
     </main>
   );
 }
