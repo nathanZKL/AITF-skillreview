@@ -173,7 +173,10 @@ def test_a_build_records_running_then_ready(queued):
     run(export, job)
     assert export.status == "ready"
     [running, ready] = history(export)
-    assert running[1:] == ({"status": "queued"}, {"status": "running"})
+    assert running[1:] == (
+        {"status": "queued", "version": 1},
+        {"status": "running", "version": 2},
+    )
     assert ready[1]["status"] == "running"
     assert ready[2]["status"] == "ready"
     assert ready[2]["file_key"] == export.file_key
@@ -214,3 +217,116 @@ def test_each_change_is_written_with_its_export_update(queued, fake, monkeypatch
     monkeypatch.setattr(status, "record_change", broken)
     run(export, job, fails=True)
     assert export.status == "queued"
+
+
+# Overlapping deliveries and finished exports on entry
+
+
+def download(client_for, access, export):
+    response = client_for(access[2]).get(f"/api/v2/exports/{export.pk}/file")
+    return b"".join(response.streaming_content).decode("utf-8-sig")
+
+
+def test_a_late_upload_from_a_lost_delivery_never_replaces_the_winning_file(
+    queued, fake, monkeypatch, client_for, access
+):
+    from modules.exports import tasks
+
+    export, job = queued()
+    runs = iter([1, 2])
+
+    def provider_hook():
+        fake.meta = {"run_id": next(runs), "settings_version": 1}
+
+    fake.hook = provider_hook
+    real_put = tasks.files.put
+    calls = []
+
+    def put(key, content, content_type):
+        calls.append(key)
+        if len(calls) == 1:
+            # The first delivery stalls in storage while a redelivery finishes.
+            current_app.tasks["exports.build"].run(job.pk, export.pk)
+        return real_put(key, content, content_type)
+
+    monkeypatch.setattr(tasks.files, "put", put)
+    run(export, job, fails=True)
+    assert len(set(calls)) == 2
+    assert (export.status, job.status) == ("ready", "succeeded")
+    assert export.meta["run_id"] == 2
+    assert export.file_key == calls[1]
+    assert "Run,2" in download(client_for, access, export)
+    assert statuses(export) == ["running", "ready"]
+
+
+@pytest.mark.parametrize(
+    ("finished", "job_ends"), [("failed", "failed"), ("cancelled", "cancelled")]
+)
+def test_a_redelivery_of_a_finished_export_propagates_its_ending(
+    queued, fake, finished, job_ends
+):
+    export, job = queued()
+    # The worker died after the export's ending committed but before the job's.
+    models.Export.objects.filter(pk=export.pk).update(
+        status=finished, message="provider broke"
+    )
+    Job.objects.filter(pk=job.pk).update(status="running")
+    # job_context ends a cancelled job quietly and re-raises a failure.
+    run(export, job, fails=finished == "failed")
+    assert (export.status, job.status) == (finished, job_ends)
+    assert fake.calls == []
+    assert export.file_key == ""
+    assert statuses(export) == []
+
+
+def test_a_redelivery_of_a_ready_export_succeeds_without_building(queued, fake):
+    export, job = queued()
+    models.Export.objects.filter(pk=export.pk).update(
+        status="ready", file_key="exports/kept.csv"
+    )
+    run(export, job)
+    assert (export.status, export.file_key, job.status) == (
+        "ready",
+        "exports/kept.csv",
+        "succeeded",
+    )
+    assert fake.calls == []
+
+
+def test_the_job_is_never_completed_unless_the_export_became_ready(
+    queued, fake, monkeypatch
+):
+    from modules.exports import status
+
+    export, job = queued()
+    real = status.transition
+
+    def refuse_ready(export_id, to, *args, **kwargs):
+        if to == "ready":
+            return False
+        return real(export_id, to, *args, **kwargs)
+
+    monkeypatch.setattr(status, "transition", refuse_ready)
+    run(export, job, fails=True)
+    assert job.status == "failed"
+
+
+# Versions
+
+
+def test_every_transition_bumps_the_version_and_logs_it(queued, client_for, access):
+    export, job = queued()
+    assert export.version == 1
+    run(export, job)
+    assert export.version == 3
+    versions = [(b.get("version"), a.get("version")) for _, b, a in history(export)]
+    assert versions == [(1, 2), (2, 3)]
+    detail = client_for(access[2]).get(f"/api/v2/exports/{export.pk}").json()
+    assert detail["version"] == 3
+
+
+def test_a_reconciled_ending_bumps_the_version(queued, client_for, access):
+    export, job = queued()
+    Job.objects.filter(pk=job.pk).update(status="failed")
+    detail = client_for(access[2]).get(f"/api/v2/exports/{export.pk}").json()
+    assert (detail["status"], detail["version"]) == ("failed", 2)

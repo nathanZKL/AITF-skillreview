@@ -25,6 +25,7 @@ SHAPE = {
     "meta",
     "created_at",
     "finished_at",
+    "version",
 }
 ENVELOPE = {"count", "next", "previous", "results"}
 HOSTILE = '../../evil"\r\nX: y.exe'
@@ -328,3 +329,33 @@ def test_post_with_params_jsonb_cannot_store_is_invalid_params(
     assert response.status_code == 400
     assert error_code(response) == "invalid_params"
     assert not models.Export.objects.exists()
+
+
+@pytest.mark.parametrize("depth", [11, 600, 200_000])
+def test_post_with_deeply_nested_params_is_invalid_params(
+    access, fake, published, body, client_for, error_code, depth
+):
+    nested = "[" * depth + "]" * depth
+    raw = json.dumps({**body, "params": {}})[:-3] + '{"a": ' + nested + "}}"
+    response = client_for(access[2]).post(
+        "/api/v2/exports", raw, content_type="application/json"
+    )
+    assert response.status_code == 400
+    assert error_code(response) == "invalid_params"
+    assert not models.Export.objects.exists()
+
+
+def test_post_with_params_nested_ten_deep_is_accepted(
+    access, fake, published, body, client_for
+):
+    params = {"a": [[[[[[[[["x"]]]]]]]]]}
+    assert post(client_for, access[2], **{**body, "params": params}).status_code == 202
+
+
+def test_a_created_export_starts_at_version_one(
+    access, fake, published, body, client_for
+):
+    data = post(client_for, access[2], **body).json()
+    assert data["version"] == 1
+    event = ChangeEvent.objects.get(item_type="export", action="create")
+    assert event.after["version"] == 1

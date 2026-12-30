@@ -53,7 +53,9 @@ def test_a_build_job_makes_the_export_ready_and_stores_the_file(build, access):
     assert export.status == "ready"
     assert export.message == ""
     assert export.finished_at is not None
-    assert export.file_key == f"exports/{cs.pk}/{export.pk}.csv"
+    assert re.fullmatch(
+        rf"exports/{cs.pk}/{export.pk}/[0-9a-f]{{32}}\.csv", export.file_key
+    )
     assert stored_keys() == [export.file_key]
     assert StoredFile.objects.get().content_type == "text/csv; charset=utf-8"
     assert job.status == "succeeded"
@@ -124,7 +126,7 @@ def test_the_whole_flow_through_the_api_ends_with_a_downloadable_file(
     download = client_for(faculty).get(f"/api/v2/exports/{data['id']}/file")
     assert download.status_code == 200
     assert download["Content-Type"] == "text/markdown; charset=utf-8"
-    stored = files.open(f"exports/{cs.pk}/{data['id']}.md")
+    stored = files.open(models.Export.objects.get(pk=data["id"]).file_key)
     assert b"".join(download.streaming_content) == stored
     assert stored.startswith(b"# Fake report")
 

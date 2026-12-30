@@ -25,12 +25,13 @@ def transition(export_id, status, message="", **fields):
         if before not in ACTIVE or before == status:
             return False
         export.status, export.message = status, message
+        export.version += 1
         if status in FINAL:
             export.finished_at = timezone.now()
         for name, value in fields.items():
             setattr(export, name, value)
         export.save()
-        after = {"status": status}
+        after = {"status": status, "version": export.version}
         if message:
             after["message"] = message
         if "file_key" in fields:
@@ -41,7 +42,7 @@ def transition(export_id, status, message="", **fields):
             str(export.pk),
             export.department_id,
             status,
-            {"status": before},
+            {"status": before, "version": export.version - 1},
             after,
         )
     return True

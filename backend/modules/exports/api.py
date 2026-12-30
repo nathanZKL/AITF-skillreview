@@ -24,6 +24,8 @@ from .renderers import CONTENT_TYPES
 from .serializers import ExportSerializer
 
 MAX_PARAMS_CHARS = 4096
+# params itself is level 1.
+MAX_PARAMS_NESTING = 10
 logger = logging.getLogger(__name__)
 
 
@@ -39,16 +41,21 @@ class QueueUnavailable(APIException):
     default_detail = "The export could not be queued; try again."
 
 
-def _storable(value):
+def _storable(value, level=1):
     # PostgreSQL jsonb rejects NUL, lone surrogates and non-finite numbers.
+    if isinstance(value, (dict, list)) and level > MAX_PARAMS_NESTING:
+        return False
     if isinstance(value, str):
         return "\x00" not in value and not any(
             "\ud800" <= char <= "\udfff" for char in value
         )
     if isinstance(value, dict):
-        return all(_storable(k) and _storable(v) for k, v in value.items())
+        return all(
+            _storable(k, level + 1) and _storable(v, level + 1)
+            for k, v in value.items()
+        )
     if isinstance(value, list):
-        return all(_storable(item) for item in value)
+        return all(_storable(item, level + 1) for item in value)
     if isinstance(value, float):
         return math.isfinite(value)
     return value is None or isinstance(value, (bool, int))
@@ -82,7 +89,12 @@ class ExportViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericVie
         return self.get_paginated_response(self.get_serializer(page, many=True).data)
 
     def create(self, request):
-        data = request.data if isinstance(request.data, dict) else {}
+        try:
+            data = request.data
+        except RecursionError:
+            # Python's JSON parser gives up on very deep nesting.
+            raise _invalid("invalid_params", "params are nested too deeply.") from None
+        data = data if isinstance(data, dict) else {}
         department = department_param(data.get("department"), request.user)
         kind, fmt = data.get("kind"), data.get("format")
         found = services.registered(kind) if isinstance(kind, str) else None
@@ -128,7 +140,7 @@ class ExportViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericVie
             department,
             "create",
             {},
-            {"kind": kind, "format": fmt},
+            {"kind": kind, "format": fmt, "version": export.version},
         )
         return export
 

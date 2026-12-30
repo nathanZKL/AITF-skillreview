@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from celery import shared_task
 from django.db import transaction
@@ -47,10 +48,16 @@ def _build(execution, export):
         export.format, document.title, meta, document.blocks
     )
     execution.check_cancelled()
-    key = f"exports/{export.department_id}/{export.pk}.{export.format}"
+    # Each delivery writes its own key, so a late upload never replaces the winner.
+    # shortcut: a losing delivery's file stays unreferenced; add a sweep if it matters.
+    key = f"exports/{export.department_id}/{export.pk}/{uuid4().hex}.{export.format}"
     files.put(key, content, content_type)
     with transaction.atomic():
-        status.transition(export.pk, Export.Status.READY, file_key=key, meta=meta)
+        execution.check_lock()
+        if not status.transition(
+            export.pk, Export.Status.READY, file_key=key, meta=meta
+        ):
+            raise RuntimeError("The export is no longer active; this delivery stops.")
         execution.complete()
 
 
@@ -63,8 +70,14 @@ def build(job_id, export_id):
                 status.transition(export_id, Export.Status.CANCELLED, "Cancelled")
             return
         export = Export.objects.get(pk=export_id)
+        # A redelivery after a crash finds the export's ending and passes it on.
         if export.status == Export.Status.READY:
             return
+        if export.status == Export.Status.CANCELLED:
+            raise JobCancelled
+        if export.status == Export.Status.FAILED:
+            raise RuntimeError(export.message or "The export failed.")
+        execution.check_lock()
         status.transition(export.pk, Export.Status.RUNNING)
         try:
             _build(execution, export)

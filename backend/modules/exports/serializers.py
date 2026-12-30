@@ -22,6 +22,7 @@ class ExportSerializer(serializers.ModelSerializer):
             "meta",
             "created_at",
             "finished_at",
+            "version",
         )
         read_only_fields = fields
 
