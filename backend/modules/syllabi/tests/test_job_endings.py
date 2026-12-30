@@ -152,3 +152,67 @@ def test_an_item_whose_job_ended_unfinished_is_shown_as_failed(
         )
         assert retried.status_code == 200, retried.content
         assert retried.json()["status"] == "uploaded"
+
+
+@pytest.fixture
+def ends_while_read(monkeypatch):
+    """Make the job end, with its last write, right after the API fetched the row."""
+    from modules.syllabi import serializers
+
+    real = serializers.jobs.job_status
+
+    def arrange(job_status, **row):
+        done = []
+
+        def job_status_after_the_job_ended(job_id):
+            if not done:
+                done.append(job_id)
+                Syllabus.objects.filter(job_id=job_id).update(**row)
+                job_model().objects.filter(pk=job_id).update(status=job_status)
+            return real(job_id)
+
+        monkeypatch.setattr(
+            serializers.jobs, "job_status", job_status_after_the_job_ended
+        )
+
+    return arrange
+
+
+@pytest.mark.parametrize("read", ["detail", "list"])
+def test_a_failure_recorded_while_reading_is_shown_with_its_version(
+    desk, ends_while_read, read
+):
+    syllabus_id = upload(desk, "scanned")
+    Syllabus.objects.filter(pk=syllabus_id).update(status="parsing")
+    ends_while_read(
+        "failed", status="failed", message="This PDF has no text layer.", version=3
+    )
+    if read == "detail":
+        item = desk.get(f"/api/v2/syllabi/{syllabus_id}").json()
+    else:
+        item = desk.get("/api/v2/syllabi", department=desk.cs.pk).json()["results"][0]
+    assert (item["status"], item["message"], item["version"]) == (
+        "failed",
+        "This PDF has no text layer.",
+        3,
+    )
+
+
+def test_a_job_that_finished_while_reading_shows_its_result(desk, ends_while_read):
+    syllabus_id = upload(desk, "done")
+    Syllabus.objects.filter(pk=syllabus_id).update(status="parsing")
+    ends_while_read("succeeded", status="indexed", text="Week 1", version=4)
+    item = desk.get(f"/api/v2/syllabi/{syllabus_id}").json()
+    assert (item["status"], item["text"], item["version"]) == ("indexed", "Week 1", 4)
+
+
+def test_a_newer_job_started_while_reading_is_not_shown_as_failed(
+    desk, ends_while_read
+):
+    syllabus_id = upload(desk, "again")
+    old_job = reload(syllabus_id).job_id
+    newer = job_model().objects.create(kind="syllabi.index", department=desk.cs)
+    ends_while_read("failed", status="uploaded", job_id=newer.pk, version=6)
+    item = desk.get(f"/api/v2/syllabi/{syllabus_id}").json()
+    assert item["job"] != old_job
+    assert (item["status"], item["version"]) == ("uploaded", 6)

@@ -44,6 +44,18 @@ function rejection(f: File): string | null {
 
 type FileStatus = { name: string; text: string };
 
+/** False once the component is gone, so a late reply changes nothing on screen. */
+function useMounted() {
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  return mounted;
+}
+
 function UploadPanel({
   departmentId,
   onDone,
@@ -55,6 +67,7 @@ function UploadPanel({
   const [statuses, setStatuses] = useState<FileStatus[]>([]);
   const [busy, setBusy] = useState(false);
   const [inputKey, setInputKey] = useState(0);
+  const mounted = useMounted();
 
   const upload = async () => {
     const batch = files;
@@ -63,6 +76,8 @@ function UploadPanel({
     setBusy(true);
     setStatuses(batch.map((f) => ({ name: f.name, text: rejection(f) ?? "waiting" })));
     for (const [i, f] of batch.entries()) {
+      // Leaving the page or its department ends the batch.
+      if (!mounted.current) return;
       if (rejection(f)) continue;
       set(i, "uploading");
       const form = new FormData();
@@ -75,6 +90,7 @@ function UploadPanel({
         set(i, message(e, "Upload failed."));
       }
     }
+    if (!mounted.current) return;
     setBusy(false);
     setFiles([]);
     setInputKey((n) => n + 1);
@@ -141,6 +157,8 @@ function EditDialog({
   const [saving, setSaving] = useState(false);
   // Bumped on Reload, so a course another person created is listed too.
   const [coursesLoad, setCoursesLoad] = useState(0);
+  // Closing the dialog or opening another one ends this edit; its replies are dropped.
+  const mounted = useMounted();
 
   useEffect(() => {
     let active = true;
@@ -164,6 +182,7 @@ function EditDialog({
       let courseId = courseChanged ? Number(choice) : undefined;
       if (choice === "new") {
         const created = await apiPost<Course>("/courses", { department: departmentId, code, title });
+        if (!mounted.current) return;
         // Selected from here on, so a retry after a failed PATCH does not create it twice.
         setCourses((cur) => [...(cur ?? []), created]);
         setChoice(String(created.id));
@@ -174,7 +193,7 @@ function EditDialog({
         ...(courseId !== undefined && { course: courseId }),
         ...(term !== base.term && { term }),
       });
-      onSaved();
+      if (mounted.current) onSaved();
     } catch (e) {
       if (e instanceof VersionConflictError) {
         setConflict((e.current as Syllabus | undefined) ?? base);
@@ -234,20 +253,26 @@ function EditDialog({
   );
 }
 
+/** Shows the row as the list has it now, and loads it again when its version changes. */
 function ViewDialog({ syllabus, onClose }: { syllabus: Syllabus; onClose: () => void }) {
   const [detail, setDetail] = useState<SyllabusDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
+    // What was shown stays until the new version arrives, or with the error if it does not.
     apiGet<SyllabusDetail>(`/syllabi/${syllabus.id}`).then(
-      (d) => active && setDetail(d),
+      (d) => {
+        if (!active) return;
+        setDetail(d);
+        setError(null);
+      },
       (e: unknown) => active && setError(message(e, "Could not load the syllabus.")),
     );
     return () => {
       active = false;
     };
-  }, [syllabus.id]);
+  }, [syllabus.id, syllabus.version]);
 
   return (
     <Dialog open title={syllabus.filename} onClose={onClose}>
@@ -355,7 +380,16 @@ function SyllabusRow({
 
 export function SyllabiPage() {
   const { departmentId } = useDepartment();
-  const list = usePaged<Syllabus>(departmentId === undefined ? null : `/syllabi?department=${departmentId}`);
+  return (
+    <Page title="Syllabi" description="Course syllabi and the skills they teach." actions={<DepartmentSelect />}>
+      {/* Keyed, so a department change drops every dialog, draft, notice and pending reply. */}
+      {departmentId !== undefined && <DepartmentSyllabi key={departmentId} departmentId={departmentId} />}
+    </Page>
+  );
+}
+
+function DepartmentSyllabi({ departmentId }: { departmentId: number }) {
+  const list = usePaged<Syllabus>(`/syllabi?department=${departmentId}`);
   const [editing, setEditing] = useState<Syllabus | null>(null);
   const [viewing, setViewing] = useState<Syllabus | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -378,11 +412,10 @@ export function SyllabiPage() {
   };
 
   const results = list.data?.results ?? [];
+  const viewed = viewing && (results.find((r) => r.id === viewing.id) ?? viewing);
   return (
-    <Page title="Syllabi" description="Course syllabi and the skills they teach." actions={<DepartmentSelect />}>
-      {departmentId !== undefined && (
-        <UploadPanel departmentId={departmentId} onDone={reload} />
-      )}
+    <>
+      <UploadPanel departmentId={departmentId} onDone={reload} />
       {notice && <p role="status">{notice}</p>}
       {error && <p role="alert">{error}</p>}
       {list.error && <p role="alert">{list.error}</p>}
@@ -425,7 +458,7 @@ export function SyllabiPage() {
           </button>
         </p>
       )}
-      {editing && departmentId !== undefined && (
+      {editing && (
         <EditDialog
           key={editing.id}
           syllabus={editing}
@@ -439,7 +472,7 @@ export function SyllabiPage() {
           onReload={reload}
         />
       )}
-      {viewing && <ViewDialog key={viewing.id} syllabus={viewing} onClose={() => setViewing(null)} />}
-    </Page>
+      {viewed && <ViewDialog key={viewed.id} syllabus={viewed} onClose={() => setViewing(null)} />}
+    </>
   );
 }

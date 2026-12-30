@@ -13,8 +13,17 @@ def _shown_status(syllabus):
     """A row still waiting on a job that ended without finishing it shows as failed."""
     if syllabus.status not in ("uploaded", "parsing"):
         return syllabus.status, syllabus.message
-    ended = jobs.job_status(syllabus.job_id) if syllabus.job_id else None
-    if ended in UNFINISHED:
+    job_id = syllabus.job_id
+    ended = jobs.job_status(job_id) if job_id else None
+    if ended in ("queued", "running"):
+        return syllabus.status, syllabus.message
+    # The job may have written its ending after this row was fetched: read it again,
+    # so the status, message, text and version all come from the same moment.
+    syllabus.refresh_from_db()
+    vars(syllabus).pop("passage_count", None)
+    if syllabus.job_id != job_id:
+        return _shown_status(syllabus)
+    if syllabus.status in ("uploaded", "parsing") and ended in UNFINISHED:
         return "failed", UNFINISHED[ended]
     return syllabus.status, syllabus.message
 

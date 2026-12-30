@@ -339,3 +339,255 @@ describe("progress", () => {
     expect(await screen.findByText("indexed")).toBeTruthy();
   });
 });
+
+function deferred() {
+  let resolve!: (r: Response) => void;
+  const promise = new Promise<Response>((r) => (resolve = r));
+  return { promise, resolve };
+}
+const ME = { id: 4, code: "ME", name: "Mechanical Engineering" };
+const TWO = { ...USER, departments: [CS, ME] };
+const ME_LIST = "/api/v2/syllabi?department=4";
+const switchTo = async (user: ReturnType<typeof userEvent.setup>, id: number) =>
+  user.selectOptions(screen.getByLabelText(/Department/), String(id));
+const OTHER = syllabus({ id: 14, filename: "other.pdf", course: null, status: "needs_course", term: "", version: 1 });
+
+describe("a pending edit", () => {
+  test("a late save of a closed dialog never closes the next one or drops its draft", async () => {
+    const user = userEvent.setup();
+    const late = deferred();
+    scene([NEEDS, OTHER], { "PATCH /api/v2/syllabi/8": () => late.promise });
+    renderPage();
+    await screen.findByText("mystery.docx");
+    await user.click(within(row("mystery.docx")).getByRole("button", { name: /Edit/ }));
+    await user.selectOptions(await screen.findByLabelText("Course"), "2");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(within(row("other.pdf")).getByRole("button", { name: /Edit/ }));
+    await user.type(screen.getByLabelText(/Term/), "2026-spring");
+    await act(async () => late.resolve(json(detail({ ...NEEDS, version: 6 }))));
+    const dialog = screen.getByRole("dialog", { name: /other.pdf/ });
+    expect((within(dialog).getByLabelText(/Term/) as HTMLInputElement).value).toBe("2026-spring");
+    expect(screen.queryByText(/Saved mystery.docx/)).toBeNull();
+  });
+
+  test("closing the dialog after the new course was created sends no patch", async () => {
+    const user = userEvent.setup();
+    const created = deferred();
+    const { mock } = scene([NEEDS], {
+      "POST /api/v2/courses": () => created.promise,
+      "PATCH /api/v2/syllabi/8": () => json(detail({ ...NEEDS, version: 6 })),
+    });
+    renderPage();
+    await screen.findByText("mystery.docx");
+    await user.click(within(row("mystery.docx")).getByRole("button", { name: /Edit/ }));
+    await user.selectOptions(await screen.findByLabelText("Course"), "new");
+    await user.type(screen.getByLabelText("Course code"), "MATH 2010");
+    await user.type(screen.getByLabelText("Course title"), "Calculus");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await act(async () => created.resolve(json({ id: 9, department: 3, code: "MATH 2010", title: "Calculus", version: 1 }, 201)));
+    expect(calls(mock, "PATCH", "/api/v2/syllabi/8")).toHaveLength(0);
+  });
+
+  test("a late failure of a closed dialog shows nothing on the next one", async () => {
+    const user = userEvent.setup();
+    const late = deferred();
+    scene([NEEDS, OTHER], { "PATCH /api/v2/syllabi/8": () => late.promise });
+    renderPage();
+    await screen.findByText("mystery.docx");
+    await user.click(within(row("mystery.docx")).getByRole("button", { name: /Edit/ }));
+    await user.selectOptions(await screen.findByLabelText("Course"), "2");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(within(row("other.pdf")).getByRole("button", { name: /Edit/ }));
+    await act(async () => late.resolve(apiError(409, "version_conflict", "Changed.", { current: detail({ ...NEEDS, version: 6 }) })));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("switching department closes the dialog and its late save changes nothing", async () => {
+    const user = userEvent.setup();
+    const late = deferred();
+    scene([NEEDS], {
+      "GET /api/v2/auth/me": () => json(TWO),
+      [`GET ${ME_LIST}`]: () => json(page([])),
+      "PATCH /api/v2/syllabi/8": () => late.promise,
+    });
+    renderPage();
+    await screen.findByText("mystery.docx");
+    await user.click(within(row("mystery.docx")).getByRole("button", { name: /Edit/ }));
+    await user.selectOptions(await screen.findByLabelText("Course"), "2");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await switchTo(user, 4);
+    await screen.findByText("No syllabi yet.");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await act(async () => late.resolve(json(detail({ ...NEEDS, version: 6 }))));
+    expect(screen.queryByText(/mystery.docx/)).toBeNull();
+  });
+});
+
+describe("a pending upload or retry", () => {
+  test("switching department drops the upload status and the retry notice of the old one", async () => {
+    const user = userEvent.setup({ applyAccept: false });
+    const uploaded = deferred();
+    const retried = deferred();
+    const { mock } = scene([FAILED], {
+      "GET /api/v2/auth/me": () => json(TWO),
+      [`GET ${ME_LIST}`]: () => json(page([])),
+      "POST /api/v2/syllabi": () => uploaded.promise,
+      "POST /api/v2/syllabi/9/retry": () => retried.promise,
+    });
+    renderPage();
+    await screen.findByText("broken.odt");
+    await user.upload(screen.getByLabelText(/Syllabus files/), [file("cs-one.pdf"), file("cs-two.pdf")]);
+    await user.click(screen.getByRole("button", { name: "Upload" }));
+    await user.click(within(row("broken.odt")).getByRole("button", { name: "Try again" }));
+    await switchTo(user, 4);
+    await screen.findByText("No syllabi yet.");
+    await act(async () => {
+      uploaded.resolve(json({ ...syllabus({ id: 30, filename: "cs-one.pdf", status: "uploaded" }), duplicate: false }, 201));
+      retried.resolve(json(detail({ ...FAILED, status: "uploaded", version: 4 })));
+    });
+    expect(screen.queryByText(/cs-one.pdf|cs-two.pdf/)).toBeNull();
+    expect(screen.queryByText(/Trying broken.odt again/)).toBeNull();
+    // The rest of the old batch is not sent once its department is left.
+    expect(calls(mock, "POST", "/api/v2/syllabi")).toHaveLength(1);
+    expect((screen.getByRole("button", { name: "Upload" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  test("leaving the page stops the rest of the batch", async () => {
+    const user = userEvent.setup({ applyAccept: false });
+    const uploaded = deferred();
+    const { mock } = scene([], { "POST /api/v2/syllabi": () => uploaded.promise });
+    const view = renderPage();
+    await screen.findByText("No syllabi yet.");
+    await user.upload(screen.getByLabelText(/Syllabus files/), [file("one.pdf"), file("two.pdf")]);
+    await user.click(screen.getByRole("button", { name: "Upload" }));
+    view.unmount();
+    await act(async () => uploaded.resolve(json({ ...syllabus({ id: 30, filename: "one.pdf" }), duplicate: false }, 201)));
+    expect(calls(mock, "POST", "/api/v2/syllabi")).toHaveLength(1);
+  });
+
+  test("a list refresh that fails after a retry shows the error, not an empty list", async () => {
+    const user = userEvent.setup();
+    let fail = false;
+    scene([FAILED], {
+      [`GET ${LIST}`]: () => (fail ? apiError(500, "server_error", "The list could not be loaded.") : json(page([FAILED]))),
+      "POST /api/v2/syllabi/9/retry": () => {
+        fail = true;
+        return json(detail({ ...FAILED, status: "uploaded", version: 4 }));
+      },
+    });
+    renderPage();
+    await screen.findByText("broken.odt");
+    await user.click(within(row("broken.odt")).getByRole("button", { name: "Try again" }));
+    expect((await screen.findByText("The list could not be loaded.")).getAttribute("role")).toBe("alert");
+    expect(screen.queryByText("No syllabi yet.")).toBeNull();
+  });
+});
+
+describe("an open view", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  test("refreshes its text when the job finishes and the syllabus changes", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const parsing = syllabus({ id: 11, filename: "live.pdf", status: "parsing", job: 5, passage_count: 0, version: 2 });
+    const done = { ...parsing, status: "indexed" as const, job: null, passage_count: 3, version: 3 };
+    let jobStatus = "running";
+    const s = { list: [parsing] };
+    const { mock } = scene(s.list, {
+      [`GET ${LIST}`]: () => json(page(s.list)),
+      "GET /api/v2/jobs/5": () =>
+        json({ id: 5, kind: "syllabi.index", status: jobStatus, progress: 40, message: "", department: 3, created_at: "x", finished_at: null }),
+      "GET /api/v2/syllabi/11": () => json(jobStatus === "running" ? detail(parsing, "") : detail(done, "Week 1 to 15")),
+    });
+    renderPage();
+    await screen.findByRole("progressbar", { name: /live.pdf/ });
+    await user.click(within(row("live.pdf")).getByRole("button", { name: /View/ }));
+    await screen.findByText("No text was extracted from this file.");
+
+    jobStatus = "succeeded";
+    s.list = [done];
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_MS + 100);
+    });
+    const dialog = screen.getByRole("dialog");
+    await waitFor(() => expect(within(dialog).getByLabelText("Parsed text").textContent).toBe("Week 1 to 15"));
+    expect(within(dialog).getByText(/3 passages/)).toBeTruthy();
+    expect(calls(mock, "GET", "/api/v2/syllabi/11")).toHaveLength(2);
+  });
+
+  test("a refresh that fails says so and keeps what was shown", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const parsing = syllabus({ id: 11, filename: "live.pdf", status: "parsing", job: 5, passage_count: 0, version: 2 });
+    let jobStatus = "running";
+    const s = { list: [parsing] };
+    scene(s.list, {
+      [`GET ${LIST}`]: () => json(page(s.list)),
+      "GET /api/v2/jobs/5": () =>
+        json({ id: 5, kind: "syllabi.index", status: jobStatus, progress: 40, message: "", department: 3, created_at: "x", finished_at: null }),
+      "GET /api/v2/syllabi/11": () =>
+        jobStatus === "running" ? json(detail(parsing, "Week 1")) : apiError(500, "server_error", "Try later."),
+    });
+    renderPage();
+    await screen.findByRole("progressbar", { name: /live.pdf/ });
+    await user.click(within(row("live.pdf")).getByRole("button", { name: /View/ }));
+    await screen.findByLabelText("Parsed text");
+    jobStatus = "succeeded";
+    s.list = [{ ...parsing, status: "indexed", job: null, version: 3 }];
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_MS + 100);
+    });
+    const dialog = screen.getByRole("dialog");
+    expect((await within(dialog).findByRole("alert")).textContent).toMatch(/Try later/);
+    expect(within(dialog).getByLabelText("Parsed text").textContent).toBe("Week 1");
+  });
+
+  test("switching department closes it", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    scene([syllabus()], {
+      "GET /api/v2/auth/me": () => json(TWO),
+      [`GET ${ME_LIST}`]: () => json(page([])),
+      "GET /api/v2/syllabi/7": () => json(detail(syllabus())),
+    });
+    renderPage();
+    await screen.findByText("intro.pdf");
+    await user.click(within(row("intro.pdf")).getByRole("button", { name: /View/ }));
+    await screen.findByLabelText("Parsed text");
+    await switchTo(user, 4);
+    await screen.findByText("No syllabi yet.");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  test("a job that finishes while editing keeps the draft and its original version", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const parsing = syllabus({ id: 11, filename: "live.pdf", status: "parsing", job: 5, term: "", version: 2 });
+    let jobStatus = "running";
+    const s = { list: [parsing] };
+    const { mock } = scene(s.list, {
+      [`GET ${LIST}`]: () => json(page(s.list)),
+      "GET /api/v2/jobs/5": () =>
+        json({ id: 5, kind: "syllabi.index", status: jobStatus, progress: 40, message: "", department: 3, created_at: "x", finished_at: null }),
+      "PATCH /api/v2/syllabi/11": () => json(detail({ ...parsing, version: 4 })),
+    });
+    renderPage();
+    await screen.findByRole("progressbar", { name: /live.pdf/ });
+    await user.click(within(row("live.pdf")).getByRole("button", { name: /Edit/ }));
+    await user.type(screen.getByLabelText(/Term/), "2026-fall");
+    jobStatus = "succeeded";
+    s.list = [{ ...parsing, status: "indexed", job: null, term: "2025-fall", version: 3 }];
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_MS + 100);
+    });
+    await waitFor(() => expect(calls(mock, "GET", LIST)).toHaveLength(2));
+    expect((screen.getByLabelText(/Term/) as HTMLInputElement).value).toBe("2026-fall");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(calls(mock, "PATCH", "/api/v2/syllabi/11")).toHaveLength(1));
+    expect(body(calls(mock, "PATCH", "/api/v2/syllabi/11")[0])).toEqual({ version: 2, term: "2026-fall" });
+  });
+});
