@@ -164,7 +164,7 @@ describe("SkillsPage management", () => {
       base({
         "GET /api/v2/skills/88": () => json(PYTORCH),
         "GET /api/v2/skills/88/scores": () => json(page([PYTORCH.score])),
-        "GET /api/v2/skills/88/evidence": () => json({ run: 12, postings: [], courses: [] }),
+        "GET /api/v2/skills/88/evidence": () => json({ run: 12, count: 0, next: null, previous: null, results: [], courses: [] }),
         "GET /api/v2/suggestions?item_type=skill&item_id=88&status=pending": () => json(page([])),
       }),
     );
@@ -187,7 +187,7 @@ describe("SkillsPage management", () => {
         "GET /api/v2/auth/me": () => json({ ...ME, departments: [CS, MECH] }),
         "GET /api/v2/skills/88": () => json(PYTORCH),
         "GET /api/v2/skills/88/scores": () => json(page([PYTORCH.score])),
-        "GET /api/v2/skills/88/evidence": () => json({ run: 12, postings: [], courses: [] }),
+        "GET /api/v2/skills/88/evidence": () => json({ run: 12, count: 0, next: null, previous: null, results: [], courses: [] }),
         "GET /api/v2/suggestions?item_type=skill&item_id=88&status=pending": () => json(page([])),
         "GET /api/v2/skills?department=4": () => json(page([CAD])),
         "GET /api/v2/runs?department=4": () => json(page([])),
@@ -207,7 +207,7 @@ describe("SkillsPage management", () => {
         "POST /api/v2/skills": () => json(created, 201),
         "GET /api/v2/skills/91": () => json(created),
         "GET /api/v2/skills/91/scores": () => json(page([])),
-        "GET /api/v2/skills/91/evidence": () => json({ run: null, postings: [], courses: [] }),
+        "GET /api/v2/skills/91/evidence": () => json({ run: null, count: 0, next: null, previous: null, results: [], courses: [] }),
         "GET /api/v2/suggestions?item_type=skill&item_id=91&status=pending": () => json(page([])),
       }),
     );

@@ -123,6 +123,19 @@ export function SkillsPage() {
   // Told to the open skill when a run ends, so its score, history and evidence are read again.
   const [rescored, setRescored] = useState(0);
   const shownDepartment = useRef<number | undefined>(undefined);
+  // Bumped when the New skill dialog closes, another skill is opened, the department changes or the
+  // page is left; a create that was started before any of these must not navigate or refresh.
+  const createGen = useRef(0);
+  // False once the page is left, so a late write reply cannot start a list read.
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      createGen.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (departmentId === undefined) return;
@@ -140,6 +153,7 @@ export function SkillsPage() {
     let active = true;
     loadCount.current += 1;
     skillsRead.current += 1;
+    createGen.current += 1;
     setCreating(false);
     setSkills(null);
     setRun(undefined);
@@ -194,15 +208,21 @@ export function SkillsPage() {
         if (!active) return;
         setRun(finished);
         if (finished.status === "succeeded") {
-          const read = ++skillsRead.current;
-          const latest = await allSkills(followed.department, () => active);
-          if (!active) return;
-          // A refresh started meanwhile may hold newer scores.
-          if (read === skillsRead.current) {
-            setSkills(latest);
-            setSkillsError(null);
-          }
+          // The open skill reads its own new score; a failing list must not hold it back.
           setRescored((n) => n + 1);
+          const read = ++skillsRead.current;
+          try {
+            const latest = await allSkills(followed.department, () => active);
+            if (!active) return;
+            // A refresh started meanwhile may hold newer scores.
+            if (read === skillsRead.current) {
+              setSkills(latest);
+              setSkillsError(null);
+            }
+          } catch (e) {
+            if (!active) return;
+            if (read === skillsRead.current) setSkillsError(message(e, "Could not load skills."));
+          }
         }
       } catch (e) {
         if (!active) return;
@@ -259,10 +279,10 @@ export function SkillsPage() {
 
   // Ignored when the department has changed since the caller was built, or a newer read started.
   const refreshSkills = () => {
-    if (departmentId === undefined || departmentId !== shownDepartment.current) return;
+    if (!alive.current || departmentId === undefined || departmentId !== shownDepartment.current) return;
     const load = loadCount.current;
     const read = ++skillsRead.current;
-    const fresh = () => load === loadCount.current && read === skillsRead.current;
+    const fresh = () => alive.current && load === loadCount.current && read === skillsRead.current;
     allSkills(departmentId, fresh).then(
       (latest) => {
         if (fresh()) {
@@ -276,11 +296,20 @@ export function SkillsPage() {
     );
   };
 
+  // Another skill, another department, a closed dialog or a left page: the reply is no longer wanted.
+  useEffect(() => {
+    createGen.current += 1;
+  }, [openId]);
+
+  const closeCreate = () => {
+    createGen.current += 1;
+    setCreating(false);
+  };
+
   const createSkill = async (payload: Record<string, unknown>) => {
-    const load = loadCount.current;
+    const gen = createGen.current;
     const created = await apiPost<Skill>("/skills", { department: departmentId, ...payload });
-    // The person has moved to another department: the new skill is not shown here.
-    if (load !== loadCount.current) return;
+    if (gen !== createGen.current) return;
     setCreating(false);
     refreshSkills();
     setParams(
@@ -331,7 +360,7 @@ export function SkillsPage() {
         </div>
       )}
       {job && <JobProgress job={job} label="Run progress" onCancel={() => void cancel()} />}
-      <Dialog open={creating} title="New skill" onClose={() => setCreating(false)}>
+      <Dialog open={creating} title="New skill" onClose={closeCreate}>
         <SkillForm submitLabel="Create skill" onSubmit={createSkill} />
       </Dialog>
       {openId !== null ? (

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, apiGet, apiPost, VersionConflictError, type Paged } from "../api/client";
 import { ConflictNotice } from "./ConflictNotice";
 import { Table } from "./Table";
@@ -73,7 +73,18 @@ export function SuggestionPanel({
   const [busy, setBusy] = useState(false);
   const [reloads, setReloads] = useState(0);
   const reload = useCallback(() => setReloads((n) => n + 1), []);
+  // The item shown now. A reply for another item, or after the panel is gone, must not touch it.
+  const shown = useRef<string | null>(null);
   const path = `/suggestions?item_type=${encodeURIComponent(itemType)}&item_id=${encodeURIComponent(String(itemId))}&status=pending`;
+
+  useEffect(() => {
+    shown.current = path;
+    setBusy(false);
+    setConflict(null);
+    return () => {
+      shown.current = null;
+    };
+  }, [path]);
 
   useEffect(() => {
     let active = true;
@@ -105,6 +116,8 @@ export function SuggestionPanel({
   }, [path, reloadKey, reloads]);
 
   const resolve = async (s: Suggestion, verb: "accept" | "reject") => {
+    const at = path;
+    const current = () => shown.current === at;
     setBusy(true);
     setError(null);
     setConflict(null);
@@ -113,13 +126,15 @@ export function SuggestionPanel({
         `${actionBase}/${s.id}/${verb}`,
         verb === "accept" ? { version, suggestion_version: s.version } : { version: s.version },
       );
+      // An accepted suggestion is a write the owner must hear about, whichever item is shown now.
       if (verb === "accept") onApplied(result);
-      reload();
+      if (current()) reload();
     } catch (e) {
+      if (!current()) return;
       if (e instanceof VersionConflictError) setConflict(e.message);
       else setError(messageOf(e, `Could not ${verb} the suggestion.`));
     } finally {
-      setBusy(false);
+      if (current()) setBusy(false);
     }
   };
 

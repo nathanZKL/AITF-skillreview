@@ -1,0 +1,850 @@
+import { act, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter, useNavigate } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, test, vi, type MockInstance } from "vitest";
+import { AuthProvider } from "../../app/auth";
+import { POLL_MS, SkillsPage } from "./SkillsPage";
+
+// Every surface of the Skills screen (list, open skill, New skill dialog, edit form, override form,
+// suggestion panel) against every event that can arrive while a request is pending or a draft is
+// unsaved: dialog closed, another skill opened, department switched, page left, run finished and
+// list request failed.
+
+const CS = { id: 3, code: "CS", name: "Computer Science" };
+const ME = { id: 4, code: "ME", name: "Mechanics" };
+const USER = { username: "ada", name: "Ada Lovelace", role: "faculty", departments: [CS, ME] };
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+const down = (message: string) => json({ error: { code: "unavailable", message } }, 503);
+const page = (results: unknown[]) => ({ count: results.length, next: null, previous: null, results });
+
+type Handler = (init?: RequestInit) => Response | Promise<Response>;
+const deferred = () => {
+  let resolve: (r: Response) => void = () => {};
+  const promise = new Promise<Response>((r) => (resolve = r));
+  return { promise, resolve: (r: Response) => act(async () => resolve(r)) };
+};
+
+const score = (overrides: Record<string, unknown> = {}) => ({
+  id: 700,
+  run: 12,
+  scored_at: "2026-12-16T18:06:00Z",
+  demand: 0.5,
+  growth: 0.5,
+  gap: 0.5,
+  expert: 0,
+  total: 0.2625,
+  rank: 1,
+  growth_label: "flat",
+  override_total: null,
+  override_reason: "",
+  override_by: null,
+  override_at: null,
+  version: 1,
+  ...overrides,
+});
+const SCORE_12 = score();
+const SCORE_13 = score({ id: 701, run: 13, total: 0.5 });
+const skill = (overrides: Record<string, unknown> = {}) => ({
+  id: 88,
+  key: "pytorch",
+  name: "PyTorch",
+  aliases: ["torch"],
+  description: "Deep learning.",
+  core: true,
+  status: "active",
+  version: 2,
+  expert: null,
+  edited: false,
+  dimension: null,
+  target_level: null,
+  target_depth: null,
+  actions: [],
+  score: SCORE_12,
+  ...overrides,
+});
+const KUBERNETES = skill({ id: 89, key: "kubernetes", name: "Kubernetes", aliases: [], description: "", score: null });
+const CAD = skill({ id: 90, key: "cad", name: "CAD", aliases: [], description: "", score: null });
+const DOCKER = skill({ id: 91, key: "docker", name: "Docker", aliases: [], description: "", score: null });
+
+const run = (overrides: Record<string, unknown> = {}) => ({
+  id: 13,
+  department: 3,
+  status: "running",
+  message: "",
+  job: 42,
+  started_at: "2026-12-17T10:00:00Z",
+  finished_at: null,
+  posting_count: 0,
+  source_results: {},
+  settings: { weights: { demand: 0.4, growth: 0.2, gap: 0.3, expert: 0.1 }, thresholds: {}, sources: {}, version: 1 },
+  ...overrides,
+});
+const job = (overrides: Record<string, unknown> = {}) => ({
+  id: 42,
+  kind: "skills.run",
+  status: "running",
+  progress: 40,
+  message: "",
+  department: 3,
+  created_at: "2026-12-17T10:00:00Z",
+  finished_at: null,
+  ...overrides,
+});
+const POSTING = { id: 5, title: "ML Engineer", company: "Acme", url: "https://example.com/5", source: "hn", posted_at: null };
+const SUGGESTION = {
+  id: 9,
+  item_version: 2,
+  version: 1,
+  instruction: "Rename",
+  proposed: { name: "PyTorch 2" },
+  status: "pending",
+  created_by: "ada",
+  created_at: "2026-12-17T10:00:00Z",
+};
+
+const SKILLS_3 = "/api/v2/skills?department=3";
+const SKILLS_4 = "/api/v2/skills?department=4";
+const sugg = (id: number) => `/api/v2/suggestions?item_type=skill&item_id=${id}&status=pending`;
+
+/** Mutable server state. Handlers read it lazily so a test can change it while a request is open. */
+function world(extra: Record<string, Handler> = {}) {
+  const w = {
+    list: [skill(), KUBERNETES] as unknown[],
+    listHandler: (() => json(page(w.list))) as Handler,
+    run: run(),
+    job: job(),
+    s88: skill() as Record<string, unknown>,
+    detail88: (() => json(w.s88)) as Handler,
+    scores88: [SCORE_12] as unknown[],
+    suggestions88: [] as unknown[],
+    /** The server finishes run 13: new score, new job and run state. */
+    finish(overrides: Record<string, unknown> = {}) {
+      w.s88 = { ...w.s88, score: SCORE_13, ...overrides };
+      w.scores88 = [SCORE_13, SCORE_12];
+      w.list = [w.s88, KUBERNETES];
+      w.run = run({ status: "succeeded", finished_at: "2026-12-17T10:05:00Z" });
+      w.job = job({ status: "succeeded", progress: 100 });
+    },
+  };
+  const detail = (item: Record<string, unknown>) => ({
+    [`GET /api/v2/skills/${item.id}`]: () => json(item),
+    [`GET /api/v2/skills/${item.id}/scores`]: () => json(page([])),
+    [`GET /api/v2/skills/${item.id}/evidence`]: () => json({ run: null, count: 0, next: null, previous: null, results: [], courses: [] }),
+    [`GET ${sugg(Number(item.id))}`]: () => json(page([])),
+  });
+  const mock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url === "/api/v2/auth/csrf") {
+      document.cookie = "csrftoken=tok123; path=/";
+      return Promise.resolve(new Response(null, { status: 204 }));
+    }
+    const handlers: Record<string, Handler> = {
+      "GET /api/v2/auth/me": () => json(USER),
+      [`GET ${SKILLS_3}`]: () => w.listHandler(),
+      [`GET ${SKILLS_4}`]: () => json(page([CAD])),
+      "GET /api/v2/runs?department=3": () => json(page([w.run])),
+      "GET /api/v2/runs?department=4": () => json(page([])),
+      "GET /api/v2/runs/13": () => json(w.run),
+      "GET /api/v2/jobs/42": () => json(w.job),
+      "GET /api/v2/skills/88": () => w.detail88(),
+      "GET /api/v2/skills/88/scores": () => json(page(w.scores88)),
+      "GET /api/v2/skills/88/evidence": () =>
+        json({ run: 12, count: 1, next: null, previous: null, results: [POSTING], courses: [] }),
+      [`GET ${sugg(88)}`]: () => json(page(w.suggestions88)),
+      ...detail(KUBERNETES),
+      ...detail(CAD),
+      ...detail(DOCKER),
+      ...extra,
+    };
+    const handler = handlers[`${init?.method ?? "GET"} ${url}`];
+    if (!handler) throw new Error(`unexpected fetch ${init?.method ?? "GET"} ${url}`);
+    return Promise.resolve(handler(init));
+  });
+  vi.stubGlobal("fetch", mock);
+  return { w, mock };
+}
+
+const calls = (mock: ReturnType<typeof world>["mock"], method: string, url: string) =>
+  mock.mock.calls.filter(([u, init]) => String(u) === url && (init?.method ?? "GET") === method);
+const bodyOf = (call: unknown[]) => JSON.parse(String((call[1] as RequestInit).body)) as Record<string, unknown>;
+
+/** Test-only buttons that change the URL the way a link or the back button would. */
+function Go() {
+  const navigate = useNavigate();
+  return (
+    <>
+      <button onClick={() => navigate("/skills?department=3&skill=89", { replace: true })}>go skill 89</button>
+      <button onClick={() => navigate("/skills?department=3&skill=88", { replace: true })}>go skill 88</button>
+    </>
+  );
+}
+
+const renderPage = (entry = "/skills?department=3&skill=88") =>
+  render(
+    <AuthProvider>
+      <MemoryRouter initialEntries={[entry]}>
+        <Go />
+        <SkillsPage />
+      </MemoryRouter>
+    </AuthProvider>,
+  );
+
+let errors: MockInstance;
+beforeEach(() => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  errors = vi.spyOn(console, "error").mockImplementation(() => {});
+});
+afterEach(() => {
+  // No late reply may leave a React warning behind.
+  expect(errors).not.toHaveBeenCalled();
+  errors.mockRestore();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+const tick = (ms: number) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+const flush = () => tick(100);
+const finishRun = async (w: ReturnType<typeof world>["w"], overrides: Record<string, unknown> = {}) => {
+  // The screen must have read the running run and started polling before the server finishes it.
+  await flush();
+  w.finish(overrides);
+  await tick(POLL_MS + 100);
+};
+const setup = () => userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+type User = ReturnType<typeof setup>;
+
+const heading = (name: string) => screen.findByRole("heading", { name, level: 2 });
+const field = (label: string) => screen.getByLabelText(label) as HTMLInputElement;
+const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
+const dialog = () => within(screen.getByRole("dialog"));
+const pickMechanics = (user: User) =>
+  user.selectOptions(screen.getByLabelText("Department"), screen.getByRole("option", { name: /Mechanics/ }));
+
+const startEdit = async (user: User, text = " Draft.") => {
+  await user.click(await screen.findByRole("button", { name: "Edit" }));
+  await user.type(field("Description"), text);
+};
+const openCreate = async (user: User) => {
+  // The department load resets the dialog, so let it start before the dialog is opened.
+  await flush();
+  await waitFor(() => expect(button("New skill").disabled).toBe(false));
+  await user.click(button("New skill"));
+  await screen.findByRole("dialog");
+};
+const startCreate = async (user: User) => {
+  await openCreate(user);
+  await user.type(dialog().getByLabelText("Name"), "Docker");
+  await user.click(dialog().getByRole("button", { name: "Create skill" }));
+};
+const closeDialog = (user: User) => user.click(dialog().getByRole("button", { name: "Close" }));
+const typeOverride = async (user: User) => {
+  await user.type(await screen.findByLabelText("Override total"), "0.9");
+  await user.type(field("Override reason"), "Board asked");
+};
+
+describe("interactions: list", () => {
+  test("closing the New skill dialog while the list is loading still fills the list", async () => {
+    const user = setup();
+    const list = deferred();
+    const { w } = world();
+    w.listHandler = () => list.promise;
+    renderPage("/skills?department=3");
+    await openCreate(user);
+    await closeDialog(user);
+    await list.resolve(json(page([skill(), KUBERNETES])));
+    expect(await screen.findByRole("link", { name: "Kubernetes" })).toBeTruthy();
+  });
+
+  test("opening a skill while the list is loading keeps the skill open and the list fills behind it", async () => {
+    const user = setup();
+    const list = deferred();
+    const { w } = world();
+    w.listHandler = () => list.promise;
+    renderPage("/skills?department=3&skill=88");
+    await heading("PyTorch");
+    await list.resolve(json(page([skill(), KUBERNETES])));
+    expect(screen.getByRole("heading", { name: "PyTorch", level: 2 })).toBeTruthy();
+    await user.click(screen.getByRole("link", { name: "Back to skills" }));
+    expect(await screen.findByRole("link", { name: "Kubernetes" })).toBeTruthy();
+  });
+
+  test("a failed list request shows an alert and leaves the open skill in place", async () => {
+    const { w } = world();
+    w.listHandler = () => down("Skills are down.");
+    renderPage("/skills?department=3&skill=88");
+    expect((await screen.findByRole("alert")).textContent).toContain("Skills are down.");
+    expect(await heading("PyTorch")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+  });
+
+  test("a failed list refresh after a run finished keeps the open skill and shows its new score", async () => {
+    const { w } = world();
+    let reads = 0;
+    w.listHandler = () => (reads++ === 0 ? json(page(w.list)) : down("Skills are down."));
+    renderPage();
+    await heading("PyTorch");
+    await finishRun(w);
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Skills are down.");
+    expect(await screen.findByText(/Computed total 0\.50/)).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "PyTorch", level: 2 })).toBeTruthy();
+  });
+});
+
+describe("interactions: open skill", () => {
+  test("opening and closing the dialog while the skill loads still shows the skill", async () => {
+    const user = setup();
+    const detail = deferred();
+    const { w } = world();
+    w.detail88 = () => detail.promise;
+    renderPage();
+    await openCreate(user);
+    await closeDialog(user);
+    await detail.resolve(json(w.s88));
+    expect(await heading("PyTorch")).toBeTruthy();
+  });
+
+  test("a skill reply that arrives after another skill was opened does not replace it", async () => {
+    const user = setup();
+    const detail = deferred();
+    const { w } = world();
+    w.detail88 = () => detail.promise;
+    renderPage();
+    await flush();
+    await user.click(button("go skill 89"));
+    expect(await heading("Kubernetes")).toBeTruthy();
+    await detail.resolve(json(w.s88));
+    await flush();
+    expect(screen.getByRole("heading", { name: "Kubernetes", level: 2 })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "PyTorch", level: 2 })).toBeNull();
+  });
+
+  test("a skill reply that arrives after the department changed is dropped", async () => {
+    const user = setup();
+    const detail = deferred();
+    const { w, mock } = world();
+    w.detail88 = () => detail.promise;
+    renderPage();
+    await flush();
+    await pickMechanics(user);
+    await screen.findByRole("link", { name: "CAD" });
+    await detail.resolve(json(w.s88));
+    await flush();
+    expect(screen.queryByRole("heading", { name: "PyTorch", level: 2 })).toBeNull();
+    expect(screen.getByRole("link", { name: "CAD" })).toBeTruthy();
+    expect(calls(mock, "GET", SKILLS_4)).toHaveLength(1);
+  });
+
+  test("a skill reply that arrives after the page was left changes nothing", async () => {
+    const detail = deferred();
+    const { w } = world();
+    w.detail88 = () => detail.promise;
+    const view = renderPage();
+    await flush();
+    view.unmount();
+    await detail.resolve(json(w.s88));
+    await flush();
+  });
+
+  test("a skill read from before a run finished never replaces the newer score", async () => {
+    const stale = deferred();
+    const { w } = world();
+    let reads = 0;
+    // The first read is slow; the read after the run finished is fast.
+    w.detail88 = () => (reads++ === 0 ? stale.promise : json(w.s88));
+    renderPage();
+    await finishRun(w);
+    await screen.findByText(/Computed total 0\.50/);
+    await stale.resolve(json(skill()));
+    await flush();
+    expect(screen.getByText(/Computed total 0\.50/)).toBeTruthy();
+    expect(screen.queryByText(/Computed total 0\.26/)).toBeNull();
+  });
+
+  test("a failed reload after a run finished keeps the old skill visible with an alert", async () => {
+    const { w } = world();
+    let reads = 0;
+    w.detail88 = () => (reads++ === 0 ? json(w.s88) : down("Skill is down."));
+    renderPage();
+    await heading("PyTorch");
+    await finishRun(w);
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Skill is down.");
+    expect(screen.getByRole("heading", { name: "PyTorch", level: 2 })).toBeTruthy();
+  });
+
+  test("the improve instruction survives a finished run and a failed list refresh", async () => {
+    const user = setup();
+    const { w } = world();
+    let reads = 0;
+    w.listHandler = () => (reads++ === 0 ? json(page(w.list)) : down("Skills are down."));
+    renderPage();
+    await user.type(await screen.findByLabelText("Instruction"), "Make it shorter");
+    await finishRun(w);
+    await screen.findByText(/Computed total 0\.50/);
+    expect(field("Instruction").value).toBe("Make it shorter");
+  });
+
+  test("a run finishing refreshes the skill, its history, its evidence and the list", async () => {
+    const { w, mock } = world();
+    renderPage();
+    await heading("PyTorch");
+    await finishRun(w);
+    await screen.findByText(/Computed total 0\.50/);
+    expect(calls(mock, "GET", "/api/v2/skills/88/scores")).toHaveLength(2);
+    expect(calls(mock, "GET", "/api/v2/skills/88/evidence")).toHaveLength(2);
+    expect(calls(mock, "GET", SKILLS_3)).toHaveLength(2);
+  });
+});
+
+describe("interactions: New skill dialog", () => {
+  test("closing the dialog during a pending create, then editing another skill, keeps that draft", async () => {
+    const user = setup();
+    const post = deferred();
+    const { mock } = world({ "POST /api/v2/skills": () => post.promise });
+    renderPage("/skills?department=3&skill=89");
+    await heading("Kubernetes");
+    await startCreate(user);
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills")).toHaveLength(1));
+    await closeDialog(user);
+    await startEdit(user, "Draft text");
+    const listReads = calls(mock, "GET", SKILLS_3).length;
+
+    await post.resolve(json(DOCKER, 201));
+    await flush();
+
+    expect(screen.getByRole("heading", { name: "Kubernetes", level: 2 })).toBeTruthy();
+    expect(field("Description").value).toBe("Draft text");
+    expect(calls(mock, "GET", "/api/v2/skills/91")).toHaveLength(0);
+    expect(calls(mock, "GET", SKILLS_3)).toHaveLength(listReads);
+  });
+
+  test("a create that finishes after another skill was opened does not navigate or refresh", async () => {
+    const user = setup();
+    const post = deferred();
+    const { mock } = world({ "POST /api/v2/skills": () => post.promise });
+    renderPage("/skills?department=3&skill=88");
+    await heading("PyTorch");
+    await startCreate(user);
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills")).toHaveLength(1));
+    await user.click(button("go skill 89"));
+    await heading("Kubernetes");
+    const listReads = calls(mock, "GET", SKILLS_3).length;
+
+    await post.resolve(json(DOCKER, 201));
+    await flush();
+
+    expect(screen.getByRole("heading", { name: "Kubernetes", level: 2 })).toBeTruthy();
+    expect(calls(mock, "GET", "/api/v2/skills/91")).toHaveLength(0);
+    expect(calls(mock, "GET", SKILLS_3)).toHaveLength(listReads);
+  });
+
+  test("a create that finishes after the page was left navigates and refreshes nothing", async () => {
+    const user = setup();
+    const post = deferred();
+    const { mock } = world({ "POST /api/v2/skills": () => post.promise });
+    const view = renderPage("/skills?department=3");
+    await startCreate(user);
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills")).toHaveLength(1));
+    const reads = mock.mock.calls.length;
+    view.unmount();
+
+    await post.resolve(json(DOCKER, 201));
+    await flush();
+
+    expect(mock.mock.calls.length).toBe(reads);
+  });
+
+  test("a create that finishes after the department changed opens nothing", async () => {
+    const user = setup();
+    const post = deferred();
+    const { mock } = world({ "POST /api/v2/skills": () => post.promise });
+    renderPage("/skills?department=3");
+    await startCreate(user);
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills")).toHaveLength(1));
+    await pickMechanics(user);
+    await screen.findByRole("link", { name: "CAD" });
+
+    await post.resolve(json(DOCKER, 201));
+    await flush();
+
+    expect(screen.queryByRole("heading", { name: "Docker", level: 2 })).toBeNull();
+    expect(calls(mock, "GET", SKILLS_3)).toHaveLength(1);
+    expect(calls(mock, "GET", SKILLS_4)).toHaveLength(1);
+  });
+
+  test("a create that fails after the dialog was closed shows nothing", async () => {
+    const user = setup();
+    const post = deferred();
+    world({ "POST /api/v2/skills": () => post.promise });
+    renderPage("/skills?department=3");
+    await startCreate(user);
+    await closeDialog(user);
+    await post.resolve(json({ error: { code: "validation_error", message: "Duplicate key." } }, 400));
+    await flush();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("a run finishing during a pending create still lets the create open the new skill", async () => {
+    const user = setup();
+    const post = deferred();
+    const { w, mock } = world({ "POST /api/v2/skills": () => post.promise });
+    renderPage("/skills?department=3");
+    await screen.findByRole("link", { name: "PyTorch" });
+    await startCreate(user);
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills")).toHaveLength(1));
+    await finishRun(w);
+    await post.resolve(json(DOCKER, 201));
+    expect(await heading("Docker")).toBeTruthy();
+  });
+
+  test("a failed list refresh after a create still opens the created skill and shows the alert", async () => {
+    const user = setup();
+    const { w } = world({ "POST /api/v2/skills": () => json(DOCKER, 201) });
+    let reads = 0;
+    w.listHandler = () => (reads++ === 0 ? json(page(w.list)) : down("Skills are down."));
+    renderPage("/skills?department=3");
+    await startCreate(user);
+    expect(await heading("Docker")).toBeTruthy();
+    expect((await screen.findByRole("alert")).textContent).toContain("Skills are down.");
+  });
+});
+
+describe("interactions: edit form", () => {
+  test("an unsaved edit survives opening and closing the New skill dialog", async () => {
+    const user = setup();
+    world();
+    renderPage();
+    await startEdit(user, " Keep me.");
+    await openCreate(user);
+    await closeDialog(user);
+    expect(field("Description").value).toBe("Deep learning. Keep me.");
+  });
+
+  test("a save reply that arrives after another skill was opened does not touch it", async () => {
+    const user = setup();
+    const patch = deferred();
+    const { mock } = world({ "PATCH /api/v2/skills/88": () => patch.promise });
+    renderPage();
+    await startEdit(user);
+    await user.click(button("Save skill"));
+    await waitFor(() => expect(calls(mock, "PATCH", "/api/v2/skills/88")).toHaveLength(1));
+    await user.click(button("go skill 89"));
+    await heading("Kubernetes");
+
+    await patch.resolve(json(skill({ name: "Renamed", version: 3 })));
+    await flush();
+
+    expect(screen.getByRole("heading", { name: "Kubernetes", level: 2 })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Renamed", level: 2 })).toBeNull();
+    expect(screen.getByRole("button", { name: "Edit" })).toBeTruthy();
+  });
+
+  test("a save reply that arrives after the department changed refreshes nothing", async () => {
+    const user = setup();
+    const patch = deferred();
+    const { mock } = world({ "PATCH /api/v2/skills/88": () => patch.promise });
+    renderPage();
+    await startEdit(user);
+    await user.click(button("Save skill"));
+    await waitFor(() => expect(calls(mock, "PATCH", "/api/v2/skills/88")).toHaveLength(1));
+    await pickMechanics(user);
+    await screen.findByRole("link", { name: "CAD" });
+
+    await patch.resolve(json(skill({ version: 3 })));
+    await flush();
+
+    expect(calls(mock, "GET", SKILLS_3)).toHaveLength(1);
+    expect(calls(mock, "GET", SKILLS_4)).toHaveLength(1);
+    expect(screen.getByRole("link", { name: "CAD" })).toBeTruthy();
+  });
+
+  test("a save reply that arrives after the page was left sends no further request", async () => {
+    const user = setup();
+    const patch = deferred();
+    const { mock } = world({ "PATCH /api/v2/skills/88": () => patch.promise });
+    const view = renderPage();
+    await startEdit(user);
+    await user.click(button("Save skill"));
+    await waitFor(() => expect(calls(mock, "PATCH", "/api/v2/skills/88")).toHaveLength(1));
+    view.unmount();
+    const reads = mock.mock.calls.length;
+
+    await patch.resolve(json(skill({ version: 3 })));
+    await flush();
+
+    expect(mock.mock.calls.length).toBe(reads);
+  });
+
+  test("a run finishing keeps the unsaved edit and the next save sends the version it started from", async () => {
+    const user = setup();
+    const { w, mock } = world({
+      "PATCH /api/v2/skills/88": () =>
+        json({ error: { code: "version_conflict", message: "Skill changed." }, current: skill({ version: 3 }) }, 409),
+    });
+    renderPage();
+    await startEdit(user, " Mine.");
+    // Another reviewer renamed the skill while the run was going.
+    await finishRun(w, { name: "PyTorch 2", version: 3 });
+    expect(await heading("PyTorch 2")).toBeTruthy();
+    expect(field("Description").value).toBe("Deep learning. Mine.");
+
+    await user.click(button("Save skill"));
+    await waitFor(() => expect(calls(mock, "PATCH", "/api/v2/skills/88")).toHaveLength(1));
+    expect(bodyOf(calls(mock, "PATCH", "/api/v2/skills/88")[0])).toEqual({ version: 2, description: "Deep learning. Mine." });
+    expect((await screen.findByRole("alert")).textContent).toContain("Skill changed.");
+  });
+
+  test("a failed list request keeps the unsaved edit", async () => {
+    const user = setup();
+    const { w } = world();
+    let reads = 0;
+    w.listHandler = () => (reads++ === 0 ? json(page(w.list)) : down("Skills are down."));
+    renderPage();
+    await startEdit(user, " Mine.");
+    await finishRun(w);
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Skills are down.");
+    expect(field("Description").value).toBe("Deep learning. Mine.");
+  });
+});
+
+describe("interactions: override form", () => {
+  test("an unsaved override survives opening and closing the New skill dialog", async () => {
+    const user = setup();
+    world();
+    renderPage();
+    await typeOverride(user);
+    await openCreate(user);
+    await closeDialog(user);
+    expect(field("Override total").value).toBe("0.9");
+    expect(field("Override reason").value).toBe("Board asked");
+  });
+
+  test("an override reply that arrives after another skill was opened does not touch it", async () => {
+    const user = setup();
+    const post = deferred();
+    const { mock } = world({ "POST /api/v2/skills/88/override": () => post.promise });
+    renderPage();
+    await typeOverride(user);
+    await user.click(button("Save override"));
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(1));
+    await user.click(button("go skill 89"));
+    await heading("Kubernetes");
+
+    await post.resolve(json(score({ version: 2 })));
+    await flush();
+
+    expect(screen.getByRole("heading", { name: "Kubernetes", level: 2 })).toBeTruthy();
+    expect(screen.getByText("Not scored yet.")).toBeTruthy();
+  });
+
+  test("an override reply that arrives after the department changed refreshes nothing", async () => {
+    const user = setup();
+    const post = deferred();
+    const { mock } = world({ "POST /api/v2/skills/88/override": () => post.promise });
+    renderPage();
+    await typeOverride(user);
+    await user.click(button("Save override"));
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(1));
+    await pickMechanics(user);
+    await screen.findByRole("link", { name: "CAD" });
+
+    await post.resolve(json(score({ version: 2 })));
+    await flush();
+
+    expect(calls(mock, "GET", SKILLS_3)).toHaveLength(1);
+    expect(calls(mock, "GET", SKILLS_4)).toHaveLength(1);
+  });
+
+  test("an override reply that arrives after the page was left sends no further request", async () => {
+    const user = setup();
+    const post = deferred();
+    const { mock } = world({ "POST /api/v2/skills/88/override": () => post.promise });
+    const view = renderPage();
+    await typeOverride(user);
+    await user.click(button("Save override"));
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(1));
+    view.unmount();
+    const reads = mock.mock.calls.length;
+
+    await post.resolve(json(score({ version: 2 })));
+    await flush();
+
+    expect(mock.mock.calls.length).toBe(reads);
+  });
+
+  test("a run finished but the list refresh failed: the override waits for the new score and then uses the new run", async () => {
+    const user = setup();
+    const reload = deferred();
+    const { w, mock } = world({ "POST /api/v2/skills/88/override": () => json(SCORE_13) });
+    let reads = 0;
+    w.listHandler = () => (reads++ === 0 ? json(page(w.list)) : down("Skills are down."));
+    let detailReads = 0;
+    w.detail88 = () => (detailReads++ === 0 ? json(w.s88) : reload.promise);
+    renderPage();
+    await typeOverride(user);
+
+    await finishRun(w);
+    await waitFor(() => expect(detailReads).toBe(2));
+    // The list failed and the new score has not landed: the old run must not be overridden.
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Skills are down.");
+    expect(button("Save override").disabled).toBe(true);
+    expect(button("Clear override").disabled).toBe(true);
+    await user.click(button("Save override"));
+    expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(0);
+
+    await reload.resolve(json(w.s88));
+    await screen.findByText(/Computed total 0\.50/);
+    // The draft is kept and now targets the finished run.
+    expect(field("Override total").value).toBe("0.9");
+    await user.click(button("Save override"));
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(1));
+    expect(bodyOf(calls(mock, "POST", "/api/v2/skills/88/override")[0])).toMatchObject({ run: 13, total: 0.9, version: 1 });
+  });
+
+  test("when the reload of the finished run failed, the override stays off until a reload succeeds", async () => {
+    const user = setup();
+    const { w, mock } = world({ "POST /api/v2/skills/88/override": () => json(SCORE_13) });
+    let detailReads = 0;
+    w.detail88 = () => (detailReads++ === 1 ? down("Skill is down.") : json(w.s88));
+    renderPage();
+    await typeOverride(user);
+    await finishRun(w);
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Skill is down.");
+    expect(button("Save override").disabled).toBe(true);
+
+    await user.click(button("Reload the score"));
+    await screen.findByText(/Computed total 0\.50/);
+    expect(button("Save override").disabled).toBe(false);
+    await user.click(button("Save override"));
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(1));
+    expect(bodyOf(calls(mock, "POST", "/api/v2/skills/88/override")[0])).toMatchObject({ run: 13 });
+  });
+
+  test("a concurrent override on the same run keeps the draft and the save sends the version it started from", async () => {
+    const user = setup();
+    const { w, mock } = world({
+      "POST /api/v2/skills/88/override": () =>
+        json({ error: { code: "version_conflict", message: "Score changed." }, current: score({ version: 2 }) }, 409),
+    });
+    renderPage();
+    await typeOverride(user);
+    // Another reviewer overrode run 12 while this run was going (the new run is the same score row id).
+    w.s88 = { ...w.s88, score: score({ override_total: 0.7, override_reason: "Other", version: 2 }) };
+    w.job = job({ status: "succeeded", progress: 100 });
+    w.run = run({ status: "succeeded" });
+    await tick(POLL_MS + 100);
+    await screen.findByText(/override 0\.70/);
+    expect(field("Override total").value).toBe("0.9");
+    expect(field("Override reason").value).toBe("Board asked");
+    await user.click(button("Save override"));
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(1));
+    expect(bodyOf(calls(mock, "POST", "/api/v2/skills/88/override")[0])).toMatchObject({ run: 12, version: 1 });
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Score changed.");
+  });
+});
+
+describe("interactions: suggestion panel", () => {
+  const withSuggestion = (w: ReturnType<typeof world>["w"]) => {
+    w.suggestions88 = [SUGGESTION];
+  };
+
+  test("an accept that was started before the dialog opened and closed still applies", async () => {
+    const user = setup();
+    const accept = deferred();
+    const { w, mock } = world({ "POST /api/v2/skills/88/suggestions/9/accept": () => accept.promise });
+    withSuggestion(w);
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Accept" }));
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/suggestions/9/accept")).toHaveLength(1));
+    await openCreate(user);
+    await closeDialog(user);
+    w.s88 = skill({ name: "PyTorch 2", version: 3 });
+    await accept.resolve(json(w.s88));
+    expect(await heading("PyTorch 2")).toBeTruthy();
+  });
+
+  test("an accept reply that arrives after another skill was opened does not touch it", async () => {
+    const user = setup();
+    const accept = deferred();
+    const { w, mock } = world({ "POST /api/v2/skills/88/suggestions/9/accept": () => accept.promise });
+    withSuggestion(w);
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Accept" }));
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/suggestions/9/accept")).toHaveLength(1));
+    await user.click(button("go skill 89"));
+    await heading("Kubernetes");
+
+    await accept.resolve(json(skill({ name: "PyTorch 2", version: 3 })));
+    await flush();
+
+    expect(screen.getByRole("heading", { name: "Kubernetes", level: 2 })).toBeTruthy();
+    expect(screen.getByText("No suggestions waiting.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+  });
+
+  test("an accept reply that arrives after the department changed leaves the other department alone", async () => {
+    const user = setup();
+    const accept = deferred();
+    const { w, mock } = world({ "POST /api/v2/skills/88/suggestions/9/accept": () => accept.promise });
+    withSuggestion(w);
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Accept" }));
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/suggestions/9/accept")).toHaveLength(1));
+    await pickMechanics(user);
+    await screen.findByRole("link", { name: "CAD" });
+
+    await accept.resolve(json(skill({ version: 3 })));
+    await flush();
+
+    expect(calls(mock, "GET", SKILLS_3)).toHaveLength(1);
+    expect(calls(mock, "GET", SKILLS_4)).toHaveLength(1);
+    expect(screen.getByRole("link", { name: "CAD" })).toBeTruthy();
+  });
+
+  test("an accept reply that arrives after the page was left sends no further request", async () => {
+    const user = setup();
+    const accept = deferred();
+    const { w, mock } = world({ "POST /api/v2/skills/88/suggestions/9/accept": () => accept.promise });
+    withSuggestion(w);
+    const view = renderPage();
+    await user.click(await screen.findByRole("button", { name: "Accept" }));
+    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/suggestions/9/accept")).toHaveLength(1));
+    view.unmount();
+    const reads = mock.mock.calls.length;
+
+    await accept.resolve(json(skill({ version: 3 })));
+    await flush();
+
+    expect(mock.mock.calls.length).toBe(reads);
+  });
+
+  test("a run finishing while an accept is pending leaves the accept to finish once", async () => {
+    const user = setup();
+    const accept = deferred();
+    const { w, mock } = world({ "POST /api/v2/skills/88/suggestions/9/accept": () => accept.promise });
+    withSuggestion(w);
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "Accept" }));
+    await finishRun(w);
+    await screen.findByText(/Computed total 0\.50/);
+    w.suggestions88 = [];
+    w.s88 = { ...w.s88, name: "PyTorch 2", version: 3 };
+    await accept.resolve(json(w.s88));
+    expect(await heading("PyTorch 2")).toBeTruthy();
+    expect(calls(mock, "POST", "/api/v2/skills/88/suggestions/9/accept")).toHaveLength(1);
+  });
+
+  test("a failed list request leaves the suggestions in place", async () => {
+    const { w } = world();
+    withSuggestion(w);
+    w.listHandler = () => down("Skills are down.");
+    renderPage();
+    expect(await screen.findByRole("button", { name: "Accept" })).toBeTruthy();
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Skills are down.");
+    expect(screen.getByRole("button", { name: "Accept" })).toBeTruthy();
+  });
+});

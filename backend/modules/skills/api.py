@@ -4,20 +4,20 @@ from rest_framework.decorators import action
 from rest_framework.exceptions import ValidationError
 from rest_framework.mixins import ListModelMixin, RetrieveModelMixin
 from rest_framework.response import Response
+from rest_framework.utils.urls import replace_query_param
 from rest_framework.viewsets import GenericViewSet
 
 from aitf.api import ApiViewMixin, Pagination, department_param
 from modules.ai.services import get_suggestion, resolve_suggestion
 from modules.history.services import VersionConflict
 from modules.identity.services import scope
-from modules.ingest.services import get_run, latest_finished_run
+from modules.ingest.services import get_run, latest_finished_run, posting_evidence
 from modules.jobs.services import enqueue
 
 from . import editing, queries
 from .models import Skill
 from .serializers import ScoreSerializer, SkillSerializer
 
-EVIDENCE_LIMIT = 50
 INSTRUCTION_LIMIT = 2000
 MAX_INT = 2**31 - 1  # the largest version a PositiveIntegerField holds
 MAX_ID = 2**63 - 1
@@ -34,6 +34,13 @@ def _int(body, name, maximum=MAX_INT):
     if type(value) is not int or not 1 <= value <= maximum:
         raise ValidationError({name: ["Must be a whole number."]})
     return value
+
+
+def _route_id(value):
+    # Bounded before int(): a huge id is simply not found.
+    if not (value.isascii() and value.isdigit() and len(value) <= 18):
+        raise Http404
+    return int(value)
 
 
 class SkillViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericViewSet):
@@ -108,27 +115,37 @@ class SkillViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericView
             run = int(run)
         else:
             raise ValidationError({"run": ["Must be a run id."]})
-        if run is None:
-            return Response({"run": None, "postings": [], "courses": []})
-        try:
-            same_department = get_run(run)["department_id"] == skill.department_id
-        except ObjectDoesNotExist:
-            same_department = False
-        if not same_department:
-            raise Http404
-        found = queries.skill_evidence(skill.pk, run, EVIDENCE_LIMIT)
-        postings = [
-            {
-                "id": p["id"],
-                "title": p["title"],
-                "company": p["company"],
-                "url": p["url"],
-                "source": p["source"],
-                "posted_at": p["posted_at"].isoformat() if p["posted_at"] else None,
-            }
-            for p in found["postings"]
-        ]
-        return Response({"run": run, "postings": postings, "courses": found["courses"]})
+        if run is not None:
+            try:
+                same_department = get_run(run)["department_id"] == skill.department_id
+            except ObjectDoesNotExist:
+                same_department = False
+            if not same_department:
+                raise Http404
+        ids = [] if run is None else queries.tagged_posting_ids(skill.pk, run)
+        page = self.paginate_queryset(ids)
+        postings = [] if not page else posting_evidence(run, list(page))
+        response = self.get_paginated_response(
+            [
+                {
+                    "id": p["id"],
+                    "title": p["title"],
+                    "company": p["company"],
+                    "url": p["url"],
+                    "source": p["source"],
+                    "posted_at": p["posted_at"].isoformat() if p["posted_at"] else None,
+                }
+                for p in postings
+            ]
+        )
+        # Every page names the run, so a newer run cannot shift later pages.
+        for link in ("next", "previous"):
+            if response.data[link]:
+                response.data[link] = replace_query_param(
+                    response.data[link], "run", run
+                )
+        response.data.update({"run": run, "courses": []})
+        return response
 
     @action(detail=True, methods=["post"])
     def improve(self, request, pk=None):
@@ -172,7 +189,7 @@ class SkillViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericView
         return Response(
             editing.accept_suggestion(
                 skill.pk,
-                int(suggestion_id),
+                _route_id(suggestion_id),
                 version,
                 suggestion_version,
                 request.user,
@@ -189,7 +206,7 @@ class SkillViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericView
         body = _body(request)
         version = _int(body, "version")
         editing.refuse_unknown(body)
-        suggestion_id = int(suggestion_id)
+        suggestion_id = _route_id(suggestion_id)
         get_suggestion(suggestion_id, "skill", skill.pk)
         return Response(
             resolve_suggestion(suggestion_id, "rejected", request.user, version)

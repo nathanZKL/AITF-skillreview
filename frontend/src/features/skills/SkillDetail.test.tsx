@@ -82,7 +82,7 @@ const POSTING = {
 const base = (overrides: Record<string, Handler> = {}): Record<string, Handler> => ({
   [`GET ${SKILL}`]: () => json(skill()),
   [`GET ${SCORES}`]: () => json(page([score()])),
-  [`GET ${EVIDENCE}`]: () => json({ run: 12, postings: [POSTING], courses: [] }),
+  [`GET ${EVIDENCE}`]: () => json({ run: 12, count: 1, next: null, previous: null, results: [POSTING], courses: [] }),
   [`GET ${SUGGESTIONS}`]: () => json(page([])),
   ...overrides,
 });
@@ -355,8 +355,37 @@ describe("SkillDetail", () => {
     expect(screen.getByText("Acme")).toBeTruthy();
   });
 
+  test("evidence follows next so postings past the first page can be read", async () => {
+    const second = { ...POSTING, id: 6, title: "Data Engineer" };
+    const mock = stubApi(
+      base({
+        [`GET ${EVIDENCE}`]: () =>
+          json({ run: 12, count: 2, next: `http://localhost${EVIDENCE}?run=12&page=2`, previous: null, results: [POSTING], courses: [] }),
+        [`GET ${EVIDENCE}?run=12&page=2`]: () =>
+          json({ run: 12, count: 2, next: null, previous: null, results: [second], courses: [] }),
+      }),
+    );
+    renderDetail();
+    expect(await screen.findByRole("link", { name: "ML Engineer" })).toBeTruthy();
+    expect(await screen.findByRole("link", { name: "Data Engineer" })).toBeTruthy();
+    expect(callsTo(mock, "GET", `${EVIDENCE}?run=12&page=2`)).toHaveLength(1);
+  });
+
+  test("a failed later evidence page shows an error and never the empty text", async () => {
+    stubApi(
+      base({
+        [`GET ${EVIDENCE}`]: () =>
+          json({ run: 12, count: 2, next: `http://localhost${EVIDENCE}?run=12&page=2`, previous: null, results: [POSTING], courses: [] }),
+        [`GET ${EVIDENCE}?run=12&page=2`]: () => json({ error: { code: "unavailable", message: "Page two is down." } }, 503),
+      }),
+    );
+    renderDetail();
+    expect((await screen.findByRole("alert")).textContent).toContain("Page two is down.");
+    expect(screen.queryByText("No postings for this skill yet.")).toBeNull();
+  });
+
   test("says so when no posting backs the skill", async () => {
-    stubApi(base({ [`GET ${EVIDENCE}`]: () => json({ run: null, postings: [], courses: [] }) }));
+    stubApi(base({ [`GET ${EVIDENCE}`]: () => json({ run: null, count: 0, next: null, previous: null, results: [], courses: [] }) }));
     renderDetail();
     expect(await screen.findByText("No postings for this skill yet.")).toBeTruthy();
   });
@@ -673,5 +702,131 @@ describe("SkillDetail", () => {
     await waitFor(() => expect(callsTo(mock, "PATCH", SKILL)).toHaveLength(1));
     expect((screen.getByRole("button", { name: "Save skill" }) as HTMLButtonElement).disabled).toBe(true);
     finish(json(skill({ version: 3 })));
+  });
+});
+
+describe("SkillDetail interactions: drafts and automatic refreshes", () => {
+  const conflict = (current: unknown) =>
+    json({ error: { code: "version_conflict", message: "Skill changed." }, current }, 409);
+
+  test("an automatic refresh keeps the unsaved edit and the next save sends the version it started from", async () => {
+    let current = skill();
+    const mock = stubApi(
+      base({ [`GET ${SKILL}`]: () => json(current), [`PATCH ${SKILL}`]: () => conflict(skill({ version: 3 })) }),
+    );
+    const { rescored } = renderDetail();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.type(screen.getByLabelText("Description"), " Mine.");
+    // Another reviewer changed the skill while a run was going.
+    current = skill({ name: "PyTorch 2", version: 3 });
+    rescored(1);
+    expect(await screen.findByRole("heading", { name: "PyTorch 2", level: 2 })).toBeTruthy();
+    expect((screen.getByLabelText("Description") as HTMLTextAreaElement).value).toBe("Deep learning framework. Mine.");
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("PyTorch");
+
+    await user.click(screen.getByRole("button", { name: "Save skill" }));
+    await waitFor(() => expect(callsTo(mock, "PATCH", SKILL)).toHaveLength(1));
+    expect(bodyOf(callsTo(mock, "PATCH", SKILL)[0] as [string, RequestInit])).toEqual({
+      version: 2,
+      description: "Deep learning framework. Mine.",
+    });
+    expect((await screen.findByRole("alert")).textContent).toContain("Skill changed.");
+  });
+
+  test("Cancel drops the draft and the next edit starts from the current values", async () => {
+    let current = skill();
+    stubApi(base({ [`GET ${SKILL}`]: () => json(current) }));
+    const { rescored } = renderDetail();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.type(screen.getByLabelText("Description"), " Mine.");
+    current = skill({ description: "Changed elsewhere.", version: 3 });
+    rescored(1);
+    await waitFor(() => expect(dd("Description")).toBe("Changed elsewhere."));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    expect((screen.getByLabelText("Description") as HTMLTextAreaElement).value).toBe("Changed elsewhere.");
+  });
+
+  test("an automatic refresh keeps the override draft and the save sends the score version it started from", async () => {
+    let current = skill();
+    const mock = stubApi(
+      base({
+        [`GET ${SKILL}`]: () => json(current),
+        [`POST ${SKILL}/override`]: () =>
+          json({ error: { code: "version_conflict", message: "Score changed." }, current: score({ version: 2 }) }, 409),
+      }),
+    );
+    const { rescored } = renderDetail();
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Override total"), "0.9");
+    await user.type(screen.getByLabelText("Override reason"), "Board asked");
+    current = skill({ score: score({ override_total: 0.7, override_reason: "Other", version: 2 }) });
+    rescored(1);
+    await screen.findByText(/override 0\.70/);
+    expect((screen.getByLabelText("Override total") as HTMLInputElement).value).toBe("0.9");
+    expect((screen.getByLabelText("Override reason") as HTMLInputElement).value).toBe("Board asked");
+
+    await user.click(screen.getByRole("button", { name: "Save override" }));
+    await waitFor(() => expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(1));
+    expect(bodyOf(callsTo(mock, "POST", `${SKILL}/override`)[0] as [string, RequestInit])).toMatchObject({ run: 12, version: 1 });
+  });
+
+  test("the override cannot be saved until the finished run's score has loaded", async () => {
+    let release: (r: Response) => void = () => {};
+    let reads = 0;
+    const mock = stubApi(
+      base({
+        [`GET ${SKILL}`]: () =>
+          reads++ === 0 ? json(skill()) : (new Promise<Response>((r) => (release = r)) as unknown as Response),
+        [`POST ${SKILL}/override`]: () => json(score()),
+      }),
+    );
+    const { rescored } = renderDetail();
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Override total"), "0.9");
+    await user.type(screen.getByLabelText("Override reason"), "Why");
+    rescored(1);
+    await waitFor(() => expect(reads).toBe(2));
+    expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Clear override" }) as HTMLButtonElement).disabled).toBe(true);
+    release(json(skill({ score: score({ id: 701, run: 13, total: 0.5 }) })));
+    await screen.findByText(/Computed total 0\.50/);
+    expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).disabled).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Save override" }));
+    await waitFor(() => expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(1));
+    expect(bodyOf(callsTo(mock, "POST", `${SKILL}/override`)[0] as [string, RequestInit])).toMatchObject({ run: 13 });
+  });
+
+  test("the improve instruction survives an automatic refresh", async () => {
+    stubApi(base());
+    const { rescored } = renderDetail();
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Instruction"), "Shorter");
+    rescored(1);
+    await waitFor(() => expect(screen.getByLabelText("Instruction")).toBeTruthy());
+    expect((screen.getByLabelText("Instruction") as HTMLTextAreaElement).value).toBe("Shorter");
+  });
+
+  test("a successful save closes the form and the override form starts clean after an override", async () => {
+    let current = skill();
+    stubApi(
+      base({
+        [`GET ${SKILL}`]: () => json(current),
+        [`POST ${SKILL}/override`]: () => {
+          current = skill({ score: score({ override_total: 0.9, override_reason: "Board asked", version: 2 }) });
+          return json(current.score);
+        },
+      }),
+    );
+    renderDetail();
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Override total"), "0.9");
+    await user.type(screen.getByLabelText("Override reason"), "Board asked");
+    await user.click(screen.getByRole("button", { name: "Save override" }));
+    await screen.findByText(/override 0\.90/);
+    await waitFor(() => expect((screen.getByLabelText("Override reason") as HTMLInputElement).value).toBe(""));
+    expect((screen.getByLabelText("Override total") as HTMLInputElement).value).toBe("0.9");
   });
 });

@@ -62,9 +62,11 @@ def skills_for(department_id, ids=None):
     return rows
 
 
+def tagged_posting_ids(skill_id, run_id):
+    tags = PostingTag.objects.filter(skill_id=skill_id, run_id=run_id)
+    return tags.order_by("posting_id").values_list("posting_id", flat=True)
+
+
 def skill_evidence(skill_id, run_id, limit=None):
-    ids = PostingTag.objects.filter(skill_id=skill_id, run_id=run_id).order_by(
-        "posting_id"
-    )
-    ids = list(ids.values_list("posting_id", flat=True)[:limit])
+    ids = list(tagged_posting_ids(skill_id, run_id)[:limit])
     return {"postings": list(posting_evidence(run_id, ids)), "courses": []}

@@ -66,7 +66,6 @@ export type Posting = {
   source: string;
   posted_at: string | null;
 };
-export type Evidence = { run: number | null; postings: Posting[]; courses: unknown[] };
 
 type Choice = { value: string; label: string };
 export const STATUSES: SkillStatus[] = ["candidate", "active", "watch", "retired"];

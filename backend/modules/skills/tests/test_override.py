@@ -295,25 +295,43 @@ def test_evidence_defaults_to_the_latest_run_and_hides_the_posting_text(runs, sc
     assert response.status_code == 200
     body = response.json()
     assert (body["run"], body["courses"]) == (scored.run, [])
-    assert [p["title"] for p in body["postings"]] == ["Engineer 1", "Engineer 2"]
-    first = body["postings"][0]
+    assert set(body) == {"run", "count", "next", "previous", "results", "courses"}
+    assert (body["count"], body["next"], body["previous"]) == (2, None, None)
+    assert [p["title"] for p in body["results"]] == ["Engineer 1", "Engineer 2"]
+    first = body["results"][0]
     assert set(first) == {"id", "title", "company", "url", "source", "posted_at"}
     assert first["url"] == "https://example.test/acme/1"
     assert "text" not in str(body)
 
 
-def test_evidence_can_name_a_run_and_caps_at_fifty(runs, web, cs_skills):
+def test_evidence_pages_reach_every_posting_of_one_run(runs, web, cs_skills):
     web.greenhouse("acme", *[(str(n), "Python.") for n in range(60)])
     started = runs.start()
     runs.execute(started)
-    body = evidence(runs, "python", runs.faculty, run=started.run).json()
-    assert len(body["postings"]) == 50
+    body = evidence(runs, "python", runs.faculty).json()
+    assert (body["run"], body["count"], len(body["results"])) == (started.run, 60, 50)
+    # The next page names the run, so a newer run cannot shift the pages.
+    assert f"run={started.run}" in body["next"] and "page=2" in body["next"]
+    later = runs.start()
+    runs.execute(later)
+    path = body["next"].split("/api/v2", 1)[1]
+    second = runs.client(runs.faculty).get(f"/api/v2{path}").json()
+    assert (second["run"], second["next"], len(second["results"])) == (
+        started.run,
+        None,
+        10,
+    )
+    seen = {p["id"] for p in body["results"] + second["results"]}
+    assert len(seen) == 60
 
 
 def test_evidence_before_any_run_is_empty(runs, cs_skills):
     assert evidence(runs, "python", runs.faculty).json() == {
         "run": None,
-        "postings": [],
+        "count": 0,
+        "next": None,
+        "previous": None,
+        "results": [],
         "courses": [],
     }
 
@@ -371,3 +389,8 @@ def test_an_out_of_range_number_or_an_unknown_key_is_a_400(runs, scored, body):
         key in response.content.decode() for key in ODD_KEYS
     )
     assert runs.scores(scored)["sql"].override_total is None
+
+
+@pytest.mark.parametrize("page", ["9" * 4301, "0", "x"])
+def test_evidence_with_a_bad_page_is_not_found(runs, scored, page):
+    assert evidence(runs, "python", runs.faculty, page=page).status_code == 404

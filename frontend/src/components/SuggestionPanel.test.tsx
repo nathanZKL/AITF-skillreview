@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { SuggestionPanel } from "./SuggestionPanel";
@@ -244,5 +244,92 @@ describe("SuggestionPanel", () => {
     expect((screen.getByRole("button", { name: "Accept" }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole("button", { name: "Reject" }) as HTMLButtonElement).disabled).toBe(true);
     finish(json({ id: 88 }));
+  });
+});
+
+describe("SuggestionPanel interactions", () => {
+  const OTHER_LIST = "/api/v2/suggestions?item_type=skill&item_id=89&status=pending";
+  const listReads = (mock: ReturnType<typeof stubApi>, url: string) =>
+    mock.mock.calls.filter(([u, i]) => String(u) === url && !i?.method).length;
+
+  const pendingAccept = () => {
+    let finish: (r: Response) => void = () => {};
+    const mock = stubApi({
+      [LIST]: () => json(page([suggestion()])),
+      [`GET ${OTHER_LIST}`]: () => json(page([suggestion({ id: 7, instruction: "Other item" })])),
+      [`POST /api/v2${BASE}/5/accept`]: () => new Promise<Response>((r) => (finish = r)) as unknown as Response,
+      [`POST /api/v2${BASE}/5/reject`]: () => new Promise<Response>((r) => (finish = r)) as unknown as Response,
+    });
+    return { mock, finish: (r: Response) => act(async () => finish(r)) };
+  };
+  const otherItem = (view: ReturnType<typeof renderPanel>) =>
+    view.rerender(
+      <SuggestionPanel
+        itemType="skill"
+        itemId={89}
+        version={1}
+        current={CURRENT}
+        labels={LABELS}
+        actionBase="/skills/89/suggestions"
+        onApplied={view.onApplied}
+        onConflict={view.onConflict}
+      />,
+    );
+
+  test("the busy state of one item does not disable the buttons of the next item", async () => {
+    const { mock } = pendingAccept();
+    const view = renderPanel();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Accept" }));
+    await waitFor(() => expect(mock.mock.calls.filter(([, i]) => i?.method === "POST")).toHaveLength(1));
+    otherItem(view);
+    await screen.findByText(/Other item/);
+    expect((screen.getByRole("button", { name: "Accept" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  test("an accept reply that arrives after the item changed neither reloads nor changes the new item's panel", async () => {
+    const { mock, finish } = pendingAccept();
+    const view = renderPanel();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Accept" }));
+    otherItem(view);
+    await screen.findByText(/Other item/);
+    const reads = listReads(mock, OTHER_LIST);
+    await finish(json({ id: 88 }));
+    expect(listReads(mock, OTHER_LIST)).toBe(reads);
+    expect(screen.getByText(/Other item/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Accept" })).toBeTruthy();
+  });
+
+  test("a conflict reply that arrives after the item changed shows no notice on the new item", async () => {
+    const { finish } = pendingAccept();
+    const view = renderPanel();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Reject" }));
+    otherItem(view);
+    await screen.findByText(/Other item/);
+    await finish(json({ error: { code: "version_conflict", message: "Already resolved." }, current: suggestion() }, 409));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("a failed reply that arrives after the panel was removed changes nothing", async () => {
+    const { finish } = pendingAccept();
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const view = renderPanel();
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Accept" }));
+    view.unmount();
+    await finish(json({ error: { code: "x", message: "stop" } }, 400));
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  test("an accept that finishes after the item changed still tells the owner it was applied", async () => {
+    const { finish } = pendingAccept();
+    const view = renderPanel();
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Accept" }));
+    otherItem(view);
+    await screen.findByText(/Other item/);
+    await finish(json({ id: 88 }));
+    expect(view.onApplied).toHaveBeenCalledWith({ id: 88 });
   });
 });

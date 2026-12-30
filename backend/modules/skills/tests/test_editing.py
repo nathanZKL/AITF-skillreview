@@ -440,11 +440,12 @@ def test_a_plain_unknown_field_name_is_named(access, cs_skills):
     }
 
 
+@pytest.mark.parametrize("digits", [40, 4301])
 @pytest.mark.parametrize("path", ["", "/scores", "/evidence"])
-def test_an_id_too_big_for_the_table_is_not_found(access, cs_skills, path):
-    response = client(access[2]).get(f"/api/v2/skills/{'9' * 40}{path}")
+def test_an_id_too_big_for_the_table_is_not_found(access, cs_skills, path, digits):
+    response = client(access[2]).get(f"/api/v2/skills/{'9' * digits}{path}")
     assert response.status_code == 404, response.content
     response = client(access[2]).patch(
-        f"/api/v2/skills/{'9' * 40}", {"version": 1, "name": "x"}, format="json"
+        f"/api/v2/skills/{'9' * digits}", {"version": 1, "name": "x"}, format="json"
     )
     assert response.status_code == 404, response.content

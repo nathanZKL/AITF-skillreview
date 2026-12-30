@@ -489,12 +489,13 @@ def test_accept_and_reject_refuse_unknown_keys(
     assert status_of(improving, python)["status"] == "pending"
 
 
+@pytest.mark.parametrize("digits", [40, 4301])
 @pytest.mark.parametrize("verb", ["accept", "reject"])
 def test_a_suggestion_id_too_long_for_the_table_is_not_found(
-    improving, python, suggested, verb
+    improving, python, suggested, verb, digits
 ):
     response = improving.client().post(
-        f"/api/v2/skills/{python.pk}/suggestions/{'9' * 40}/{verb}",
+        f"/api/v2/skills/{python.pk}/suggestions/{'9' * digits}/{verb}",
         {"version": 1, **({"suggestion_version": 1} if verb == "accept" else {})},
         format="json",
     )
