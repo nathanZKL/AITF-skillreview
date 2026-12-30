@@ -690,3 +690,23 @@ def test_a_collection_error_fails_run_and_job(runs, web, cs_skills):
     assert_ended(runs, started, "failed")
     assert runs.run(started)["message"] == "Every job source failed."
     assert runs.job(started)["message"] == "Every job source failed."
+
+
+def test_a_delivery_that_lost_the_lock_does_not_write_the_skills_snapshot(
+    runs, web, cs_skills, monkeypatch
+):
+    web.greenhouse("acme", ("1", "Python and SQL."))
+    started = runs.start()
+    original = pipeline._thresholds
+    with other_connection() as redelivery:
+
+        def take_over(settings):
+            connection.close()
+            take_lock(redelivery, started.job)
+            return original(settings)
+
+        monkeypatch.setattr(pipeline, "_thresholds", take_over)
+        with pytest.raises(jobs.JobLockLost):
+            runs.execute(started)
+    assert not RunSkills.objects.filter(run_id=started.run).exists()
+    assert finish_events(runs, started) == []

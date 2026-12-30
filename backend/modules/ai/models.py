@@ -36,6 +36,7 @@ class Suggestion(models.Model):
     item_type = models.CharField(max_length=32)
     item_id = models.CharField(max_length=64)
     item_version = models.PositiveIntegerField()
+    version = models.PositiveIntegerField(default=1)
     instruction = models.TextField()
     proposed = models.JSONField()
     status = models.CharField(

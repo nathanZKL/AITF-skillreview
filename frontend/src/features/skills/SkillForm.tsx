@@ -13,12 +13,14 @@ type Props = {
 
 const SAME = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 
-// One alias per line or comma separated; blanks are dropped.
-export const parseAliases = (text: string) =>
+// One alias per line, so an alias with a comma stays whole; blanks are dropped.
+const parseAliases = (text: string) =>
   text
-    .split(/[\n,]/)
+    .split("\n")
     .map((a) => a.trim())
     .filter(Boolean);
+
+const aliasText = (skill?: Skill) => (skill?.aliases ?? []).join("\n");
 
 function NotSetSelect({
   label,
@@ -49,7 +51,7 @@ export function SkillForm({ skill, submitLabel, onSubmit, onCancel }: Props) {
   const [name, setName] = useState(skill?.name ?? "");
   const [key, setKey] = useState("");
   const [description, setDescription] = useState(skill?.description ?? "");
-  const [aliases, setAliases] = useState((skill?.aliases ?? []).join("\n"));
+  const [aliases, setAliases] = useState(aliasText(skill));
   const [status, setStatus] = useState<string>(skill?.status ?? "candidate");
   const [expert, setExpert] = useState(skill?.expert == null ? "" : String(skill.expert));
   const [dimension, setDimension] = useState(skill?.dimension ?? "");
@@ -96,6 +98,9 @@ export function SkillForm({ skill, submitLabel, onSubmit, onCancel }: Props) {
         actions: skill.actions ?? [],
       };
       payload = Object.fromEntries(Object.entries(wanted).filter(([k, v]) => !SAME(v, before[k])));
+      // Untouched text is not re-sent, so stored values are never reshaped by parsing.
+      if (aliases === aliasText(skill)) delete payload.aliases;
+      if (name === skill.name) delete payload.name;
     } else {
       payload = { ...wanted };
       if (key.trim()) payload.key = key.trim();
@@ -125,7 +130,7 @@ export function SkillForm({ skill, submitLabel, onSubmit, onCancel }: Props) {
       <Field label="Description">
         <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={3} />
       </Field>
-      <Field label="Aliases" hint="One per line or comma separated.">
+      <Field label="Aliases" hint="One per line.">
         <textarea value={aliases} onChange={(e) => setAliases(e.target.value)} rows={3} />
       </Field>
       <div className="field-row">

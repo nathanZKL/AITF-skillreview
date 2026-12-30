@@ -276,6 +276,11 @@ def suggested(improving, python, model):
 
 
 def post(improving, skill, suggestion, verb, user=None, **body):
+    """Accept sends both versions seen; reject sends the suggestion's."""
+    if verb == "reject":
+        body.setdefault("version", suggestion["version"])
+    elif body.get("version") is not None:
+        body.setdefault("suggestion_version", suggestion["version"])
     return improving.client(user).post(
         f"/api/v2/skills/{skill.pk}/suggestions/{suggestion['id']}/{verb}",
         body,
@@ -335,17 +340,63 @@ def test_accept_refuses_a_suggestion_made_for_an_older_version(
     assert Skill.objects.get(pk=python.pk).name == "Python"
 
 
-def test_accept_needs_a_version(improving, python, suggested):
+def test_accept_needs_both_versions(improving, python, suggested):
     assert post(improving, python, suggested, "accept").status_code == 400
+    assert (
+        post(
+            improving, python, suggested, "accept", version=1, suggestion_version=None
+        ).status_code
+        == 400
+    )
+    assert post(improving, python, suggested, "reject", version=None).status_code == 400
+    assert post(improving, python, suggested, "reject", version="1").status_code == 400
+    assert status_of(improving, python)["status"] == "pending"
+
+
+def test_accept_with_a_stale_suggestion_version_is_a_409_with_the_suggestion(
+    improving, python, suggested
+):
+    response = post(
+        improving, python, suggested, "accept", version=1, suggestion_version=5
+    )
+    assert response.status_code == 409
+    assert response.json()["current"] == status_of(improving, python)
+    assert Skill.objects.get(pk=python.pk).version == 1
+    assert status_of(improving, python)["status"] == "pending"
 
 
 def test_a_resolved_suggestion_cannot_be_accepted_or_rejected_again(
     improving, python, suggested
 ):
     assert post(improving, python, suggested, "accept", version=1).status_code == 200
-    assert post(improving, python, suggested, "accept", version=2).status_code == 400
-    assert post(improving, python, suggested, "reject").status_code == 400
+    again = post(improving, python, suggested, "accept", version=2)
+    assert again.status_code == 409
+    assert again.json()["current"]["status"] == "accepted"
+    assert again.json()["current"]["version"] == 2
+    second = post(improving, python, suggested, "reject")
+    assert second.status_code == 409
+    assert second.json()["current"]["status"] == "accepted"
     assert Skill.objects.get(pk=python.pk).version == 2
+
+
+def test_two_reviewers_resolving_one_suggestion_get_a_409_on_the_second(
+    improving, python, suggested
+):
+    assert post(improving, python, suggested, "reject").status_code == 200
+    response = post(improving, python, suggested, "reject")
+    assert response.status_code == 409
+    assert response.json()["current"]["status"] == "rejected"
+    assert Skill.objects.get(pk=python.pk).version == 1
+
+
+def test_reject_with_a_stale_version_is_a_409_and_leaves_it_pending(
+    improving, python, suggested
+):
+    response = post(improving, python, suggested, "reject", version=4)
+    assert response.status_code == 409
+    assert response.json()["current"] == status_of(improving, python)
+    assert status_of(improving, python)["status"] == "pending"
+    assert Skill.objects.get(pk=python.pk).version == 1
 
 
 def test_reject_resolves_without_changing_the_skill(
@@ -409,3 +460,42 @@ def test_a_reply_with_nul_or_an_unpaired_surrogate_fails_the_job(
     job = improving.job()
     assert job["status"] == "failed" and "reply" in job["message"]
     assert improving.suggestions(python) == []
+
+
+@pytest.mark.parametrize(
+    "body", [{"surprise": 1}, {"\ud800": 1}, {"a\x00b": 1}, {"version": 10**30}]
+)
+def test_start_refuses_unknown_keys_and_huge_numbers(improving, python, body):
+    response = improving.start(python, **body)
+    assert response.status_code == 400, response.content
+    assert "\ud800" not in response.content.decode()
+    assert improving.queued == []
+
+
+@pytest.mark.parametrize("verb", ["accept", "reject"])
+@pytest.mark.parametrize("extra", [{"surprise": 1}, {"\ud800": 1}])
+def test_accept_and_reject_refuse_unknown_keys(
+    improving, python, suggested, verb, extra
+):
+    body = {"version": 1}
+    if verb == "accept":
+        body["suggestion_version"] = 1
+    response = improving.client().post(
+        f"/api/v2/skills/{python.pk}/suggestions/{suggested['id']}/{verb}",
+        json.dumps({**body, **extra}),
+        content_type="application/json",
+    )
+    assert response.status_code == 400, response.content
+    assert status_of(improving, python)["status"] == "pending"
+
+
+@pytest.mark.parametrize("verb", ["accept", "reject"])
+def test_a_suggestion_id_too_long_for_the_table_is_not_found(
+    improving, python, suggested, verb
+):
+    response = improving.client().post(
+        f"/api/v2/skills/{python.pk}/suggestions/{'9' * 40}/{verb}",
+        {"version": 1, **({"suggestion_version": 1} if verb == "accept" else {})},
+        format="json",
+    )
+    assert response.status_code == 404, response.content

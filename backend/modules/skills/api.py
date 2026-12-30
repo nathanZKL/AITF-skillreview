@@ -19,6 +19,8 @@ from .serializers import ScoreSerializer, SkillSerializer
 
 EVIDENCE_LIMIT = 50
 INSTRUCTION_LIMIT = 2000
+MAX_INT = 2**31 - 1  # the largest version a PositiveIntegerField holds
+MAX_ID = 2**63 - 1
 
 
 def _body(request):
@@ -27,9 +29,9 @@ def _body(request):
     return dict(request.data)
 
 
-def _int(body, name, minimum=1):
+def _int(body, name, maximum=MAX_INT):
     value = body.pop(name, None)
-    if type(value) is not int or value < minimum:
+    if type(value) is not int or not 1 <= value <= maximum:
         raise ValidationError({name: ["Must be a whole number."]})
     return value
 
@@ -85,12 +87,14 @@ class SkillViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericView
     def override(self, request, pk=None):
         skill = self.get_object()
         body = _body(request)
-        run = _int(body, "run")
+        run = _int(body, "run", MAX_ID)
         version = _int(body, "version")
         if "total" not in body:
             raise ValidationError({"total": ["This field is required."]})
+        total, reason = body.pop("total"), body.pop("reason", "")
+        editing.refuse_unknown(body)
         score = editing.set_override(
-            skill.pk, run, body["total"], body.get("reason", ""), version, request.user
+            skill.pk, run, total, reason, version, request.user
         )
         return Response(score)
 
@@ -131,7 +135,8 @@ class SkillViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericView
         skill = self.get_object()
         body = _body(request)
         version = _int(body, "version")
-        instruction = body.get("instruction")
+        instruction = body.pop("instruction", None)
+        editing.refuse_unknown(body)
         if type(instruction) is not str or not (
             0 < len(instruction.strip()) <= INSTRUCTION_LIMIT
         ):
@@ -160,10 +165,17 @@ class SkillViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericView
     )
     def accept(self, request, pk=None, suggestion_id=None):
         skill = self.get_object()
-        version = _int(_body(request), "version")
+        body = _body(request)
+        version = _int(body, "version")
+        suggestion_version = _int(body, "suggestion_version")
+        editing.refuse_unknown(body)
         return Response(
             editing.accept_suggestion(
-                skill.pk, int(suggestion_id), version, request.user
+                skill.pk,
+                int(suggestion_id),
+                version,
+                suggestion_version,
+                request.user,
             )
         )
 
@@ -174,7 +186,11 @@ class SkillViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericView
     )
     def reject(self, request, pk=None, suggestion_id=None):
         skill = self.get_object()
-        get_suggestion(int(suggestion_id), "skill", skill.pk)
+        body = _body(request)
+        version = _int(body, "version")
+        editing.refuse_unknown(body)
+        suggestion_id = int(suggestion_id)
+        get_suggestion(suggestion_id, "skill", skill.pk)
         return Response(
-            resolve_suggestion(int(suggestion_id), "rejected", request.user)
+            resolve_suggestion(suggestion_id, "rejected", request.user, version)
         )

@@ -45,10 +45,10 @@ type Mock = ReturnType<typeof stubApi>;
 const calls = (mock: Mock, method: string, url: string) =>
   mock.mock.calls.filter(([u, init]) => String(u) === url && (init?.method ?? "GET") === method);
 
-const renderPage = () =>
+const renderPage = (entry = "/skills") =>
   render(
     <AuthProvider>
-      <MemoryRouter initialEntries={["/skills"]}>
+      <MemoryRouter initialEntries={[entry]}>
         <SkillsPage />
       </MemoryRouter>
     </AuthProvider>,
@@ -192,7 +192,7 @@ const cellTexts = (row: HTMLElement) =>
 const tableRows = () =>
   within(screen.getByRole("table")).getAllByRole("row").slice(1).map(cellTexts);
 
-const PYTORCH_ROW = ["4", "PyTorch", "0.26", "0.03", "0.50 (not enough data)", "0.50", "0.00"];
+const PYTORCH_ROW = ["1", "PyTorch", "0.26", "0.03", "0.50 (not enough data)", "0.50", "0.00"];
 const KUBERNETES_ROW = ["—", "Kubernetes", "—", "—", "—", "—", "—"];
 
 const pickMechanics = (user: ReturnType<typeof userEvent.setup>) =>
@@ -1062,5 +1062,97 @@ describe("SkillsPage Start run and polling", () => {
       expect(screen.getByText("No run yet.")).toBeTruthy();
       expect(screen.queryByRole("alert")).toBeNull();
     });
+
+    test("a late skills refresh after a create does not replace the other department's list", async () => {
+      const user = setup();
+      const created = skill({ id: 91, key: "docker", name: "Docker", score: null });
+      let skillCalls = 0;
+      let finishRefresh: (res: Response) => void = () => {};
+      scene(
+        { user: me([CS, ME]), runs: [] },
+        {
+          ...meExtras(),
+          [`GET ${SKILLS_3}`]: () =>
+            skillCalls++ === 0
+              ? json(page([PYTORCH]))
+              : new Promise<Response>((resolve) => {
+                  finishRefresh = resolve;
+                }),
+          "POST /api/v2/skills": () => json(created, 201),
+          "GET /api/v2/skills/91": () => json(created),
+          "GET /api/v2/skills/91/scores": () => json(page([])),
+          "GET /api/v2/skills/91/evidence": () => json({ run: null, postings: [], courses: [] }),
+          "GET /api/v2/suggestions?item_type=skill&item_id=91&status=pending": () => json(page([])),
+        },
+      );
+      renderPage();
+      await screen.findByText("PyTorch");
+      await user.click(screen.getByRole("button", { name: "New skill" }));
+      await user.type(within(screen.getByRole("dialog")).getByLabelText("Name"), "Docker");
+      await user.click(screen.getByRole("button", { name: "Create skill" }));
+      await waitFor(() => expect(skillCalls).toBe(2));
+
+      await pickMechanics(user);
+      await screen.findByText("CAD");
+      await act(async () => finishRefresh(json(page([PYTORCH, created]))));
+      await flush();
+
+      expect(tableRows()).toHaveLength(1);
+      expect(screen.getByText("CAD")).toBeTruthy();
+    });
+
+    test("a create that finishes after the department changed opens nothing and refreshes nothing", async () => {
+      const user = setup();
+      let finishPost: (res: Response) => void = () => {};
+      const { mock } = scene(
+        { user: me([CS, ME]), runs: [] },
+        {
+          ...meExtras(),
+          "POST /api/v2/skills": () =>
+            new Promise<Response>((resolve) => {
+              finishPost = resolve;
+            }),
+        },
+      );
+      renderPage();
+      await screen.findByText("PyTorch");
+      await user.click(screen.getByRole("button", { name: "New skill" }));
+      await user.type(within(screen.getByRole("dialog")).getByLabelText("Name"), "Docker");
+      await user.click(screen.getByRole("button", { name: "Create skill" }));
+      await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills")).toHaveLength(1));
+
+      await pickMechanics(user);
+      await screen.findByText("CAD");
+      await act(async () => finishPost(json(skill({ id: 91, key: "docker", name: "Docker", score: null }), 201)));
+      await flush();
+
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.queryByRole("heading", { name: "Docker", level: 2 })).toBeNull();
+      expect(calls(mock, "GET", SKILLS_3)).toHaveLength(1);
+      expect(tableRows()).toHaveLength(1);
+    });
+  });
+
+  test("a run that finishes while a skill is open reloads that skill, its history and evidence", async () => {
+    const { s, mock } = runningScene(
+      {},
+      {
+        "GET /api/v2/skills/88": () => json(PYTORCH),
+        "GET /api/v2/skills/88/scores": () => json(page([PYTORCH.score])),
+        "GET /api/v2/skills/88/evidence": () => json({ run: 12, postings: [], courses: [] }),
+        "GET /api/v2/suggestions?item_type=skill&item_id=88&status=pending": () => json(page([])),
+      },
+    );
+    renderPage("/skills?department=3&skill=88");
+    await screen.findByRole("heading", { name: "PyTorch", level: 2 });
+    expect(calls(mock, "GET", "/api/v2/skills/88")).toHaveLength(1);
+
+    s.run = run({ posting_count: 2300 });
+    s.job = job({ status: "succeeded", progress: 100 });
+    await tick(POLL_MS + 100);
+
+    await waitFor(() => expect(calls(mock, "GET", "/api/v2/skills/88")).toHaveLength(2));
+    expect(calls(mock, "GET", "/api/v2/skills/88/scores")).toHaveLength(2);
+    expect(calls(mock, "GET", "/api/v2/skills/88/evidence")).toHaveLength(2);
   });
 });

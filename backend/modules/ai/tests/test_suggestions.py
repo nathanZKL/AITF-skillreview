@@ -7,6 +7,7 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIClient
 
 from modules.ai import services
+from modules.history.services import VersionConflict
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
@@ -16,6 +17,7 @@ SHAPE = {
     "item_type",
     "item_id",
     "item_version",
+    "version",
     "instruction",
     "proposed",
     "status",
@@ -80,32 +82,33 @@ def test_get_returns_it_only_for_its_own_item(access):
 def test_resolve_sets_status_user_and_time_and_logs(access, changes, status):
     suggestion = make(access)
     admin = access[4]
-    resolved = services.resolve_suggestion(suggestion["id"], status, admin)
+    resolved = services.resolve_suggestion(suggestion["id"], status, admin, 1)
     assert resolved["status"] == status
     assert resolved["resolved_by"] == "admin"
     assert datetime.fromisoformat(resolved["resolved_at"])
     [event] = changes("suggestion", status)
     assert (event["before"], event["after"]) == (
-        {"status": "pending"},
-        {"status": status},
+        {"status": "pending", "version": 1},
+        {"status": status, "version": 2},
     )
     assert services.get_suggestion(suggestion["id"], "skill", "7") == resolved
 
 
 def test_a_resolved_suggestion_cannot_be_resolved_again(access):
     suggestion = make(access)
-    services.resolve_suggestion(suggestion["id"], "rejected", access[4])
+    services.resolve_suggestion(suggestion["id"], "rejected", access[4], 1)
+    with pytest.raises(VersionConflict) as caught:
+        services.resolve_suggestion(suggestion["id"], "accepted", access[4], 2)
+    assert caught.value.current["status"] == "rejected"
     with pytest.raises(ValidationError):
-        services.resolve_suggestion(suggestion["id"], "accepted", access[4])
-    with pytest.raises(ValidationError):
-        services.resolve_suggestion(make(access)["id"], "pending", access[4])
+        services.resolve_suggestion(make(access)["id"], "pending", access[4], 1)
 
 
 def test_resolve_joins_the_callers_transaction(access):
     suggestion = make(access)
     with pytest.raises(RuntimeError):
         with transaction.atomic():
-            services.resolve_suggestion(suggestion["id"], "accepted", access[4])
+            services.resolve_suggestion(suggestion["id"], "accepted", access[4], 1)
             raise RuntimeError
     assert services.get_suggestion(suggestion["id"], "skill", "7")["status"] == (
         "pending"
@@ -156,3 +159,62 @@ def test_create_refuses_nul_and_unpaired_surrogates(access, bad, where):
             cs.pk, "skill", "7", 3, instruction, proposed, faculty
         )
     assert get(access, faculty, item_type="skill", item_id="7").json()["count"] == 0
+
+
+def test_a_new_suggestion_is_version_one_and_resolving_bumps_it(access, changes):
+    suggestion = make(access)
+    assert suggestion["version"] == 1
+    resolved = services.resolve_suggestion(suggestion["id"], "rejected", access[4], 1)
+    assert resolved["version"] == 2
+    [event] = changes("suggestion", "rejected")
+    assert (event["before"], event["after"]) == (
+        {"status": "pending", "version": 1},
+        {"status": "rejected", "version": 2},
+    )
+
+
+@pytest.mark.parametrize("seen", [2, 99])
+def test_resolving_with_a_stale_version_conflicts_and_changes_nothing(access, seen):
+    suggestion = make(access)
+    with pytest.raises(VersionConflict) as caught:
+        services.resolve_suggestion(suggestion["id"], "accepted", access[4], seen)
+    assert caught.value.current == suggestion
+    assert services.get_suggestion(suggestion["id"], "skill", "7") == suggestion
+
+
+@pytest.mark.parametrize("seen", [None, 0, "1", True, 1.0, 2**31])
+def test_resolving_needs_a_whole_number_version(access, seen):
+    suggestion = make(access)
+    with pytest.raises(ValidationError):
+        services.resolve_suggestion(suggestion["id"], "accepted", access[4], seen)
+    assert services.get_suggestion(suggestion["id"], "skill", "7") == suggestion
+
+
+def test_list_filters_by_status_before_paging(access):
+    old = make(access)
+    for _ in range(51):
+        newer = make(access)
+        services.resolve_suggestion(newer["id"], "rejected", access[4], 1)
+    pending = get(access, access[2], item_type="skill", item_id="7", status="pending")
+    body = pending.json()
+    assert [row["id"] for row in body["results"]] == [old["id"]]
+    assert (body["count"], body["next"]) == (1, None)
+    everything = get(access, access[2], item_type="skill", item_id="7").json()
+    assert (everything["count"], len(everything["results"])) == (52, 50)
+    assert everything["next"]
+    rejected = get(access, access[2], item_type="skill", item_id="7", status="rejected")
+    assert rejected.json()["count"] == 51
+
+
+@pytest.mark.parametrize(
+    "status", ["", "done", "PENDING", "pending,accepted", "a\x00b"]
+)
+def test_list_refuses_an_unknown_status(access, status):
+    response = get(access, access[2], item_type="skill", item_id="7", status=status)
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize("bad", ["a\x00b", "x" * 65])
+def test_list_refuses_item_filters_the_table_cannot_hold(access, bad):
+    assert get(access, access[2], item_type="skill", item_id=bad).status_code == 400
+    assert get(access, access[2], item_type=bad, item_id="7").status_code == 400

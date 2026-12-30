@@ -1,6 +1,5 @@
 """Writes made by people: create, edit, override and accept a suggestion."""
 
-import math
 import re
 
 from django.db import IntegrityError, transaction
@@ -49,12 +48,20 @@ def check_text(field, *values):
         _fail(field, "Remove NUL characters and unpaired surrogates.")
 
 
+def refuse_unknown(names):
+    """400 for names a body must not carry, never echoing text that is not plain."""
+    names = sorted(names)
+    if not names:
+        return
+    if any(len(name) > 100 or not plain_text(name) for name in names):
+        raise ValidationError({"non_field_errors": ["Unknown field."]})
+    raise ValidationError({name: ["This field cannot be set."] for name in names})
+
+
 def _fraction(field, value):
-    if (
-        type(value) not in (int, float)
-        or not math.isfinite(value)
-        or not 0 <= value <= 1
-    ):
+    # Compared as given: no float conversion, so a huge int is refused, not an error.
+    # NaN and Infinity fail the range test.
+    if type(value) not in (int, float) or not 0 <= value <= 1:
         _fail(field, "Must be a number from 0 to 1.")
     return float(value)
 
@@ -63,8 +70,7 @@ def _clean(changes):
     """Validate editable fields and return them in their stored form."""
     if not isinstance(changes, dict):
         raise ValidationError("Expected an object.")
-    if unknown := sorted(set(changes) - EDITABLE):
-        raise ValidationError({name: ["This field cannot be set."] for name in unknown})
+    refuse_unknown(set(changes) - EDITABLE)
     clean = {}
     for field, value in changes.items():
         if field == "name":
@@ -232,14 +238,17 @@ def set_override(skill_id, run_id, total, reason, version, user):
         return dict(ScoreSerializer(score).data)
 
 
-def accept_suggestion(skill_id, suggestion_id, version, user):
+def accept_suggestion(skill_id, suggestion_id, version, suggestion_version, user):
     with transaction.atomic():
         skill = Skill.objects.select_for_update().filter(pk=skill_id).first()
         if skill is None:
             raise Http404
         suggestion = get_suggestion(suggestion_id, "skill", skill_id)
-        if suggestion["status"] != "pending":
-            raise ValidationError("This suggestion was already resolved.")
+        if (
+            suggestion["status"] != "pending"
+            or suggestion["version"] != suggestion_version
+        ):
+            raise VersionConflict(suggestion)
         if version != skill.version or suggestion["item_version"] != skill.version:
             raise VersionConflict(skill_dict(skill))
         result = update_skill(
@@ -249,5 +258,5 @@ def accept_suggestion(skill_id, suggestion_id, version, user):
             user,
             f"Accepted AI suggestion {suggestion_id}",
         )
-        resolve_suggestion(suggestion_id, "accepted", user)
+        resolve_suggestion(suggestion_id, "accepted", user, suggestion_version)
         return result

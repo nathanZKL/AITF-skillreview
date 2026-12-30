@@ -6,6 +6,8 @@ import { Table } from "./Table";
 export type Suggestion = {
   id: number;
   item_version: number;
+  /** The suggestion's own version; sent back when it is accepted or rejected. */
+  version: number;
   instruction: string;
   proposed: Record<string, unknown>;
   status: "pending" | "accepted" | "rejected";
@@ -39,6 +41,19 @@ export function formatValue(value: unknown): string {
   return String(value);
 }
 
+// Lists show one item per entry, so a comma inside an entry is not mistaken for a separator.
+function Value({ value }: { value: unknown }) {
+  if (Array.isArray(value) && value.length)
+    return (
+      <ul>
+        {value.map((v, i) => (
+          <li key={i}>{String(v)}</li>
+        ))}
+      </ul>
+    );
+  return <>{formatValue(value)}</>;
+}
+
 const messageOf = (e: unknown, fallback: string) => (e instanceof ApiError ? e.message : fallback);
 
 export function SuggestionPanel({
@@ -58,31 +73,45 @@ export function SuggestionPanel({
   const [busy, setBusy] = useState(false);
   const [reloads, setReloads] = useState(0);
   const reload = useCallback(() => setReloads((n) => n + 1), []);
-  const path = `/suggestions?item_type=${encodeURIComponent(itemType)}&item_id=${encodeURIComponent(String(itemId))}`;
+  const path = `/suggestions?item_type=${encodeURIComponent(itemType)}&item_id=${encodeURIComponent(String(itemId))}&status=pending`;
 
   useEffect(() => {
     let active = true;
-    apiGet<Paged<Suggestion>>(path).then(
-      (data) => {
+    // The server filters to pending before it pages; follow `next` so an older one is reachable.
+    void (async () => {
+      try {
+        const all: Suggestion[] = [];
+        let next: string | null = path;
+        while (next && active) {
+          const data: Paged<Suggestion> = await apiGet<Paged<Suggestion>>(next);
+          all.push(...data.results);
+          // `next` is an absolute URL; apiGet takes the path under /api/v2.
+          const url: URL | null = data.next ? new URL(data.next, window.location.origin) : null;
+          next = url && url.pathname.replace(/^\/api\/v2/, "") + url.search;
+        }
         if (!active) return;
-        setSuggestions(data.results.filter((s) => s.status === "pending"));
+        setSuggestions(all.filter((s) => s.status === "pending"));
         setError(null);
-      },
-      (e: unknown) => active && setError(messageOf(e, "Could not load suggestions.")),
-    );
+      } catch (e) {
+        if (!active) return;
+        // A failed page must not look like an empty list.
+        setSuggestions(null);
+        setError(messageOf(e, "Could not load suggestions."));
+      }
+    })();
     return () => {
       active = false;
     };
   }, [path, reloadKey, reloads]);
 
-  const resolve = async (id: number, verb: "accept" | "reject") => {
+  const resolve = async (s: Suggestion, verb: "accept" | "reject") => {
     setBusy(true);
     setError(null);
     setConflict(null);
     try {
       const result = await apiPost<unknown>(
-        `${actionBase}/${id}/${verb}`,
-        verb === "accept" ? { version } : undefined,
+        `${actionBase}/${s.id}/${verb}`,
+        verb === "accept" ? { version, suggestion_version: s.version } : { version: s.version },
       );
       if (verb === "accept") onApplied(result);
       reload();
@@ -119,16 +148,20 @@ export function SuggestionPanel({
             {Object.keys(s.proposed).map((field) => (
               <tr key={field}>
                 <th scope="row">{labels[field] ?? field}</th>
-                <td>{formatValue(current[field])}</td>
-                <td>{formatValue(s.proposed[field])}</td>
+                <td>
+                  <Value value={current[field]} />
+                </td>
+                <td>
+                  <Value value={s.proposed[field]} />
+                </td>
               </tr>
             ))}
           </Table>
           <div className="field-row">
-            <button type="button" className="button-primary" disabled={busy} onClick={() => void resolve(s.id, "accept")}>
+            <button type="button" className="button-primary" disabled={busy} onClick={() => void resolve(s, "accept")}>
               Accept
             </button>
-            <button type="button" disabled={busy} onClick={() => void resolve(s.id, "reject")}>
+            <button type="button" disabled={busy} onClick={() => void resolve(s, "reject")}>
               Reject
             </button>
           </div>

@@ -1,8 +1,12 @@
 """The one HTTP base every module API uses: session auth, paging, error envelope."""
 
+import json
+import re
+
 from rest_framework.authentication import SessionAuthentication as DRFSessionAuth
-from rest_framework.exceptions import APIException, PermissionDenied
+from rest_framework.exceptions import APIException, ParseError, PermissionDenied
 from rest_framework.pagination import PageNumberPagination
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
@@ -17,6 +21,39 @@ class SessionAuthentication(DRFSessionAuth):
 
 class Pagination(PageNumberPagination):
     page_size = 50
+
+
+JSON_MAX_BYTES = 1_048_576
+JSON_MAX_DEPTH = 32
+_JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', re.DOTALL)
+
+
+def _refuse_constant(name):
+    raise ValueError(f"{name} is not allowed.")
+
+
+class LimitedJSONParser(JSONParser):
+    """JSON of at most 1 MB and 32 levels, without NaN or Infinity."""
+
+    def parse(self, stream, media_type=None, parser_context=None):
+        raw = stream.read(JSON_MAX_BYTES + 1)
+        if len(raw) > JSON_MAX_BYTES:
+            raise ParseError("JSON body is too large.")
+        try:
+            text = raw.decode("utf-8")
+            # Counted by scanning, so a deep body never reaches the recursive parser.
+            depth = 0
+            for token in _JSON_TOKEN.finditer(text):
+                char = token.group()
+                if char in "[{":
+                    depth += 1
+                    if depth > JSON_MAX_DEPTH:
+                        raise ValueError("too deep")
+                elif char in "]}":
+                    depth -= 1
+            return json.loads(text, parse_constant=_refuse_constant)
+        except (ValueError, RecursionError):
+            raise ParseError("Invalid JSON.") from None
 
 
 class DepartmentRequired(APIException):
@@ -39,6 +76,7 @@ def department_param(value, user):
 class ApiViewMixin:
     authentication_classes = [SessionAuthentication]
     permission_classes = [IsAuthenticated]
+    parser_classes = [LimitedJSONParser, FormParser, MultiPartParser]
 
     def handle_exception(self, exc):
         if isinstance(exc, VersionConflict):

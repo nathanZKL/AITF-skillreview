@@ -26,7 +26,8 @@ function stubApi(handlers: Record<string, Handler>) {
 
 afterEach(() => vi.unstubAllGlobals());
 
-const LIST = "GET /api/v2/suggestions?item_type=skill&item_id=88";
+const LIST_URL = "/api/v2/suggestions?item_type=skill&item_id=88&status=pending";
+const LIST = `GET ${LIST_URL}`;
 const BASE = "/skills/88/suggestions";
 const LABELS = { name: "Name", aliases: "Aliases", description: "Description" };
 const CURRENT = { name: "PyTorch", aliases: ["torch"], description: "" };
@@ -37,6 +38,7 @@ const suggestion = (overrides: Record<string, unknown> = {}) => ({
   item_type: "skill",
   item_id: "88",
   item_version: 2,
+  version: 4,
   instruction: "Make it clearer",
   proposed: { name: "PyTorch library", aliases: ["torch", "pytorch"], description: "Deep learning." },
   status: "pending",
@@ -82,9 +84,11 @@ describe("SuggestionPanel", () => {
     expect(heads).toEqual(["Name", "Aliases", "Description"]);
     expect(cells).toEqual([
       ["PyTorch", "PyTorch library"],
-      ["torch", "torch, pytorch"],
+      ["torch", "torchpytorch"],
       ["not set", "Deep learning."],
     ]);
+    // Aliases are one list item each, so a comma inside an alias stays unambiguous.
+    expect(within(rows[1]).getAllByRole("listitem").map((i) => i.textContent)).toEqual(["torch", "torch", "pytorch"]);
   });
 
   test("lists only pending suggestions", async () => {
@@ -118,18 +122,20 @@ describe("SuggestionPanel", () => {
     await userEvent.setup().click(await screen.findByRole("button", { name: "Accept" }));
     await waitFor(() => expect(onApplied).toHaveBeenCalledWith({ id: 88, name: "PyTorch library", version: 3 }));
     const posts = mock.mock.calls.filter(([, init]) => init?.method === "POST");
-    expect(bodyOf(posts[0] as [string, RequestInit])).toEqual({ version: 2 });
+    expect(bodyOf(posts[0] as [string, RequestInit])).toEqual({ version: 2, suggestion_version: 4 });
     expect(await screen.findByText("No suggestions waiting.")).toBeTruthy();
   });
 
-  test("reject posts and reloads without applying anything", async () => {
+  test("reject posts the suggestion version and reloads without applying anything", async () => {
     let listed = 0;
-    stubApi({
+    const mock = stubApi({
       [LIST]: () => json(page(listed++ === 0 ? [suggestion()] : [])),
       [`POST /api/v2${BASE}/5/reject`]: () => json(suggestion({ status: "rejected" })),
     });
     const { onApplied } = renderPanel();
     await userEvent.setup().click(await screen.findByRole("button", { name: "Reject" }));
+    const posts = mock.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(bodyOf(posts[0] as [string, RequestInit])).toEqual({ version: 4 });
     expect(await screen.findByText("No suggestions waiting.")).toBeTruthy();
     expect(onApplied).not.toHaveBeenCalled();
   });
@@ -176,5 +182,67 @@ describe("SuggestionPanel", () => {
     stubApi({ [LIST]: () => json({ error: { code: "server_error", message: "Suggestions are down." } }, 500) });
     renderPanel();
     expect((await screen.findByRole("alert")).textContent).toContain("Suggestions are down.");
+  });
+
+  test("an older pending suggestion on a later page can be resolved", async () => {
+    const mock = stubApi({
+      [LIST]: () =>
+        json({ count: 2, next: `http://localhost${LIST_URL}&page=2`, previous: null, results: [suggestion({ id: 9, instruction: "Newest" })] }),
+      [`GET ${LIST_URL}&page=2`]: () =>
+        json({ count: 2, next: null, previous: null, results: [suggestion({ id: 3, instruction: "Oldest", version: 7 })] }),
+      [`POST /api/v2${BASE}/3/reject`]: () => json(suggestion({ id: 3, status: "rejected" })),
+    });
+    renderPanel();
+    expect(await screen.findByText(/Newest/)).toBeTruthy();
+    expect(await screen.findByText(/Oldest/)).toBeTruthy();
+    expect(screen.queryByText("No suggestions waiting.")).toBeNull();
+    const user = userEvent.setup();
+    await user.click(screen.getAllByRole("button", { name: "Reject" })[1]);
+    await waitFor(() => expect(mock.mock.calls.some(([, i]) => i?.method === "POST")).toBe(true));
+    const post = mock.mock.calls.find(([, i]) => i?.method === "POST") as [string, RequestInit];
+    expect(bodyOf(post)).toEqual({ version: 7 });
+  });
+
+  test("a failed later page shows an error and not an empty list", async () => {
+    stubApi({
+      [LIST]: () => json({ count: 2, next: `http://localhost${LIST_URL}&page=2`, previous: null, results: [suggestion()] }),
+      [`GET ${LIST_URL}&page=2`]: () => json({ error: { code: "unavailable", message: "Page failed." } }, 503),
+    });
+    renderPanel();
+    expect((await screen.findByRole("alert")).textContent).toContain("Page failed.");
+    expect(screen.queryByText("No suggestions waiting.")).toBeNull();
+  });
+
+  test("a stale suggestion conflict shows the notice and reload refreshes the list", async () => {
+    const mock = stubApi({
+      [LIST]: () => json(page([suggestion()])),
+      [`POST /api/v2${BASE}/5/reject`]: () =>
+        json({ error: { code: "version_conflict", message: "Already resolved." }, current: suggestion({ status: "accepted" }) }, 409),
+    });
+    const { onConflict } = renderPanel();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Reject" }));
+    const notice = await screen.findByRole("alert");
+    expect(notice.textContent).toContain("Already resolved.");
+    await user.click(within(notice).getByRole("button", { name: "Reload" }));
+    expect(onConflict).toHaveBeenCalled();
+    await waitFor(() =>
+      expect(mock.mock.calls.filter(([u, i]) => String(u).includes("/suggestions?") && !i?.method)).toHaveLength(2),
+    );
+  });
+
+  test("Accept and Reject are disabled while a resolve request is in flight", async () => {
+    let finish: (r: Response) => void = () => {};
+    const mock = stubApi({
+      [LIST]: () => json(page([suggestion()])),
+      [`POST /api/v2${BASE}/5/accept`]: () => new Promise<Response>((r) => (finish = r)) as unknown as Response,
+    });
+    renderPanel();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Accept" }));
+    await waitFor(() => expect(mock.mock.calls.filter(([, i]) => i?.method === "POST")).toHaveLength(1));
+    expect((screen.getByRole("button", { name: "Accept" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Reject" }) as HTMLButtonElement).disabled).toBe(true);
+    finish(json({ id: 88 }));
   });
 });

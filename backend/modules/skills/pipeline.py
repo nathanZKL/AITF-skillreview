@@ -116,7 +116,11 @@ def load_config(config_dir: Path) -> None:
             raise ValueError(f"{code}.yaml: skill id {min(clash)} is in core.yaml.")
     with transaction.atomic():
         for code, unit in active.items():
-            existing = {s.key: s for s in Skill.objects.filter(department=unit)}
+            # Locked first: a save in flight is seen as edited, not overwritten.
+            existing = {
+                s.key: s
+                for s in Skill.objects.select_for_update().filter(department=unit)
+            }
             for key, fields in {**core, **files.get(code, {})}.items():
                 skill = existing.get(key)
                 if skill is not None and skill.edited:
@@ -192,8 +196,9 @@ def _thresholds(settings):
     return recent, prior, minimum
 
 
-def _snapshot(run_id, department_id):
+def _snapshot(execution, run_id, department_id):
     with transaction.atomic():
+        execution.check_lock()
         row = RunSkills.objects.filter(run_id=run_id).first()
         if row:
             return row.skills
@@ -226,7 +231,7 @@ def _body(execution, run, collect_options):
     run_id = run["id"]
     recent_days, prior_days, min_count = _thresholds(run["settings"]["thresholds"])
     weights = run["settings"]["weights"]
-    snapshot = _snapshot(run_id, run["department_id"])
+    snapshot = _snapshot(execution, run_id, run["department_id"])
 
     def on_source(done, total):
         execution.progress(done * 70 // total, f"Collected {done} of {total} sources")

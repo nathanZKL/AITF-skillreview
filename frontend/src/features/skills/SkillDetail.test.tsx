@@ -31,7 +31,7 @@ afterEach(() => vi.unstubAllGlobals());
 const SKILL = "/api/v2/skills/88";
 const SCORES = `${SKILL}/scores`;
 const EVIDENCE = `${SKILL}/evidence`;
-const SUGGESTIONS = "/api/v2/suggestions?item_type=skill&item_id=88";
+const SUGGESTIONS = "/api/v2/suggestions?item_type=skill&item_id=88&status=pending";
 
 const page = (results: unknown[]) => ({ count: results.length, next: null, previous: null, results });
 const score = (overrides: Record<string, unknown> = {}) => ({
@@ -89,12 +89,18 @@ const base = (overrides: Record<string, Handler> = {}): Record<string, Handler> 
 
 const renderDetail = () => {
   const onChanged = vi.fn();
-  render(
+  const view = render(
     <MemoryRouter>
       <SkillDetail skillId={88} backTo="/skills" onChanged={onChanged} />
     </MemoryRouter>,
   );
-  return { onChanged };
+  const rescored = (rescoreKey: number) =>
+    view.rerender(
+      <MemoryRouter>
+        <SkillDetail skillId={88} backTo="/skills" onChanged={onChanged} rescoreKey={rescoreKey} />
+      </MemoryRouter>,
+    );
+  return { onChanged, rescored };
 };
 
 const bodyOf = (call: [RequestInfo | URL, RequestInit?]) => JSON.parse(String(call[1]?.body)) as Record<string, unknown>;
@@ -160,7 +166,7 @@ describe("SkillDetail", () => {
     await user.clear(screen.getByLabelText("Name"));
     await user.type(screen.getByLabelText("Name"), "PyTorch core");
     await user.clear(screen.getByLabelText("Aliases"));
-    await user.type(screen.getByLabelText("Aliases"), "torch, pytorch{Enter}lightning");
+    await user.type(screen.getByLabelText("Aliases"), "torch{Enter}pytorch{Enter}lightning");
     await user.type(screen.getByLabelText("Expert"), "0.5");
     await user.selectOptions(screen.getByLabelText("Dimension"), "Technical depth");
     await user.selectOptions(screen.getByLabelText("Target level"), "Applied");
@@ -445,5 +451,227 @@ describe("SkillDetail", () => {
     renderDetail();
     expect((await screen.findByRole("alert")).textContent).toContain("Skill not found.");
     expect(screen.getByRole("link", { name: "Back to skills" })).toBeTruthy();
+  });
+
+  test("after a conflict, reload resets the edit form to the reloaded values and version", async () => {
+    let current = skill({ version: 1 });
+    const mock = stubApi(
+      base({
+        [`GET ${SKILL}`]: () => json(current),
+        [`PATCH ${SKILL}`]: (init) => {
+          const body = JSON.parse(String(init?.body));
+          if (body.version === 1) {
+            current = skill({ name: "New", version: 2 });
+            return json({ error: { code: "version_conflict", message: "Skill changed." }, current }, 409);
+          }
+          return json(skill({ name: "New", version: 3, description: body.description }));
+        },
+      }),
+    );
+    renderDetail();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.type(screen.getByLabelText("Description"), " First try.");
+    await user.click(screen.getByRole("button", { name: "Save skill" }));
+    const notice = await screen.findByRole("alert");
+    await user.click(within(notice).getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("New"));
+    expect((screen.getByLabelText("Description") as HTMLTextAreaElement).value).toBe("Deep learning framework.");
+    await user.type(screen.getByLabelText("Description"), " Again.");
+    await user.click(screen.getByRole("button", { name: "Save skill" }));
+    await waitFor(() => expect(callsTo(mock, "PATCH", SKILL)).toHaveLength(2));
+    expect(bodyOf(callsTo(mock, "PATCH", SKILL)[1] as [string, RequestInit])).toEqual({
+      version: 2,
+      description: "Deep learning framework. Again.",
+    });
+  });
+
+  test("saving only a description keeps an alias that contains a comma", async () => {
+    const mock = stubApi(
+      base({
+        [`GET ${SKILL}`]: () => json(skill({ aliases: ["one, two"] })),
+        [`PATCH ${SKILL}`]: () => json(skill({ version: 3 })),
+      }),
+    );
+    renderDetail();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    expect((screen.getByLabelText("Aliases") as HTMLTextAreaElement).value).toBe("one, two");
+    await user.type(screen.getByLabelText("Description"), " More.");
+    await user.click(screen.getByRole("button", { name: "Save skill" }));
+    await waitFor(() => expect(callsTo(mock, "PATCH", SKILL)).toHaveLength(1));
+    expect(bodyOf(callsTo(mock, "PATCH", SKILL)[0] as [string, RequestInit])).toEqual({
+      version: 2,
+      description: "Deep learning framework. More.",
+    });
+  });
+
+  test("aliases are edited one per line and a comma stays inside its alias", async () => {
+    const mock = stubApi(
+      base({
+        [`GET ${SKILL}`]: () => json(skill({ aliases: ["one, two"] })),
+        [`PATCH ${SKILL}`]: () => json(skill({ version: 3 })),
+      }),
+    );
+    renderDetail();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.type(screen.getByLabelText("Aliases"), "{Enter}three, four");
+    await user.click(screen.getByRole("button", { name: "Save skill" }));
+    await waitFor(() => expect(callsTo(mock, "PATCH", SKILL)).toHaveLength(1));
+    expect(bodyOf(callsTo(mock, "PATCH", SKILL)[0] as [string, RequestInit])).toEqual({
+      version: 2,
+      aliases: ["one, two", "three, four"],
+    });
+  });
+
+  test("score history follows next so later scores can be read", async () => {
+    stubApi(
+      base({
+        [`GET ${SCORES}`]: () =>
+          json({ count: 2, next: `http://localhost${SCORES}?page=2`, previous: null, results: [score()] }),
+        [`GET ${SCORES}?page=2`]: () =>
+          json({ count: 2, next: null, previous: null, results: [score({ id: 699, run: 3, rank: 8 })] }),
+      }),
+    );
+    renderDetail();
+    const table = await screen.findByRole("table", { name: "Score history" });
+    await waitFor(() => expect(within(table).getAllByRole("row")).toHaveLength(3));
+    const runs = within(table).getAllByRole("row").slice(1).map((r) => within(r).getAllByRole("cell")[0].textContent);
+    expect(runs).toEqual(["12", "3"]);
+  });
+
+  test("a failed evidence request shows an error and not the empty text", async () => {
+    stubApi(base({ [`GET ${EVIDENCE}`]: () => json({ error: { code: "unavailable", message: "Evidence is down." } }, 503) }));
+    renderDetail();
+    expect((await screen.findByRole("alert")).textContent).toContain("Evidence is down.");
+    expect(screen.queryByText("No postings for this skill yet.")).toBeNull();
+  });
+
+  test("a failed score history request shows an error and not the empty state", async () => {
+    stubApi(base({ [`GET ${SCORES}`]: () => json({ error: { code: "unavailable", message: "Scores are down." } }, 503) }));
+    renderDetail();
+    expect((await screen.findByRole("alert")).textContent).toContain("Scores are down.");
+    expect(screen.queryByText("No scores yet")).toBeNull();
+  });
+
+  test("a failed reload of the skill shows an error next to the old values", async () => {
+    let fail = false;
+    stubApi(
+      base({
+        [`GET ${SKILL}`]: () => (fail ? json({ error: { code: "unavailable", message: "Skill is down." } }, 503) : json(skill())),
+        [`PATCH ${SKILL}`]: () => {
+          fail = true;
+          return json(skill({ version: 3 }));
+        },
+      }),
+    );
+    renderDetail();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.type(screen.getByLabelText("Description"), " More.");
+    await user.click(screen.getByRole("button", { name: "Save skill" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("Skill is down.");
+  });
+
+  test("a finished run reloads the skill, history and evidence and the override uses the new run and version", async () => {
+    let latest = score();
+    let history = [score()];
+    const mock = stubApi(
+      base({
+        [`GET ${SKILL}`]: () => json(skill({ score: latest })),
+        [`GET ${SCORES}`]: () => json(page(history)),
+        [`POST ${SKILL}/override`]: () => json(latest),
+      }),
+    );
+    const { rescored } = renderDetail();
+    await screen.findByLabelText("Override total");
+    latest = score({ id: 701, run: 13, total: 0.5, version: 1 });
+    history = [latest, ...history];
+    rescored(1);
+    await waitFor(() => expect(within(screen.getByRole("table", { name: "Score history" })).getAllByRole("row")).toHaveLength(3));
+    expect(callsTo(mock, "GET", EVIDENCE).length).toBeGreaterThanOrEqual(2);
+    expect((await screen.findByText(/Computed total 0\.50/)).textContent).toBeTruthy();
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText("Override total"), "0.9");
+    await user.type(screen.getByLabelText("Override reason"), "Why");
+    await user.click(screen.getByRole("button", { name: "Save override" }));
+    await waitFor(() => expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(1));
+    expect(bodyOf(callsTo(mock, "POST", `${SKILL}/override`)[0] as [string, RequestInit])).toMatchObject({ run: 13, version: 1 });
+  });
+
+  test("aliases are listed one item each, so a comma stays inside its alias", async () => {
+    stubApi(base({ [`GET ${SKILL}`]: () => json(skill({ aliases: ["one, two", "three"] })) }));
+    renderDetail();
+    await screen.findByRole("heading", { name: "PyTorch", level: 2 });
+    const items = within(screen.getByText("Aliases", { selector: "dt" }).nextElementSibling as HTMLElement).getAllByRole("listitem");
+    expect(items.map((i) => i.textContent)).toEqual(["one, two", "three"]);
+  });
+
+  test("a second click on Save override while the first is in flight sends one request", async () => {
+    let finish: (r: Response) => void = () => {};
+    const mock = stubApi(
+      base({
+        [`POST ${SKILL}/override`]: () => new Promise<Response>((r) => (finish = r)) as unknown as Response,
+      }),
+    );
+    renderDetail();
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Override total"), "0.9");
+    await user.type(screen.getByLabelText("Override reason"), "Why");
+    await user.click(screen.getByRole("button", { name: "Save override" }));
+    await waitFor(() => expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(1));
+    expect((screen.getByRole("button", { name: "Save override" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Clear override" }) as HTMLButtonElement).disabled).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Save override" }));
+    expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(1);
+    finish(json(score({ version: 2 })));
+  });
+
+  test("Clear override is disabled while its request is in flight", async () => {
+    let finish: (r: Response) => void = () => {};
+    const mock = stubApi(
+      base({
+        [`GET ${SKILL}`]: () => json(skill({ score: score({ override_total: 0.8, override_reason: "x", version: 4 }) })),
+        [`POST ${SKILL}/override`]: () => new Promise<Response>((r) => (finish = r)) as unknown as Response,
+      }),
+    );
+    renderDetail();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Clear override" }));
+    await waitFor(() => expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(1));
+    expect((screen.getByRole("button", { name: "Clear override" }) as HTMLButtonElement).disabled).toBe(true);
+    finish(json(score({ version: 5 })));
+  });
+
+  test("Improve with AI is disabled while the start request is in flight", async () => {
+    let finish: (r: Response) => void = () => {};
+    const mock = stubApi(
+      base({
+        [`POST ${SKILL}/improve`]: () => new Promise<Response>((r) => (finish = r)) as unknown as Response,
+      }),
+    );
+    renderDetail();
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Instruction"), "Shorter");
+    await user.click(screen.getByRole("button", { name: "Improve with AI" }));
+    await waitFor(() => expect(callsTo(mock, "POST", `${SKILL}/improve`)).toHaveLength(1));
+    expect((screen.getByRole("button", { name: "Improve with AI" }) as HTMLButtonElement).disabled).toBe(true);
+    finish(json({ error: { code: "x", message: "stop" } }, 400));
+  });
+
+  test("Save skill is disabled while the save is in flight", async () => {
+    let finish: (r: Response) => void = () => {};
+    const mock = stubApi(
+      base({ [`PATCH ${SKILL}`]: () => new Promise<Response>((r) => (finish = r)) as unknown as Response }),
+    );
+    renderDetail();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Edit" }));
+    await user.type(screen.getByLabelText("Description"), " More.");
+    await user.click(screen.getByRole("button", { name: "Save skill" }));
+    await waitFor(() => expect(callsTo(mock, "PATCH", SKILL)).toHaveLength(1));
+    expect((screen.getByRole("button", { name: "Save skill" }) as HTMLButtonElement).disabled).toBe(true);
+    finish(json(skill({ version: 3 })));
   });
 });

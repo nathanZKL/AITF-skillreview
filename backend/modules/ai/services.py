@@ -574,8 +574,12 @@ def get_suggestion(suggestion_id, item_type, item_id) -> dict:
     return suggestions.get(suggestion_id, item_type, item_id)
 
 
-def resolve_suggestion(suggestion_id, status, user) -> dict:
-    """Resolve a pending suggestion, inside the caller's transaction if any."""
+def resolve_suggestion(suggestion_id, status, user, version) -> dict:
+    """Resolve a pending suggestion the user saw at `version`.
+
+    Raises VersionConflict (current = the suggestion) if it changed or is resolved.
+    Joins the caller's transaction if there is one.
+    """
     from . import suggestions
 
-    return suggestions.resolve(suggestion_id, status, user)
+    return suggestions.resolve(suggestion_id, status, user, version)

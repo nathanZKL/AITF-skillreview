@@ -5,9 +5,11 @@ from django.http import Http404
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
-from modules.history.services import record_change
+from modules.history.services import VersionConflict, record_change
 
 from .models import Suggestion
+
+MAX_VERSION = 2**31 - 1
 
 
 def _name(user):
@@ -21,6 +23,7 @@ def as_dict(suggestion):
         "item_type": suggestion.item_type,
         "item_id": suggestion.item_id,
         "item_version": suggestion.item_version,
+        "version": suggestion.version,
         "instruction": suggestion.instruction,
         "proposed": suggestion.proposed,
         "status": suggestion.status,
@@ -45,7 +48,7 @@ def _texts(value):
             yield from _texts(item)
 
 
-def _storable(text):
+def storable(text):
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
@@ -57,7 +60,7 @@ def create(
     department_id, item_type, item_id, item_version, instruction, proposed, user
 ):
     # The owning stage refuses such text with a 400 first; this guards the table.
-    if not all(map(_storable, _texts([instruction, proposed]))):
+    if not all(map(storable, _texts([instruction, proposed]))):
         raise ValueError("Suggestion text has NUL characters or unpaired surrogates.")
     with transaction.atomic():
         suggestion = Suggestion.objects.create(
@@ -100,28 +103,36 @@ def get(suggestion_id, item_type, item_id):
     return as_dict(suggestion)
 
 
-def resolve(suggestion_id, status, user):
+def resolve(suggestion_id, status, user, version):
     if status not in (Suggestion.Status.ACCEPTED, Suggestion.Status.REJECTED):
         raise ValidationError("A suggestion is resolved as accepted or rejected.")
+    if type(version) is not int or not 1 <= version <= MAX_VERSION:
+        raise ValidationError({"version": ["Must be a whole number."]})
     with transaction.atomic():
         suggestion = (
             Suggestion.objects.select_for_update().filter(pk=suggestion_id).first()
         )
         if suggestion is None:
             raise Http404
-        if suggestion.status != Suggestion.Status.PENDING:
-            raise ValidationError("This suggestion was already resolved.")
+        if (
+            suggestion.version != version
+            or suggestion.status != Suggestion.Status.PENDING
+        ):
+            raise VersionConflict(as_dict(suggestion))
         suggestion.status = status
         suggestion.resolved_by = user
         suggestion.resolved_at = timezone.now()
-        suggestion.save(update_fields=["status", "resolved_by", "resolved_at"])
+        suggestion.version = version + 1
+        suggestion.save(
+            update_fields=["status", "resolved_by", "resolved_at", "version"]
+        )
         record_change(
             user,
             "suggestion",
             str(suggestion.id),
             suggestion.department_id,
             status,
-            {"status": "pending"},
-            {"status": status},
+            {"status": "pending", "version": version},
+            {"status": status, "version": version + 1},
         )
     return as_dict(suggestion)

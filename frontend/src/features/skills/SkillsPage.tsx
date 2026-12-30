@@ -11,6 +11,7 @@ import { Page as PageLayout } from "../../components/Page";
 import { StatusBadge } from "../../components/StatusBadge";
 import { Table } from "../../components/Table";
 import { SkillDetail } from "./SkillDetail";
+import { allPages } from "./paging";
 import { SkillForm } from "./SkillForm";
 import { STATUSES, type Page, type Run, type Skill } from "./types";
 
@@ -29,18 +30,8 @@ const COLUMNS = [
 const message = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
 
 // The table is one ranked list, so follow `next` to the last page, unless the caller is gone.
-async function allSkills(departmentId: number, isActive: () => boolean): Promise<Skill[]> {
-  const skills: Skill[] = [];
-  let path: string | null = `/skills?department=${departmentId}`;
-  while (path && isActive()) {
-    const page: Page<Skill> = await apiGet<Page<Skill>>(path);
-    skills.push(...page.results);
-    // `next` is an absolute URL; apiGet takes the path under /api/v2.
-    const next = page.next ? new URL(page.next, window.location.origin) : null;
-    path = next && next.pathname.replace(/^\/api\/v2/, "") + next.search;
-  }
-  return skills;
-}
+const allSkills = (departmentId: number, isActive: () => boolean) =>
+  allPages<Skill>(`/skills?department=${departmentId}`, isActive);
 
 // The override sits next to the computed total, so both numbers stay visible.
 const totalText = (s: Skill["score"]) =>
@@ -54,11 +45,11 @@ const matches = (skill: Skill, status: string, text: string) =>
   (status === "" || skill.status === status) &&
   [skill.name, skill.key, ...skill.aliases].some((v) => v.toLowerCase().includes(text.toLowerCase()));
 
-function SkillRow({ skill, to }: { skill: Skill; to: string }) {
+function SkillRow({ skill, rank, to }: { skill: Skill; rank: number | undefined; to: string }) {
   const s = skill.score;
   return (
     <tr>
-      <td className="num">{s ? s.rank : DASH}</td>
+      <td className="num">{rank ?? DASH}</td>
       <td>
         <Link to={to}>{skill.name}</Link>
       </td>
@@ -127,6 +118,10 @@ export function SkillsPage() {
   const [loading, setLoading] = useState(true);
   // Bumped on every department load, so a Start run or Cancel that finishes after a switch is ignored.
   const loadCount = useRef(0);
+  // Bumped by every skills read that may replace the list; only the newest one is applied.
+  const skillsRead = useRef(0);
+  // Told to the open skill when a run ends, so its score, history and evidence are read again.
+  const [rescored, setRescored] = useState(0);
   const shownDepartment = useRef<number | undefined>(undefined);
 
   useEffect(() => {
@@ -144,6 +139,8 @@ export function SkillsPage() {
     shownDepartment.current = departmentId;
     let active = true;
     loadCount.current += 1;
+    skillsRead.current += 1;
+    setCreating(false);
     setSkills(null);
     setRun(undefined);
     setFollowed(null);
@@ -197,10 +194,15 @@ export function SkillsPage() {
         if (!active) return;
         setRun(finished);
         if (finished.status === "succeeded") {
-          const rescored = await allSkills(followed.department, () => active);
+          const read = ++skillsRead.current;
+          const latest = await allSkills(followed.department, () => active);
           if (!active) return;
-          setSkills(rescored);
-          setSkillsError(null);
+          // A refresh started meanwhile may hold newer scores.
+          if (read === skillsRead.current) {
+            setSkills(latest);
+            setSkillsError(null);
+          }
+          setRescored((n) => n + 1);
         }
       } catch (e) {
         if (!active) return;
@@ -255,15 +257,30 @@ export function SkillsPage() {
     return query ? `${pathname}?${query}` : pathname;
   };
 
+  // Ignored when the department has changed since the caller was built, or a newer read started.
   const refreshSkills = () => {
-    if (departmentId === undefined) return;
-    allSkills(departmentId, () => true).then(setSkills, (e: unknown) =>
-      setSkillsError(message(e, "Could not load skills.")),
+    if (departmentId === undefined || departmentId !== shownDepartment.current) return;
+    const load = loadCount.current;
+    const read = ++skillsRead.current;
+    const fresh = () => load === loadCount.current && read === skillsRead.current;
+    allSkills(departmentId, fresh).then(
+      (latest) => {
+        if (fresh()) {
+          setSkills(latest);
+          setSkillsError(null);
+        }
+      },
+      (e: unknown) => {
+        if (fresh()) setSkillsError(message(e, "Could not load skills."));
+      },
     );
   };
 
   const createSkill = async (payload: Record<string, unknown>) => {
+    const load = loadCount.current;
     const created = await apiPost<Skill>("/skills", { department: departmentId, ...payload });
+    // The person has moved to another department: the new skill is not shown here.
+    if (load !== loadCount.current) return;
     setCreating(false);
     refreshSkills();
     setParams(
@@ -276,6 +293,9 @@ export function SkillsPage() {
     );
   };
 
+  // The rank is the position among scored skills in the whole server-ordered list, before filtering.
+  const ranks = new Map<number, number>();
+  skills?.forEach((s) => s.score && ranks.set(s.id, ranks.size + 1));
   const shown = skills?.filter((s) => matches(s, statusFilter, textFilter)) ?? [];
 
   const restartable = job?.status === "failed" || job?.status === "cancelled";
@@ -315,7 +335,7 @@ export function SkillsPage() {
         <SkillForm submitLabel="Create skill" onSubmit={createSkill} />
       </Dialog>
       {openId !== null ? (
-        <SkillDetail key={openId} skillId={openId} backTo={linkWith(null)} onChanged={refreshSkills} />
+        <SkillDetail key={openId} skillId={openId} backTo={linkWith(null)} onChanged={refreshSkills} rescoreKey={rescored} />
       ) : (
         <>
           {run ? <LatestRun run={run} /> : run === null && <p>No run yet.</p>}
@@ -339,7 +359,7 @@ export function SkillsPage() {
               {skills.length > 0 && shown.length === 0 && <p>No skills match.</p>}
               <Table caption="Skills by priority" columns={COLUMNS}>
                 {shown.map((s) => (
-                  <SkillRow key={s.id} skill={s} to={linkWith(s.id)} />
+                  <SkillRow key={s.id} skill={s} rank={ranks.get(s.id)} to={linkWith(s.id)} />
                 ))}
               </Table>
             </>

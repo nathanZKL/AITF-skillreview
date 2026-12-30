@@ -349,3 +349,25 @@ def test_a_reason_with_nul_or_an_unpaired_surrogate_is_refused(runs, scored, bad
     response = override(runs, scored, "python", reason=bad)
     assert response.status_code == 400, response.content
     assert "reason" in response.json()["error"]["details"]
+
+
+ODD_KEYS = ["\ud800", "a\x00b", "x" * 101]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"total": 10**400},
+        {"run": 10**30},
+        {"version": 10**30},
+        {"surprise": 1},
+        *({key: 1} for key in ODD_KEYS),
+    ],
+)
+def test_an_out_of_range_number_or_an_unknown_key_is_a_400(runs, scored, body):
+    response = override(runs, scored, "sql", **body)
+    assert response.status_code == 400, response.content
+    assert not set(body) & set(ODD_KEYS) or not any(
+        key in response.content.decode() for key in ODD_KEYS
+    )
+    assert runs.scores(scored)["sql"].override_total is None

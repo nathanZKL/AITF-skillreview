@@ -140,13 +140,32 @@ describe("SkillsPage management", () => {
     expect(total).toContain("0.26");
   });
 
+  test("ranks follow the order of the whole list, also after an override and under a filter", async () => {
+    // The second skill was overridden above the first: the server lists it first, its stored rank is 2.
+    const first = { ...KUBERNETES, score: score({ rank: 2, override_total: 0.9, override_reason: "Priority", version: 2 }) };
+    const second = { ...PYTORCH, score: score({ rank: 1 }) };
+    stubApi(base({ [`GET ${SKILLS}`]: () => json(page([first, second, CAD])) }));
+    renderPage();
+    await screen.findByRole("link", { name: "PyTorch" });
+    const ranks = () =>
+      within(screen.getByRole("table", { name: "Skills by priority" }))
+        .getAllByRole("row")
+        .slice(1)
+        .map((r) => within(r).getAllByRole("cell")[0].textContent);
+    expect(names()).toEqual(["Kubernetes", "PyTorch", "CAD"]);
+    expect(ranks()).toEqual(["1", "2", "—"]);
+    await userEvent.setup().selectOptions(screen.getByLabelText("Status"), "active");
+    expect(names()).toEqual(["PyTorch"]);
+    expect(ranks()).toEqual(["2"]);
+  });
+
   test("a skill name opens its detail and the URL keeps the department", async () => {
     stubApi(
       base({
         "GET /api/v2/skills/88": () => json(PYTORCH),
         "GET /api/v2/skills/88/scores": () => json(page([PYTORCH.score])),
         "GET /api/v2/skills/88/evidence": () => json({ run: 12, postings: [], courses: [] }),
-        "GET /api/v2/suggestions?item_type=skill&item_id=88": () => json(page([])),
+        "GET /api/v2/suggestions?item_type=skill&item_id=88&status=pending": () => json(page([])),
       }),
     );
     renderPage();
@@ -169,7 +188,7 @@ describe("SkillsPage management", () => {
         "GET /api/v2/skills/88": () => json(PYTORCH),
         "GET /api/v2/skills/88/scores": () => json(page([PYTORCH.score])),
         "GET /api/v2/skills/88/evidence": () => json({ run: 12, postings: [], courses: [] }),
-        "GET /api/v2/suggestions?item_type=skill&item_id=88": () => json(page([])),
+        "GET /api/v2/suggestions?item_type=skill&item_id=88&status=pending": () => json(page([])),
         "GET /api/v2/skills?department=4": () => json(page([CAD])),
         "GET /api/v2/runs?department=4": () => json(page([])),
       }),
@@ -189,7 +208,7 @@ describe("SkillsPage management", () => {
         "GET /api/v2/skills/91": () => json(created),
         "GET /api/v2/skills/91/scores": () => json(page([])),
         "GET /api/v2/skills/91/evidence": () => json({ run: null, postings: [], courses: [] }),
-        "GET /api/v2/suggestions?item_type=skill&item_id=91": () => json(page([])),
+        "GET /api/v2/suggestions?item_type=skill&item_id=91&status=pending": () => json(page([])),
       }),
     );
     renderPage();

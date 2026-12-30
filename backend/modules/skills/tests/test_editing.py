@@ -399,3 +399,52 @@ def test_patch_refuses_nul_and_unpaired_surrogates(access, cs_skills, bad, field
     assert field in response.json()["error"]["details"]
     skill.refresh_from_db()
     assert (skill.version, skill.name, skill.edited) == (1, "Python", False)
+
+
+# Numbers are range-checked before any conversion; odd field names are not echoed
+
+HUGE = 10**400
+ODD_NAMES = ["\ud800", "a\x00b", "x" * 101]
+
+
+def test_a_401_digit_number_is_a_400_on_create_and_patch(access, cs_skills):
+    assert create(access, expert=HUGE).status_code == 400
+    skill = skill_of(access[0], "python")
+    response = patch(access[2], skill, version=1, expert=HUGE)
+    assert response.status_code == 400, response.content
+    assert "expert" in response.json()["error"]["details"]
+
+
+def test_a_huge_version_is_a_400(access, cs_skills):
+    skill = skill_of(access[0], "python")
+    assert patch(access[2], skill, version=10**30, name="x").status_code == 400
+
+
+@pytest.mark.parametrize("name", ODD_NAMES)
+def test_an_odd_unknown_field_name_is_a_400_and_is_not_echoed(access, cs_skills, name):
+    skill = skill_of(access[0], "python")
+    for response in (
+        patch(access[2], skill, version=1, **{name: 1}),
+        create(access, **{name: 1}),
+    ):
+        assert response.status_code == 400, response.content
+        assert name not in response.content.decode()
+        assert "Unknown field." in response.content.decode()
+
+
+def test_a_plain_unknown_field_name_is_named(access, cs_skills):
+    skill = skill_of(access[0], "python")
+    response = patch(access[2], skill, version=1, surprise=1)
+    assert response.json()["error"]["details"] == {
+        "surprise": ["This field cannot be set."]
+    }
+
+
+@pytest.mark.parametrize("path", ["", "/scores", "/evidence"])
+def test_an_id_too_big_for_the_table_is_not_found(access, cs_skills, path):
+    response = client(access[2]).get(f"/api/v2/skills/{'9' * 40}{path}")
+    assert response.status_code == 404, response.content
+    response = client(access[2]).patch(
+        f"/api/v2/skills/{'9' * 40}", {"version": 1, "name": "x"}, format="json"
+    )
+    assert response.status_code == 404, response.content

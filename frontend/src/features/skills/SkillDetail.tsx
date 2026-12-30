@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
-import { ApiError, apiGet, apiPatch, apiPost, VersionConflictError, type Paged } from "../../api/client";
+import { ApiError, apiGet, apiPatch, apiPost, VersionConflictError } from "../../api/client";
 import { isActive, useJob } from "../../api/useJob";
 import { ConflictNotice } from "../../components/ConflictNotice";
 import { EmptyState } from "../../components/EmptyState";
@@ -9,6 +9,7 @@ import { JobProgress } from "../../components/JobProgress";
 import { StatusBadge } from "../../components/StatusBadge";
 import { SuggestionPanel } from "../../components/SuggestionPanel";
 import { Table } from "../../components/Table";
+import { allPages } from "./paging";
 import { SkillForm } from "./SkillForm";
 import {
   ACTIONS,
@@ -28,6 +29,8 @@ type Props = {
   backTo: string;
   /** Called after a write, so the list behind the detail can refresh. */
   onChanged: () => void;
+  /** Change it when a run has finished, so the score, history and evidence are read again. */
+  rescoreKey?: number;
 };
 
 const HISTORY_COLUMNS = [
@@ -57,7 +60,18 @@ function OverrideForm({
   const [total, setTotal] = useState(score.override_total == null ? "" : String(score.override_total));
   const [reason, setReason] = useState("");
   const [errors, setErrors] = useState<{ total?: string; reason?: string }>({});
+  const [saving, setSaving] = useState(false);
   const has = score.override_total != null;
+
+  // One request at a time, so a second click cannot send the same version twice.
+  const send = async (value: number | null, why: string) => {
+    setSaving(true);
+    try {
+      await onSave(value, why);
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
@@ -67,7 +81,7 @@ function OverrideForm({
     if (!reason.trim()) problems.reason = "Give a reason for the override.";
     setErrors(problems);
     if (problems.total || problems.reason) return;
-    await onSave(value, reason.trim());
+    await send(value, reason.trim());
   };
 
   return (
@@ -79,10 +93,10 @@ function OverrideForm({
         <input value={reason} onChange={(e) => setReason(e.target.value)} />
       </Field>
       <div className="field-row">
-        <button type="submit" className="button-primary">
+        <button type="submit" className="button-primary" disabled={saving}>
           Save override
         </button>
-        <button type="button" disabled={!has} onClick={() => void onSave(null, reason.trim())}>
+        <button type="button" disabled={!has || saving} onClick={() => void send(null, reason.trim())}>
           Clear override
         </button>
       </div>
@@ -90,17 +104,21 @@ function OverrideForm({
   );
 }
 
-export function SkillDetail({ skillId, backTo, onChanged }: Props) {
+export function SkillDetail({ skillId, backTo, onChanged, rescoreKey = 0 }: Props) {
   const [skill, setSkill] = useState<Skill | null>(null);
   const [scores, setScores] = useState<Score[] | null>(null);
   const [evidence, setEvidence] = useState<Evidence | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // A failed request is its own message; it must never look like an empty list.
+  const [scoresError, setScoresError] = useState<string | null>(null);
+  const [evidenceError, setEvidenceError] = useState<string | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   const [conflict, setConflict] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [reloads, setReloads] = useState(0);
   const [instruction, setInstruction] = useState("");
   const [instructionError, setInstructionError] = useState<string | null>(null);
+  const [improving, setImproving] = useState(false);
   const [jobId, setJobId] = useState<number | null>(null);
   const [suggestionKey, setSuggestionKey] = useState(0);
   const { job, error: jobError, cancel } = useJob(jobId);
@@ -119,18 +137,34 @@ export function SkillDetail({ skillId, backTo, onChanged }: Props) {
       },
       (e: unknown) => active && setError(message(e, "Could not load the skill.")),
     );
-    apiGet<Paged<Score>>(`${path}/scores`).then(
-      (p) => active && setScores(p.results),
-      () => active && setScores([]),
+    allPages<Score>(`${path}/scores`, () => active).then(
+      (all) => {
+        if (!active) return;
+        setScores(all);
+        setScoresError(null);
+      },
+      (e: unknown) => {
+        if (!active) return;
+        setScores(null);
+        setScoresError(message(e, "Could not load the score history."));
+      },
     );
     apiGet<Evidence>(`${path}/evidence`).then(
-      (ev) => active && setEvidence(ev),
-      () => active && setEvidence({ run: null, postings: [], courses: [] }),
+      (ev) => {
+        if (!active) return;
+        setEvidence(ev);
+        setEvidenceError(null);
+      },
+      (e: unknown) => {
+        if (!active) return;
+        setEvidence(null);
+        setEvidenceError(message(e, "Could not load the evidence."));
+      },
     );
     return () => {
       active = false;
     };
-  }, [skillId, reloads]);
+  }, [skillId, reloads, rescoreKey]);
 
   // A finished improve job may have left a suggestion; load the list once per job.
   useEffect(() => {
@@ -177,6 +211,7 @@ export function SkillDetail({ skillId, backTo, onChanged }: Props) {
       return;
     }
     setInstructionError(null);
+    setImproving(true);
     await write(async () => {
       const started = await apiPost<{ id?: number; job?: number }>(`/skills/${skillId}/improve`, {
         instruction: instruction.trim(),
@@ -184,6 +219,7 @@ export function SkillDetail({ skillId, backTo, onChanged }: Props) {
       });
       setJobId(started.job ?? started.id ?? null);
     }, "Could not start the improvement.");
+    setImproving(false);
   };
 
   if (!skill) {
@@ -201,6 +237,7 @@ export function SkillDetail({ skillId, backTo, onChanged }: Props) {
       <p>
         <Link to={backTo}>Back to skills</Link>
       </p>
+      {error && <p role="alert">{error}</p>}
       {problem && <p role="alert">{problem}</p>}
       {conflict && (
         <ConflictNotice
@@ -223,7 +260,17 @@ export function SkillDetail({ skillId, backTo, onChanged }: Props) {
           <dt>Description</dt>
           <dd>{skill.description || NOT_SET}</dd>
           <dt>Aliases</dt>
-          <dd>{skill.aliases.length ? skill.aliases.join(", ") : NOT_SET}</dd>
+          <dd>
+            {skill.aliases.length ? (
+              <ul>
+                {skill.aliases.map((a, i) => (
+                  <li key={i}>{a}</li>
+                ))}
+              </ul>
+            ) : (
+              NOT_SET
+            )}
+          </dd>
           <dt>Expert</dt>
           <dd>{skill.expert == null ? NOT_SET : String(skill.expert)}</dd>
           <dt>Dimension</dt>
@@ -236,7 +283,7 @@ export function SkillDetail({ skillId, backTo, onChanged }: Props) {
           <dd>{skill.actions?.length ? skill.actions.map((a) => labelOf(ACTIONS, a)).join(", ") : NOT_SET}</dd>
         </dl>
         {editing ? (
-          <SkillForm skill={skill} submitLabel="Save skill" onSubmit={save} onCancel={() => setEditing(false)} />
+          <SkillForm key={skill.version} skill={skill} submitLabel="Save skill" onSubmit={save} onCancel={() => setEditing(false)} />
         ) : (
           <button type="button" onClick={() => setEditing(true)}>
             Edit
@@ -263,6 +310,7 @@ export function SkillDetail({ skillId, backTo, onChanged }: Props) {
         )}
       </section>
 
+      {scoresError && <p role="alert">{scoresError}</p>}
       {scores &&
         (scores.length ? (
           <Table caption="Score history" columns={HISTORY_COLUMNS}>
@@ -289,6 +337,7 @@ export function SkillDetail({ skillId, backTo, onChanged }: Props) {
 
       <section aria-labelledby="evidence-heading" className="panel">
         <h2 id="evidence-heading">Evidence</h2>
+        {evidenceError && <p role="alert">{evidenceError}</p>}
         {evidence && evidence.postings.length === 0 && <p>No postings for this skill yet.</p>}
         <ul>
           {evidence?.postings.map((p) => (
@@ -312,7 +361,7 @@ export function SkillDetail({ skillId, backTo, onChanged }: Props) {
         <Field label="Instruction" hint="What should change, for example: make the description shorter." error={instructionError ?? undefined}>
           <textarea value={instruction} onChange={(e) => setInstruction(e.target.value)} rows={3} maxLength={2000} />
         </Field>
-        <button type="button" onClick={() => void improve()}>
+        <button type="button" disabled={improving} onClick={() => void improve()}>
           Improve with AI
         </button>
         {jobError && <p role="alert">{jobError}</p>}
