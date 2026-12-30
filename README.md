@@ -43,6 +43,14 @@ The AI model runs in [Ollama](https://ollama.com) on the host, not in Compose, s
 
 On a Linux server, Ollama must listen on the Docker bridge address, not on a public interface.
 
+The smaller local models run inside `worker`, on the CPU: GLiNER2 for skill phrases, Kokoro for narration and Whisper `small.en` for captions. Only the `worker` image has them, with FFmpeg and fonts; the `api` image has none. Each model run is a short-lived child process, one at a time, so its memory is freed when it ends. The worker never downloads a model while it runs. Download the pinned versions once into the `models_data` volume:
+
+```sh
+docker compose run --rm worker python manage.py models_fetch
+```
+
+It is safe to run again: files already in the volume are kept. Until it has run, a model step fails with an error that names this command.
+
 Check that it works:
 
 ```sh
@@ -53,7 +61,7 @@ docker compose exec api python manage.py jobs_smoke
 
 The API reads departments, users and AI settings from `config/` at every start. Loading is idempotent, so restarting `api` changes nothing. To apply a config change, edit the file and run `docker compose restart api`.
 
-Stop the stack with `docker compose down`. Adding `-v` also deletes the database and the file store.
+Stop the stack with `docker compose down`. Adding `-v` also deletes the database, the file store and the downloaded models.
 
 ## Sign in
 
