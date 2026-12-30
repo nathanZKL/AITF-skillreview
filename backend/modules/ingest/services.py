@@ -252,6 +252,12 @@ def run_postings(run_id):
     return runs.run_postings(run_id)
 
 
+def posting_evidence(run_id, posting_ids=None):
+    from . import runs
+
+    return runs.posting_evidence(run_id, posting_ids)
+
+
 def get_run(run_id):
     from . import runs
 

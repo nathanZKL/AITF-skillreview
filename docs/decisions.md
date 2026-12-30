@@ -126,6 +126,27 @@ Each record gives the choice, the reason, the alternatives rejected and its stat
 - **Reason:** A retry or a mid-run edit to a skill cannot change which skills a run scores, and a run is never left half written. Per-row logging of machine-written, immutable rows would add volume without information.
 - **Alternatives rejected:** Reading the live skill list on every retry. Committing tags and scores before the run is marked succeeded. Logging every posting, tag and score.
 
+## 18. One HTTP base for the API
+
+- **Status:** Decided
+- **Choice:** `aitf/api.py` holds what every module's API shares: the session authentication that answers 401 to a signed-out request, the error envelope, the department parameter (400 when missing, 403 outside the user's departments), the 50-per-page paginator, and the 409 response with `current` for a stale version. Modules use it instead of their own copies. This settles record 11's follow-up.
+- **Reason:** One place for behavior every screen depends on, so modules cannot drift apart.
+- **Alternatives rejected:** A project default in `DEFAULT_AUTHENTICATION_CLASSES` only (it covers authentication, not the envelope, the department check or the 409). Keeping the copies.
+
+## 19. Events become flags through receipts
+
+- **Status:** Decided
+- **Choice:** A downstream module reads upstream events with `history.pending_events(consumer, types)`, which returns every event that consumer has no receipt for, oldest first. In one transaction it stores a receipt (`mark_handled`) and raises its flags (`raise_flag`, one flag per item and event). Each consumer has its own receipts, so two consumers each see every event. Jobs started by a beat task or another job use `jobs.enqueue_system`, which has the same idempotency rule as `enqueue` but records no user; request handlers never call it.
+- **Reason:** Event ids are assigned before commit, so they can commit out of order. A cursor on the highest id handled would skip an event that commits after a later one; receipts never skip.
+- **Alternatives rejected:** An id cursor per consumer (skips events committed out of order). Upstream modules writing flags on downstream items (crosses module boundaries).
+
+## 20. Serving the stack
+
+- **Status:** Decided
+- **Choice:** The `api` service runs gunicorn (3 workers, 60 s timeout) and collects static files into a volume that the `web` nginx serves at `/static/`, so Django admin is styled with `DEBUG=false`. nginx accepts request bodies up to 26 MB on the syllabus upload route only. The worker runs Celery with 3 processes. Ollama runs on the host: `api` and `worker` map the name `ollama.internal` to the host gateway, and `config/ai.yaml` uses `http://ollama.internal:11434`, so no extra service is needed and the host's GPU is used. Ollama bound to loopback refuses other host names, such as a plain `ollama`, with 403; it accepts `.internal` names. The image includes Pango and DejaVu fonts for WeasyPrint.
+- **Reason:** Django's development server is not meant for production, and it does not serve static files with `DEBUG=false`. A model inside Docker on a Mac cannot use the GPU.
+- **Alternatives rejected:** WhiteNoise (one more dependency where nginx already serves files). An Ollama container (no GPU on a Mac).
+
 ## Follow-ups
 
 - **Job stuck after a lost lock:** when a job loses its database connection, it tries its advisory lock on a new connection and, if free, marks itself failed so a person can re-run it. The worker-startup sweep and manual command keep a 2 h cutoff. A periodic sweep runs every 5 min with a 5 min cutoff, failing only `running` jobs with free advisory locks. Celery beat is embedded in the worker, with its schedule stored at `/tmp/celerybeat-schedule`, so no extra service is needed. After a whole-worker loss, the job is marked failed if a worker with beat sweeps before the roughly 1 h redelivery takes the lock; if redelivery takes the lock first, the job is retried. Recovery within about 10 min depends on a running worker with beat and a free worker slot; nothing sweeps while the whole worker is down or all slots are busy. There is an accepted race when only a child process dies: redelivery takes about 0.4 s, and a sweep in that gap can fail a job older than 5 min, requiring a person to re-run it. Concurrent sweeps are safe, but move beat to its own service if workers are scaled to avoid duplicate schedules.

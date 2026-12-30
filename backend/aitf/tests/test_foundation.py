@@ -133,7 +133,7 @@ def test_load_config_stops_on_loader_error(monkeypatch, tmp_path):
     assert calls == []
 
 
-@pytest.mark.parametrize("failure", ["", "migrate", "load_config"])
+@pytest.mark.parametrize("failure", ["", "migrate", "load_config", "collectstatic"])
 def test_entrypoint_initializes_in_order_and_stops_on_failure(tmp_path, failure):
     script = BACKEND / "entrypoint.sh"
     assert script.exists(), "API entrypoint is missing"
@@ -143,6 +143,9 @@ def test_entrypoint_initializes_in_order_and_stops_on_failure(tmp_path, failure)
         'if [ "$2" = "$FAIL_AT" ]; then exit 7; fi\n'
     )
     executable.chmod(0o755)
+    server = tmp_path / "gunicorn"
+    server.write_text('#!/bin/sh\nprintf "gunicorn %s\\n" "$*" >> "$CALLS"\n')
+    server.chmod(0o755)
     log = tmp_path / "calls"
     result = subprocess.run(
         ["sh", str(script), "api"],
@@ -158,10 +161,12 @@ def test_entrypoint_initializes_in_order_and_stops_on_failure(tmp_path, failure)
     expected = [
         "manage.py migrate --noinput",
         "manage.py load_config",
-        "manage.py runserver 0.0.0.0:8000 --noreload",
+        "manage.py collectstatic --noinput",
+        "gunicorn aitf.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 60",
     ]
     if failure:
-        expected = expected[: 1 if failure == "migrate" else 2]
+        steps = ["migrate", "load_config", "collectstatic"]
+        expected = expected[: steps.index(failure) + 1]
     assert result.returncode == (7 if failure else 0), result.stderr
     assert log.read_text().splitlines() == expected
 

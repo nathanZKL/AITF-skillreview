@@ -24,6 +24,15 @@ def enqueue(kind, department_id, params, user, idempotency_key=None):
     """Publish a registered task accepting (job_id, **params) after commit."""
     if department_id not in department_ids_for(user):
         raise PermissionDenied("You cannot queue jobs for this department.")
+    return _enqueue(kind, department_id, params, user, idempotency_key)
+
+
+def enqueue_system(kind, department_id, params, idempotency_key=None):
+    """Queue a job with no user. Only beat tasks and jobs call it, never a request."""
+    return _enqueue(kind, department_id, params, None, idempotency_key)
+
+
+def _enqueue(kind, department_id, params, user, idempotency_key):
     if not isinstance(kind, str) or not kind or len(kind) > 255:
         raise ValueError("kind must name a registered Celery task.")
     task = current_app.tasks.get(kind)

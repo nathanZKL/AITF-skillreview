@@ -54,8 +54,12 @@ services:
       S3_REGION_NAME: ${S3_REGION_NAME:-us-east-1}
     ports:
       - "127.0.0.1:8000:8000"
+    # Ollama runs on the host; it accepts .internal names on its loopback port.
+    extra_hosts: &ollama_host
+      - "ollama.internal:host-gateway"
     volumes:
       - ./config:/config:ro
+      - static_files:/app/staticfiles
     depends_on:
       db:
         condition: service_healthy
@@ -71,8 +75,9 @@ services:
 
   worker:
     build: ./backend
-    command: ["celery", "-A", "aitf", "worker", "-B", "--schedule", "/tmp/celerybeat-schedule", "--loglevel=info"]
+    command: ["celery", "-A", "aitf", "worker", "-B", "--schedule", "/tmp/celerybeat-schedule", "--concurrency=3", "--loglevel=info"]
     environment: *backend_environment
+    extra_hosts: *ollama_host
     volumes:
       - ./config:/config:ro
     depends_on:
@@ -85,6 +90,8 @@ services:
     build: ./frontend
     ports:
       - "127.0.0.1:8080:80"
+    volumes:
+      - static_files:/usr/share/nginx/static:ro
     depends_on:
       api:
         condition: service_healthy
@@ -94,3 +101,4 @@ services:
 volumes:
   postgres_data:
   minio_data:
+  static_files:

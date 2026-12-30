@@ -212,6 +212,15 @@ def run_postings(run_id):
     )
 
 
+def posting_evidence(run_id, posting_ids=None):
+    postings = Posting.objects.filter(run_id=run_id).order_by("id")
+    if posting_ids is not None:
+        postings = postings.filter(id__in=posting_ids)
+    return postings.values(
+        "id", "source", "company", "title", "url", "posted_at", "text"
+    ).iterator()
+
+
 def get_run(run_id):
     run = Run.objects.get(pk=run_id)
     return {
