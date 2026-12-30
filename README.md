@@ -32,12 +32,16 @@ This starts six services:
 
 | Service | What it does | Address |
 | --- | --- | --- |
-| `web` | nginx serving the faculty workspace and proxying `/api`, `/admin` and `/static` to `api` | http://localhost:8080 |
-| `api` | Django API and admin; on every start it migrates, loads `config/` and creates the file-store bucket if missing | http://localhost:8000 (direct, for development only) |
-| `worker` | Celery worker for background jobs | |
+| `web` | nginx serving the faculty workspace and Django's static files at `/static/`, and proxying `/api` and `/admin` to `api` | http://localhost:8080 |
+| `api` | Django API and admin under gunicorn; on every start it migrates, loads `config/`, creates the file-store bucket if missing and collects static files for `web` | http://localhost:8000 (direct, for development only; admin pages there are unstyled) |
+| `worker` | Celery worker for background jobs, 3 at a time, with the scheduler built in | |
 | `db` | PostgreSQL 16 with pgvector | localhost:5432 |
 | `redis` | Celery broker (DB 0) and cache (DB 1) | localhost:6379 |
 | `minio` | S3-compatible file store | localhost:9000, console on 9001 |
+
+The AI model runs in [Ollama](https://ollama.com) on the host, not in Compose, so it can use the host's GPU. `api` and `worker` reach it as `http://ollama.internal:11434`, the address in `config/ai.yaml`. Install Ollama and pull the models that file names.
+
+On a Linux server, Ollama must listen on the Docker bridge address, not on a public interface.
 
 Check that it works:
 

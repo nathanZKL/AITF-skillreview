@@ -1,6 +1,6 @@
 # Only hosts approved for internal models belong in this list (no wildcards).
 allowed_hosts:
-  - ollama
+  - ollama.internal
   - localhost
 
 # Optional api_key_env names an environment variable; never put an API key here.
@@ -8,25 +8,25 @@ stages:
   skills:
     provider: ollama
     model: qwen3:8b
-    base_url: http://ollama:11434
+    base_url: http://ollama.internal:11434
   specializations:
     provider: ollama
     model: qwen3:8b
-    base_url: http://ollama:11434
+    base_url: http://ollama.internal:11434
   content:
     provider: ollama
     model: qwen3:8b
-    base_url: http://ollama:11434
+    base_url: http://ollama.internal:11434
     timeout_seconds: 1200
   video:
     provider: ollama
     model: qwen3:8b
-    base_url: http://ollama:11434
+    base_url: http://ollama.internal:11434
 
 embeddings:
   provider: ollama
   model: nomic-embed-text
-  base_url: http://ollama:11434
+  base_url: http://ollama.internal:11434
 
 # Preinstall this exact snapshot; inference never downloads model files.
 spans:

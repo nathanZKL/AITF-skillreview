@@ -5,12 +5,12 @@ from django.http import HttpResponseForbidden, JsonResponse
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_protect, ensure_csrf_cookie
 from rest_framework import serializers
-from rest_framework.authentication import SessionAuthentication
-from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
+from aitf.api import ApiViewMixin
 from modules.departments.services import departments
 
 from .services import department_ids_for, is_admin
@@ -49,30 +49,6 @@ class UsernameLoginThrottle(LoginThrottle):
         }
 
 
-class SessionAuth(SessionAuthentication):
-    def authenticate_header(self, request):
-        return "Session"
-
-
-class AuthView(APIView):
-    authentication_classes = [SessionAuth]
-    permission_classes = [IsAuthenticated]
-
-    def handle_exception(self, exc):
-        response = super().handle_exception(exc)
-        detail = (
-            response.data.get("detail") if isinstance(response.data, dict) else None
-        )
-        response.data = {
-            "error": {
-                "code": getattr(detail, "code", getattr(exc, "default_code", "error")),
-                "message": str(detail) if detail else "Invalid request.",
-                "details": {} if detail else response.data,
-            }
-        }
-        return response
-
-
 def _me(user):
     return {
         "username": user.username,
@@ -91,7 +67,7 @@ class LoginSerializer(serializers.Serializer):
     password = serializers.CharField(trim_whitespace=False, write_only=True)
 
 
-class LoginView(AuthView):
+class LoginView(ApiViewMixin, APIView):
     permission_classes = [AllowAny]
     throttle_classes = [LoginThrottle, UsernameLoginThrottle]
 
@@ -130,19 +106,19 @@ class LoginView(AuthView):
         return Response(_me(user))
 
 
-class LogoutView(AuthView):
+class LogoutView(ApiViewMixin, APIView):
     def post(self, request):
         logout(request)
         return Response(status=204)
 
 
-class MeView(AuthView):
+class MeView(ApiViewMixin, APIView):
     def get(self, request):
         return Response(_me(request.user))
 
 
 @method_decorator(ensure_csrf_cookie, name="dispatch")
-class CsrfView(AuthView):
+class CsrfView(ApiViewMixin, APIView):
     permission_classes = [AllowAny]
 
     def get(self, request):

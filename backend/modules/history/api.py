@@ -1,17 +1,13 @@
 from rest_framework import serializers
-from rest_framework.authentication import SessionAuthentication
 from rest_framework.generics import ListAPIView
-from rest_framework.pagination import PageNumberPagination
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
 
+from aitf.api import ApiViewMixin, Pagination, department_param
 from modules.identity.services import scope
 
-from .models import ChangeEvent
-
-
-class HistorySessionAuthentication(SessionAuthentication):
-    def authenticate_header(self, request):
-        return "Session"
+from .models import ChangeEvent, Flag
+from .services import resolve_flag
 
 
 class ChangeEventSerializer(serializers.ModelSerializer):
@@ -48,15 +44,12 @@ class HistoryFilters(serializers.Serializer):
         return attrs
 
 
-class HistoryPagination(PageNumberPagination):
-    page_size = 50
+class HistoryPagination(Pagination):
     page_size_query_param = "page_size"
     max_page_size = 1000
 
 
-class HistoryView(ListAPIView):
-    authentication_classes = [HistorySessionAuthentication]
-    permission_classes = [IsAuthenticated]
+class HistoryView(ApiViewMixin, ListAPIView):
     serializer_class = ChangeEventSerializer
     pagination_class = HistoryPagination
 
@@ -71,16 +64,55 @@ class HistoryView(ListAPIView):
             rows = rows.filter(**{lookup: value})
         return rows
 
-    def handle_exception(self, exc):
-        response = super().handle_exception(exc)
-        detail = (
-            response.data.get("detail") if isinstance(response.data, dict) else None
+
+class FlagSerializer(serializers.ModelSerializer):
+    open = serializers.SerializerMethodField()
+
+    def get_open(self, flag):
+        return flag.resolved_at is None
+
+    class Meta:
+        model = Flag
+        fields = (
+            "id",
+            "department",
+            "item_type",
+            "item_id",
+            "title",
+            "message",
+            "event",
+            "created_at",
+            "resolved_at",
+            "resolved_by",
+            "version",
+            "open",
         )
-        response.data = {
-            "error": {
-                "code": getattr(detail, "code", getattr(exc, "default_code", "error")),
-                "message": str(detail) if detail else "Invalid request.",
-                "details": {} if detail else response.data,
-            }
-        }
-        return response
+
+
+class FlagsView(ApiViewMixin, ListAPIView):
+    serializer_class = FlagSerializer
+    pagination_class = Pagination
+
+    def get_queryset(self):
+        department = department_param(
+            self.request.query_params.get("department"), self.request.user
+        )
+        flags = Flag.objects.filter(department=department)
+        match self.request.query_params.get("open"):
+            case None:
+                return flags
+            case "true":
+                return flags.filter(resolved_at__isnull=True)
+            case "false":
+                return flags.filter(resolved_at__isnull=False)
+        raise serializers.ValidationError({"open": "Use true or false."})
+
+
+class ResolveFlagView(ApiViewMixin, APIView):
+    def post(self, request, flag_id):
+        version = (
+            request.data.get("version") if isinstance(request.data, dict) else None
+        )
+        if type(version) is not int or version < 1:
+            raise serializers.ValidationError({"version": "A version is required."})
+        return Response(resolve_flag(flag_id, version, request.user))
