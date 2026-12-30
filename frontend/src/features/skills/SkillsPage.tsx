@@ -113,6 +113,7 @@ export function SkillsPage() {
   // Kept apart from `error` so a successful refresh can clear it without hiding other errors.
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   // Start run waits for the first load, so a late runs list cannot replace a started run.
   const [loading, setLoading] = useState(true);
@@ -253,11 +254,15 @@ export function SkillsPage() {
   };
 
   const cancel = async () => {
+    if (cancelling) return;
     const load = loadCount.current;
+    setCancelling(true);
     try {
       await cancelJob();
     } catch (e) {
       if (load === loadCount.current) setError(message(e, "Could not cancel the run."));
+    } finally {
+      if (alive.current) setCancelling(false);
     }
   };
 
@@ -356,12 +361,18 @@ export function SkillsPage() {
           {startError} <Link to={withDepartment("/settings")}>Edit job sources in Settings</Link>
         </div>
       )}
-      {job && <JobProgress job={job} label="Run progress" onCancel={() => void cancel()} />}
+      {job && <JobProgress job={job} label="Run progress" onCancel={() => void cancel()} cancelling={cancelling} />}
       <Dialog open={creating} title="New skill" onClose={closeCreate}>
         <SkillForm submitLabel="Create skill" onSubmit={createSkill} />
       </Dialog>
       {openId !== null ? (
-        <SkillDetail key={openId} skillId={openId} backTo={linkWith(null)} onChanged={refreshSkills} rescoreKey={rescored} />
+        <SkillDetail
+          key={openId}
+          skillId={openId}
+          backTo={linkWith(null)}
+          onChanged={refreshSkills}
+          rescoreKey={rescored}
+        />
       ) : (
         <>
           {run ? <LatestRun run={run} /> : run === null && <p>No run yet.</p>}

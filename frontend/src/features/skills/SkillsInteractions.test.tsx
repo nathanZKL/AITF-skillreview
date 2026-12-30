@@ -92,7 +92,14 @@ const job = (overrides: Record<string, unknown> = {}) => ({
   finished_at: null,
   ...overrides,
 });
-const POSTING = { id: 5, title: "ML Engineer", company: "Acme", url: "https://example.com/5", source: "hn", posted_at: null };
+const POSTING = {
+  id: 5,
+  title: "ML Engineer",
+  company: "Acme",
+  url: "https://example.com/5",
+  source: "hn",
+  posted_at: null,
+};
 const SUGGESTION = {
   id: 9,
   item_version: 2,
@@ -131,7 +138,8 @@ function world(extra: Record<string, Handler> = {}) {
   const detail = (item: Record<string, unknown>) => ({
     [`GET /api/v2/skills/${item.id}`]: () => json(item),
     [`GET /api/v2/skills/${item.id}/scores`]: () => json(page([])),
-    [`GET /api/v2/skills/${item.id}/evidence`]: () => json({ run: null, count: 0, next: null, previous: null, results: [], courses: [] }),
+    [`GET /api/v2/skills/${item.id}/evidence`]: () =>
+      json({ run: null, count: 0, next: null, previous: null, results: [], courses: [] }),
     [`GET ${sugg(Number(item.id))}`]: () => json(page([])),
   });
   const mock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
@@ -579,7 +587,7 @@ describe("interactions: edit form", () => {
     expect(mock.mock.calls.length).toBe(reads);
   });
 
-  test("a run finishing keeps the unsaved edit and the next save sends the version it started from", async () => {
+  test("a run finishing with a concurrent rename keeps the unsaved edit locked as stale until Reload", async () => {
     const user = setup();
     const { w, mock } = world({
       "PATCH /api/v2/skills/88": () =>
@@ -591,11 +599,19 @@ describe("interactions: edit form", () => {
     await finishRun(w, { name: "PyTorch 2", version: 3 });
     expect(await heading("PyTorch 2")).toBeTruthy();
     expect(field("Description").value).toBe("Deep learning. Mine.");
-
+    expect((await screen.findByRole("alert")).textContent).toMatch(/changed after you started editing/);
+    expect(button("Save skill").matches(":disabled")).toBe(true);
+    await user.click(button("Save skill"));
+    expect(calls(mock, "PATCH", "/api/v2/skills/88")).toHaveLength(0);
+    await user.click(button("Reload"));
+    expect(field("Name").value).toBe("PyTorch 2");
+    await user.type(field("Description"), " Again.");
     await user.click(button("Save skill"));
     await waitFor(() => expect(calls(mock, "PATCH", "/api/v2/skills/88")).toHaveLength(1));
-    expect(bodyOf(calls(mock, "PATCH", "/api/v2/skills/88")[0])).toEqual({ version: 2, description: "Deep learning. Mine." });
-    expect((await screen.findByRole("alert")).textContent).toContain("Skill changed.");
+    expect(bodyOf(calls(mock, "PATCH", "/api/v2/skills/88")[0])).toEqual({
+      version: 3,
+      description: "Deep learning. Again.",
+    });
   });
 
   test("a failed list request keeps the unsaved edit", async () => {
@@ -704,7 +720,11 @@ describe("interactions: override form", () => {
     await user.click(button("Use this draft for run 13"));
     await user.click(button("Save override"));
     await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(1));
-    expect(bodyOf(calls(mock, "POST", "/api/v2/skills/88/override")[0])).toMatchObject({ run: 13, total: 0.9, version: 1 });
+    expect(bodyOf(calls(mock, "POST", "/api/v2/skills/88/override")[0])).toMatchObject({
+      run: 13,
+      total: 0.9,
+      version: 1,
+    });
   });
 
   test("when the reload of the finished run failed, the override stays off until a reload succeeds", async () => {
@@ -728,7 +748,7 @@ describe("interactions: override form", () => {
     expect(bodyOf(calls(mock, "POST", "/api/v2/skills/88/override")[0])).toMatchObject({ run: 13 });
   });
 
-  test("a concurrent override on the same run keeps the draft and the save sends the version it started from", async () => {
+  test("a concurrent override on the same run keeps the draft locked as stale until Reload", async () => {
     const user = setup();
     const { w, mock } = world({
       "POST /api/v2/skills/88/override": () =>
@@ -744,10 +764,11 @@ describe("interactions: override form", () => {
     await screen.findByText(/override 0\.70/);
     expect(field("Override total").value).toBe("0.9");
     expect(field("Override reason").value).toBe("Board asked");
+    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toMatch(
+      /score changed after you started/,
+    );
     await user.click(button("Save override"));
-    await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(1));
-    expect(bodyOf(calls(mock, "POST", "/api/v2/skills/88/override")[0])).toMatchObject({ run: 12, version: 1 });
-    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Score changed.");
+    expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(0);
   });
 });
 
@@ -890,7 +911,7 @@ describe("interactions: a finished run and the forms that depend on it", () => {
     const { w, mock } = world({ "POST /api/v2/skills/88/override": () => json(SCORE_13) });
     w.s88 = skill({ score: score({ override_total: 0.75, override_reason: "Old", version: 2 }) });
     renderPage();
-    expect((await screen.findByLabelText("Override total") as HTMLInputElement).value).toBe("0.75");
+    expect(((await screen.findByLabelText("Override total")) as HTMLInputElement).value).toBe("0.75");
 
     await finishRun(w);
     await screen.findByText(/Computed total 0\.50, no override/);
@@ -916,7 +937,11 @@ describe("interactions: a finished run and the forms that depend on it", () => {
     expect(field("Override total").value).toBe("0.9");
     await user.click(button("Save override"));
     await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills/88/override")).toHaveLength(1));
-    expect(bodyOf(calls(mock, "POST", "/api/v2/skills/88/override")[0])).toMatchObject({ run: 13, total: 0.9, version: 1 });
+    expect(bodyOf(calls(mock, "POST", "/api/v2/skills/88/override")[0])).toMatchObject({
+      run: 13,
+      total: 0.9,
+      version: 1,
+    });
   });
 
   test("a run that drops the skill keeps the override draft and blocks its save", async () => {
@@ -975,7 +1000,10 @@ describe("interactions: a finished run and the forms that depend on it", () => {
     expect(field("Description").value).toBe("Deep learning. One. Two.");
     await user.click(button("Save skill"));
     await waitFor(() => expect(calls(mock, "PATCH", "/api/v2/skills/88")).toHaveLength(2));
-    expect(bodyOf(calls(mock, "PATCH", "/api/v2/skills/88")[1])).toMatchObject({ version: 3, description: "Deep learning. One. Two." });
+    expect(bodyOf(calls(mock, "PATCH", "/api/v2/skills/88")[1])).toMatchObject({
+      version: 3,
+      description: "Deep learning. One. Two.",
+    });
   });
 
   test("a failed refresh after an edit save keeps the saved values and the next edit starts from them", async () => {
@@ -1014,11 +1042,12 @@ describe("interactions: a finished run and the forms that depend on it", () => {
     expect(bodyOf(calls(mock, "POST", "/api/v2/skills/88/override")[1])).toMatchObject({ total: null, version: 2 });
   });
 
-  test("Reload after an edit conflict restarts only the edit that hit it", async () => {
+  test("an edit conflict belongs to its session: Cancel and a new draft leave no notice and keep the draft", async () => {
     const user = setup();
     const theirs = skill({ description: "Theirs.", version: 3 });
     const { w } = world({
-      "PATCH /api/v2/skills/88": () => json({ error: { code: "version_conflict", message: "Skill changed." }, current: theirs }, 409),
+      "PATCH /api/v2/skills/88": () =>
+        json({ error: { code: "version_conflict", message: "Skill changed." }, current: theirs }, 409),
     });
     w.s88 = skill();
     renderPage();
@@ -1026,12 +1055,13 @@ describe("interactions: a finished run and the forms that depend on it", () => {
     await user.click(button("Save skill"));
     expect((await screen.findByRole("alert")).textContent).toContain("Skill changed.");
     // The reviewer cancels and starts a new draft before pressing Reload.
-    await user.click(within(button("Save skill").closest("form") as HTMLElement).getByRole("button", { name: "Cancel" }));
+    await user.click(
+      within(button("Save skill").closest("form") as HTMLElement).getByRole("button", { name: "Cancel" }),
+    );
     await startEdit(user, " New.");
-    w.s88 = theirs;
-    await user.click(button("Reload"));
-    await screen.findByText("Theirs.");
+    expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
     expect(field("Description").value).toBe("Deep learning. New.");
+    expect(button("Save skill").matches(":disabled")).toBe(false);
   });
 });
 
@@ -1112,7 +1142,9 @@ describe("invariant 1: a form is locked while its write is pending", () => {
     renderPage("/skills?department=3");
     await startCreate(user);
     expect((dialog().getByLabelText("Name") as HTMLInputElement).matches(":disabled")).toBe(true);
-    expect((dialog().getByRole("button", { name: "Create skill" }) as HTMLButtonElement).matches(":disabled")).toBe(true);
+    expect((dialog().getByRole("button", { name: "Create skill" }) as HTMLButtonElement).matches(":disabled")).toBe(
+      true,
+    );
   });
 
   test("improve: the instruction locks while the start is pending", async () => {
@@ -1180,7 +1212,13 @@ describe("invariant 2: skill replies never set the score", () => {
     const user = setup();
     const { w, mock } = world({
       "PATCH /api/v2/skills/88": () =>
-        json({ error: { code: "version_conflict", message: "Skill changed." }, current: skill({ description: "Theirs.", version: 3 }) }, 409),
+        json(
+          {
+            error: { code: "version_conflict", message: "Skill changed." },
+            current: skill({ description: "Theirs.", version: 3 }),
+          },
+          409,
+        ),
       "POST /api/v2/skills/88/override": () => json(SCORE_13),
     });
     let reads = 0;
@@ -1242,13 +1280,19 @@ describe("invariant 3: the override accepts typing only while its score is fresh
 });
 
 describe("invariant 4: only a click changes a draft's base", () => {
-  test("a refresh with another reviewer's version keeps the draft's version; Reload after its 409 moves it", async () => {
+  test("a refresh with another reviewer's version locks the draft at once; Reload moves it to their version", async () => {
     const user = setup();
     let posts = 0;
     const { w, mock } = world({
       "POST /api/v2/skills/88/override": () =>
         ++posts === 1
-          ? json({ error: { code: "version_conflict", message: "Score changed." }, current: score({ override_total: 0.7, override_reason: "Other", version: 2 }) }, 409)
+          ? json(
+              {
+                error: { code: "version_conflict", message: "Score changed." },
+                current: score({ override_total: 0.7, override_reason: "Other", version: 2 }),
+              },
+              409,
+            )
           : json(score({ override_total: 0.8, version: 3 })),
     });
     renderPage();
@@ -1260,14 +1304,11 @@ describe("invariant 4: only a click changes a draft's base", () => {
     await tick(POLL_MS + 100);
     await screen.findByText(/override 0\.70/);
     await user.click(button("Save override"));
-    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Score changed.");
+    expect(overrideBodies(mock)).toEqual([]);
     await user.click(button("Reload"));
     await saveOverride(user, "0.8", "Mine");
-    await waitFor(() => expect(overrideBodies(mock)).toHaveLength(2));
-    expect(overrideBodies(mock)).toEqual([
-      { run: 12, total: 0.9, reason: "Board asked", version: 1 },
-      { run: 12, total: 0.8, reason: "Mine", version: 2 },
-    ]);
+    await waitFor(() => expect(overrideBodies(mock)).toHaveLength(1));
+    expect(overrideBodies(mock)).toEqual([{ run: 12, total: 0.8, reason: "Mine", version: 2 }]);
   });
 
   test("a run finishing during an override save: the reply does not touch run 13, and the next draft is for run 13", async () => {
@@ -1328,5 +1369,37 @@ describe("invariant 4: only a click changes a draft's base", () => {
     await user.click(button("Save override"));
     await waitFor(() => expect(overrideBodies(mock)).toHaveLength(1));
     expect(overrideBodies(mock)).toEqual([{ run: 13, total: 0.9, reason: "Board asked", version: 1 }]);
+  });
+});
+
+describe("job Cancel buttons are off while their request is out", () => {
+  test("run: a second click on Cancel sends nothing more", async () => {
+    const user = setup();
+    const { mock } = world({ "POST /api/v2/jobs/42/cancel": () => new Promise<Response>(() => {}) });
+    renderPage("/skills?department=3");
+    await flush();
+    const cancelRun = await screen.findByRole("button", { name: "Cancel" });
+    await user.click(cancelRun);
+    expect(cancelRun.matches(":disabled")).toBe(true);
+    await user.click(cancelRun);
+    expect(calls(mock, "POST", "/api/v2/jobs/42/cancel")).toHaveLength(1);
+  });
+
+  test("improve: a second click on Cancel sends nothing more", async () => {
+    const user = setup();
+    const { mock } = world({
+      "POST /api/v2/skills/88/improve": () => json({ job: 50 }, 202),
+      "GET /api/v2/jobs/50": () => json(job({ id: 50, kind: "skills.improve" })),
+      "POST /api/v2/jobs/50/cancel": () => new Promise<Response>(() => {}),
+    });
+    renderPage();
+    await user.type(await screen.findByLabelText("Instruction"), "Shorter");
+    await user.click(button("Improve with AI"));
+    const improve = within(screen.getByRole("region", { name: "Improve with AI" }));
+    const cancelJob = await improve.findByRole("button", { name: "Cancel" });
+    await user.click(cancelJob);
+    expect(cancelJob.matches(":disabled")).toBe(true);
+    await user.click(cancelJob);
+    expect(calls(mock, "POST", "/api/v2/jobs/50/cancel")).toHaveLength(1);
   });
 });

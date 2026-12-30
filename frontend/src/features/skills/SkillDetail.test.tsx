@@ -235,9 +235,14 @@ describe("SkillDetail", () => {
     const notice = await screen.findByRole("alert");
     expect(notice.textContent).toContain("Skill changed.");
     await user.click(within(notice).getByRole("button", { name: "Reload" }));
+    // The 409 carried the current skill: the screen and the form's baseline take it, no read needed.
     expect(await screen.findByRole("heading", { name: "PyTorch (changed)", level: 2 })).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
-    expect(callsTo(mock, "GET", SKILL).length).toBeGreaterThanOrEqual(2);
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("PyTorch (changed)");
+    await user.type(screen.getByLabelText("Description"), " Again.");
+    await user.click(screen.getByRole("button", { name: "Save skill" }));
+    await waitFor(() => expect(callsTo(mock, "PATCH", SKILL)).toHaveLength(2));
+    expect(bodyOf(callsTo(mock, "PATCH", SKILL)[1] as [string, RequestInit])).toMatchObject({ version: 5 });
   });
 
   test("score history lists the computed and the overridden totals with the reason", async () => {
@@ -709,7 +714,7 @@ describe("SkillDetail interactions: drafts and automatic refreshes", () => {
   const conflict = (current: unknown) =>
     json({ error: { code: "version_conflict", message: "Skill changed." }, current }, 409);
 
-  test("an automatic refresh keeps the unsaved edit and the next save sends the version it started from", async () => {
+  test("an automatic refresh with a new version keeps the unsaved edit, locks it and sends nothing", async () => {
     let current = skill();
     const mock = stubApi(
       base({ [`GET ${SKILL}`]: () => json(current), [`PATCH ${SKILL}`]: () => conflict(skill({ version: 3 })) }),
@@ -724,14 +729,12 @@ describe("SkillDetail interactions: drafts and automatic refreshes", () => {
     expect(await screen.findByRole("heading", { name: "PyTorch 2", level: 2 })).toBeTruthy();
     expect((screen.getByLabelText("Description") as HTMLTextAreaElement).value).toBe("Deep learning framework. Mine.");
     expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("PyTorch");
-
+    // The base is known stale: the notice shows at once and the draft cannot be sent.
+    expect((await screen.findByRole("alert")).textContent).toMatch(/changed after you started editing/);
+    expect(screen.getByLabelText("Description").matches(":disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Save skill" }).matches(":disabled")).toBe(true);
     await user.click(screen.getByRole("button", { name: "Save skill" }));
-    await waitFor(() => expect(callsTo(mock, "PATCH", SKILL)).toHaveLength(1));
-    expect(bodyOf(callsTo(mock, "PATCH", SKILL)[0] as [string, RequestInit])).toEqual({
-      version: 2,
-      description: "Deep learning framework. Mine.",
-    });
-    expect((await screen.findByRole("alert")).textContent).toContain("Skill changed.");
+    expect(callsTo(mock, "PATCH", SKILL)).toHaveLength(0);
   });
 
   test("Cancel drops the draft and the next edit starts from the current values", async () => {
@@ -749,7 +752,7 @@ describe("SkillDetail interactions: drafts and automatic refreshes", () => {
     expect((screen.getByLabelText("Description") as HTMLTextAreaElement).value).toBe("Changed elsewhere.");
   });
 
-  test("an automatic refresh keeps the override draft and the save sends the score version it started from", async () => {
+  test("an automatic refresh with a new score version keeps the override draft, locks it and sends nothing", async () => {
     let current = skill();
     const mock = stubApi(
       base({
@@ -767,10 +770,10 @@ describe("SkillDetail interactions: drafts and automatic refreshes", () => {
     await screen.findByText(/override 0\.70/);
     expect((screen.getByLabelText("Override total") as HTMLInputElement).value).toBe("0.9");
     expect((screen.getByLabelText("Override reason") as HTMLInputElement).value).toBe("Board asked");
-
+    expect((await screen.findByRole("alert")).textContent).toMatch(/score changed after you started this draft/);
+    expect(screen.getByRole("button", { name: "Save override" }).matches(":disabled")).toBe(true);
     await user.click(screen.getByRole("button", { name: "Save override" }));
-    await waitFor(() => expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(1));
-    expect(bodyOf(callsTo(mock, "POST", `${SKILL}/override`)[0] as [string, RequestInit])).toMatchObject({ run: 12, version: 1 });
+    expect(callsTo(mock, "POST", `${SKILL}/override`)).toHaveLength(0);
   });
 
   test("the override cannot be saved until the finished run's score has loaded", async () => {

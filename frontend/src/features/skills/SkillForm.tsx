@@ -9,6 +9,8 @@ type Props = {
   /** Receives only what the person changed (edit) or filled in (new). Throws to report an error. */
   onSubmit: (payload: Record<string, unknown>) => Promise<void>;
   onCancel?: () => void;
+  /** Fields and submit are off, the draft stays visible; Cancel still works. */
+  locked?: boolean;
 };
 
 const SAME = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -47,7 +49,7 @@ function NotSetSelect({
   );
 }
 
-export function SkillForm({ skill, submitLabel, onSubmit, onCancel }: Props) {
+export function SkillForm({ skill, submitLabel, onSubmit, onCancel, locked = false }: Props) {
   const [name, setName] = useState(skill?.name ?? "");
   const [key, setKey] = useState("");
   const [description, setDescription] = useState(skill?.description ?? "");
@@ -67,6 +69,7 @@ export function SkillForm({ skill, submitLabel, onSubmit, onCancel }: Props) {
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (saving || locked) return;
     const problems: typeof errors = {};
     if (!name.trim()) problems.name = "Enter a name.";
     const expertText = expert.trim();
@@ -123,9 +126,9 @@ export function SkillForm({ skill, submitLabel, onSubmit, onCancel }: Props) {
   };
 
   return (
-    <form onSubmit={(e) => void submit(e)} noValidate>
+    <form onSubmit={(e) => void submit(e)} className="stack" noValidate>
       {/* Locked while the save is out, so nothing typed after submission can be lost. */}
-      <fieldset className="form-lock stack" disabled={saving}>
+      <fieldset className="form-lock stack" disabled={saving || locked}>
         {errors.form && <p role="alert">{errors.form}</p>}
         <Field label="Name" error={errors.name}>
           <input value={name} onChange={(e) => setName(e.target.value)} maxLength={255} />
@@ -181,17 +184,18 @@ export function SkillForm({ skill, submitLabel, onSubmit, onCancel }: Props) {
             </fieldset>
           </>
         )}
-        <div className="field-row">
-          <button type="submit" className="button-primary" disabled={saving}>
-            {submitLabel}
-          </button>
-          {onCancel && (
-            <button type="button" onClick={onCancel}>
-              Cancel
-            </button>
-          )}
-        </div>
       </fieldset>
+      {/* Outside the fieldset, so Cancel stays available while the draft is locked as stale. */}
+      <div className="field-row">
+        <button type="submit" className="button-primary" disabled={saving || locked}>
+          {submitLabel}
+        </button>
+        {onCancel && (
+          <button type="button" disabled={saving} onClick={onCancel}>
+            Cancel
+          </button>
+        )}
+      </div>
     </form>
   );
 }
