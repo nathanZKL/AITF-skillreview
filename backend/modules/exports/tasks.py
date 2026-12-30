@@ -2,13 +2,12 @@ from datetime import datetime, timezone
 
 from celery import shared_task
 from django.db import transaction
-from django.utils import timezone as dj_timezone
 
+from modules.departments.services import departments
 from modules.files import services as files
-from modules.history.services import record_change
-from modules.jobs.services import JobCancelled, job_context, job_status
+from modules.jobs.services import JobCancelled, JobLockLost, job_context, job_status
 
-from . import renderers, services
+from . import renderers, services, status
 from .models import Export
 
 BASIS = ("run_id", "settings_version")
@@ -37,9 +36,9 @@ def _document(export):
 def _build(execution, export):
     execution.check_cancelled()
     document = _document(export)
-    department = export.department
+    code, name = departments().values_list("code", "name").get(pk=export.department_id)
     meta = {
-        "department": f"{department.code} {department.name}",
+        "department": f"{code} {name}",
         "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
         **document.meta,
     }
@@ -51,29 +50,8 @@ def _build(execution, export):
     key = f"exports/{export.department_id}/{export.pk}.{export.format}"
     files.put(key, content, content_type)
     with transaction.atomic():
-        Export.objects.filter(pk=export.pk).update(
-            status=Export.Status.READY,
-            file_key=key,
-            meta=meta,
-            finished_at=dj_timezone.now(),
-            message="",
-        )
-        record_change(
-            None,
-            "export",
-            export.pk,
-            export.department_id,
-            "build",
-            {"status": "running"},
-            {"status": "ready", "file_key": key},
-        )
+        status.transition(export.pk, Export.Status.READY, file_key=key, meta=meta)
         execution.complete()
-
-
-def _finish(export, status, message):
-    Export.objects.filter(pk=export.pk).update(
-        status=status, message=message, finished_at=dj_timezone.now()
-    )
 
 
 @shared_task(name="exports.build")
@@ -82,26 +60,22 @@ def build(job_id, export_id):
         if execution is None:
             # A job cancelled before it started never reaches the try below.
             if job_status(job_id) == "cancelled":
-                Export.objects.filter(
-                    pk=export_id,
-                    status__in=(Export.Status.QUEUED, Export.Status.RUNNING),
-                ).update(
-                    status=Export.Status.CANCELLED,
-                    message="Cancelled",
-                    finished_at=dj_timezone.now(),
-                )
+                status.transition(export_id, Export.Status.CANCELLED, "Cancelled")
             return
-        export = Export.objects.select_related("department").get(pk=export_id)
+        export = Export.objects.get(pk=export_id)
         if export.status == Export.Status.READY:
             return
-        Export.objects.filter(pk=export.pk).update(
-            status=Export.Status.RUNNING, message=""
-        )
+        status.transition(export.pk, Export.Status.RUNNING)
         try:
             _build(execution, export)
+        except JobLockLost:
+            # Another delivery may own the export now; write nothing.
+            raise
         except JobCancelled:
-            _finish(export, Export.Status.CANCELLED, "Cancelled")
+            execution.check_lock()
+            status.transition(export.pk, Export.Status.CANCELLED, "Cancelled")
             raise
         except Exception as exc:
-            _finish(export, Export.Status.FAILED, str(exc))
+            execution.check_lock()
+            status.transition(export.pk, Export.Status.FAILED, str(exc))
             raise

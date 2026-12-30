@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from django.apps import apps
 from rest_framework.test import APIClient
@@ -303,3 +305,26 @@ def test_post_with_a_non_string_format_is_invalid_format(
     response = post(client_for, access[2], **{**body, "format": fmt})
     assert response.status_code == 400
     assert error_code(response) == "invalid_format"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"a": "x\x00"},
+        {"a\x00": "x"},
+        {"a": ["ok", {"b": "\ud800"}]},
+        {"a": {"b": "\x00"}},
+    ],
+)
+def test_post_with_params_jsonb_cannot_store_is_invalid_params(
+    access, fake, published, body, client_for, error_code, params
+):
+    # Sent as escaped JSON text, the way a browser sends a lone surrogate.
+    response = client_for(access[2]).post(
+        "/api/v2/exports",
+        json.dumps({**body, "params": params}),
+        content_type="application/json",
+    )
+    assert response.status_code == 400
+    assert error_code(response) == "invalid_params"
+    assert not models.Export.objects.exists()

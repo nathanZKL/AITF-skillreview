@@ -95,12 +95,14 @@ def test_the_stored_file_opens_with_the_title_then_the_meta(build):
     ]
 
 
-def test_building_logs_one_system_change(build):
+def test_building_logs_running_then_ready_as_system_changes(build):
     export, _ = build()
-    events = ChangeEvent.objects.filter(item_type="export", item_id=str(export.pk))
-    [event] = events
-    assert event.actor_id is None
-    assert event.department_id == export.department_id
+    events = ChangeEvent.objects.filter(
+        item_type="export", item_id=str(export.pk)
+    ).order_by("id")
+    assert [event.action for event in events] == ["running", "ready"]
+    assert {event.actor_id for event in events} == {None}
+    assert {event.department_id for event in events} == {export.department_id}
 
 
 def test_the_whole_flow_through_the_api_ends_with_a_downloadable_file(

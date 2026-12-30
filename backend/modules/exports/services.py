@@ -34,6 +34,8 @@ class Event:
     start: date | datetime
     end: date | datetime | None = None
     description: str = ""
+    # A stable identity, such as a plan id, so the calendar UID survives edits.
+    key: str = ""
 
 
 @dataclass(frozen=True)

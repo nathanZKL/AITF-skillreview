@@ -32,8 +32,7 @@ class Export(models.Model):
     class Meta:
         ordering = ["-created_at", "-id"]
 
-    @property
-    def filename(self):
+    def filename(self, department_code):
         # Built only from server values, so it is safe in a header.
-        name = f"{self.kind}-{self.department.code}-{self.pk}.{self.format}".lower()
+        name = f"{self.kind}-{department_code}-{self.pk}.{self.format}".lower()
         return re.sub(r"[^a-z0-9.-]", "-", name)

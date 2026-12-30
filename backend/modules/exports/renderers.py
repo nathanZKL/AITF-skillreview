@@ -3,6 +3,7 @@ import hashlib
 import html
 import io
 import re
+from collections import Counter
 from datetime import date, datetime
 
 from docx import Document as DocxDocument
@@ -206,9 +207,13 @@ def _ics(title, meta, blocks):
     lines = [f"{label}: {value}" for label, value in _meta(meta)]
     calendar.add("x-wr-caldesc", vText("\n".join(lines)))
     stamp = datetime.fromisoformat(meta["generated_at"])
-    for index, block in enumerate(b for b in blocks if isinstance(b, Event)):
+    seen = Counter()
+    for block in (b for b in blocks if isinstance(b, Event)):
+        identity = block.key or f"{_clean(block.title)}|{block.start}|{block.end}"
+        # The count keeps exact duplicates apart without depending on list order.
+        seen[identity] += 1
         uid = hashlib.sha256(
-            f"{_clean(block.title)}|{block.start}|{index}".encode()
+            f"{_clean(meta['department'])}|{identity}|{seen[identity]}".encode()
         ).hexdigest()
         event = IcsEvent()
         event.add("uid", f"{uid}@aitf")
@@ -222,32 +227,53 @@ def _ics(title, meta, blocks):
     return calendar.to_ical()
 
 
-def _write_pdf(html_text: str) -> bytes:
-    # WeasyPrint needs Pango, so it is imported only here.
+def _html(html_text):
+    # WeasyPrint needs Pango, so it is imported only when a PDF is made.
     from weasyprint import HTML
-    from weasyprint.urls import FatalURLFetchingError, URLFetcher
+    from weasyprint.urls import URLFetcher
 
     class NoFetch(URLFetcher):
         def fetch(self, url, headers=None):
             raise ValueError(f"Exports may not load {url}")
 
+    return HTML(string=html_text, url_fetcher=NoFetch(fail_on_errors=True))
+
+
+def _write_pdf(html_text: str) -> bytes:
+    from weasyprint.urls import FatalURLFetchingError
+
     try:
-        return HTML(
-            string=html_text, url_fetcher=NoFetch(fail_on_errors=True)
-        ).write_pdf()
+        return _html(html_text).write_pdf()
     except FatalURLFetchingError as exc:
         # A BaseException, which job error handling would not catch.
         raise ValueError(f"Exports may not load any URL: {exc}") from None
 
 
+def _pdf_overflow(html_text):
+    """Describe every laid-out box that reaches past its page's right edge."""
+    found = []
+    for number, page in enumerate(_html(html_text).render().pages, 1):
+        for box in page._page_box.descendants():
+            right = box.position_x + box.margin_width()
+            if right > page.width + 0.5:
+                found.append(
+                    f"page {number}: {type(box).__name__} ends at {right:.0f}px"
+                    f" on a {page.width:.0f}px page"
+                )
+    return found
+
+
 STYLE = (
+    "@page{size:A4;margin:15mm}"
     "body{font-family:sans-serif;font-size:10pt}"
-    "table{border-collapse:collapse}"
-    "th,td{border:1px solid #888;padding:2px 6px;text-align:left}"
+    # Fixed layout keeps every column on the page; long tokens wrap anywhere.
+    "table{width:100%;table-layout:fixed;border-collapse:collapse}"
+    "th,td{border:1px solid #888;padding:2px 4px;text-align:left;"
+    "overflow-wrap:anywhere;word-break:break-word}"
 )
 
 
-def _pdf(title, meta, blocks):
+def _pdf_html(title, meta, blocks):
     def esc(value):
         return html.escape(_text(value), quote=True)
 
@@ -282,10 +308,14 @@ def _pdf(title, meta, blocks):
                 parts.append(f"<p>{esc(_event_line(block))}</p>")
             case _:
                 raise ValueError(f"Unknown block: {type(block).__name__}.")
-    return _write_pdf(
+    return (
         f'<!doctype html><html><head><meta charset="utf-8"><style>{STYLE}</style>'
         f"</head><body>{''.join(parts)}</body></html>"
     )
+
+
+def _pdf(title, meta, blocks):
+    return _write_pdf(_pdf_html(title, meta, blocks))
 
 
 RENDERERS = {

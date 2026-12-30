@@ -5,7 +5,7 @@ from .models import Export
 
 class ExportSerializer(serializers.ModelSerializer):
     job = serializers.IntegerField(source="job_id", read_only=True)
-    filename = serializers.CharField(read_only=True)
+    filename = serializers.SerializerMethodField()
 
     class Meta:
         model = Export
@@ -24,3 +24,6 @@ class ExportSerializer(serializers.ModelSerializer):
             "finished_at",
         )
         read_only_fields = fields
+
+    def get_filename(self, export):
+        return export.filename(self.context["codes"][export.department_id])

@@ -26,6 +26,35 @@ def _document():
         services.Paragraph(hostile),
         services.Bullets(["one", hostile]),
         services.Table(["Name", "Count"], [[hostile, 1], ["b", None]]),
+        # The skills export's ten columns, with one long unbroken token.
+        services.Table(
+            [
+                "Rank",
+                "Key",
+                "Skill",
+                "Status",
+                "Total",
+                "Demand",
+                "Growth",
+                "Growth label",
+                "Gap",
+                "Expert",
+            ],
+            [
+                [
+                    1,
+                    "retrievalaugmentedgeneration",
+                    "RetrievalAugmentedGeneration",
+                    "active",
+                    0.8123,
+                    0.7,
+                    0.25,
+                    "insufficient data",
+                    0.5,
+                    0.0,
+                ]
+            ],
+        ),
         services.Event("Kickoff", date(2026, 3, 4), date(2026, 3, 5), hostile),
     ]
     return meta, blocks
@@ -53,6 +82,10 @@ class Command(BaseCommand):
             try:
                 content, _ = renderers.render(fmt, TITLE, meta, blocks)
                 _check(fmt, content)
+                if fmt == "pdf":
+                    html = renderers._pdf_html(TITLE, meta, blocks)
+                    if overflow := renderers._pdf_overflow(html):
+                        raise ValueError("; ".join(overflow))
             except Exception as exc:
                 failed.append(f"{fmt}: {exc!r}")
                 continue

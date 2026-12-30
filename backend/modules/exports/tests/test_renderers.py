@@ -426,3 +426,43 @@ def test_md_text_cannot_fake_lines_or_carry_html(renderers):
     ]
     assert "<img" not in text
     assert "| a\\\\\\|b |" in text
+
+
+def ics_uids(renderers, blocks, department="CS Computing"):
+    meta = {**META, "department": department}
+    calendar = Calendar.from_ical(render(renderers, "ics", meta=meta, blocks=blocks)[0])
+    return {str(e["SUMMARY"]): str(e["UID"]) for e in calendar.walk("VEVENT")}
+
+
+def test_ics_uids_differ_between_departments_for_the_same_event(renderers):
+    kickoff = [services.Event("Kickoff", date(2026, 7, 1))]
+    cs = ics_uids(renderers, kickoff, "CS Computing")
+    me = ics_uids(renderers, kickoff, "ME Mechanics")
+    assert cs["Kickoff"] != me["Kickoff"]
+
+
+def test_ics_uids_do_not_depend_on_the_event_order(renderers):
+    a = services.Event("Kickoff", date(2026, 7, 1))
+    b = services.Event("Review", date(2026, 8, 1))
+    assert ics_uids(renderers, [a, b]) == ics_uids(renderers, [b, a])
+    assert ics_uids(renderers, [a]) == {
+        "Kickoff": ics_uids(renderers, [b, a])["Kickoff"]
+    }
+
+
+def test_an_event_key_keeps_its_uid_when_the_title_or_date_changes(renderers):
+    before = services.Event("Kickoff", date(2026, 7, 1), key="plan-7")
+    after = services.Event("Kick-off", date(2026, 7, 2), key="plan-7")
+    assert (
+        ics_uids(renderers, [before])["Kickoff"]
+        == ics_uids(renderers, [after])["Kick-off"]
+    )
+
+
+def test_pdf_tables_fit_the_printable_width_and_wrap_long_tokens(renderers, pdf_html):
+    render(renderers, "pdf")
+    style = re.search(r"<style>(.*?)</style>", pdf_html[0]).group(1).replace(" ", "")
+    assert "@page{size:A4" in style
+    assert "table-layout:fixed" in style
+    assert "width:100%" in style
+    assert "overflow-wrap:anywhere" in style
