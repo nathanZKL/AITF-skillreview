@@ -15,7 +15,7 @@ import { Table } from "../../components/Table";
 import type { Course, Syllabus, SyllabusDetail } from "./types";
 
 const MAX_BYTES = 25 * 1024 * 1024;
-const EXTENSIONS = [".pdf", ".docx", ".odt"];
+const EXTENSIONS = [".pdf", ".docx", ".odt", ".doc"];
 const COLUMNS = [
   { label: "File" },
   { label: "Course" },
@@ -37,7 +37,7 @@ function apiMessage(e: unknown, fallback: string) {
 /** The reason the file cannot be uploaded, or null when it can. */
 function rejection(f: File): string | null {
   const name = f.name.toLowerCase();
-  if (!EXTENSIONS.some((ext) => name.endsWith(ext))) return "Only .pdf, .docx or .odt files are accepted.";
+  if (!EXTENSIONS.some((ext) => name.endsWith(ext))) return "Only .pdf, .docx, .odt or .doc files are accepted.";
   if (f.size > MAX_BYTES) return "The file is larger than 25 MB.";
   return null;
 }
@@ -130,15 +130,17 @@ function EditDialog({
   onReload: () => void;
 }) {
   const [courses, setCourses] = useState<Course[] | null>(null);
+  // What the user last saw from the server; a 409 followed by Reload replaces it.
+  const [base, setBase] = useState<Syllabus>(syllabus);
   const [choice, setChoice] = useState(syllabus.course ? String(syllabus.course.id) : "");
   const [code, setCode] = useState("");
   const [title, setTitle] = useState("");
   const [term, setTerm] = useState(syllabus.term);
-  // The version the user last saw; a 409 followed by Reload moves it to the server's.
-  const [version, setVersion] = useState(syllabus.version);
   const [error, setError] = useState<string | null>(null);
-  const [conflict, setConflict] = useState<number | null>(null);
+  const [conflict, setConflict] = useState<Syllabus | null>(null);
   const [saving, setSaving] = useState(false);
+  // Bumped on Reload, so a course another person created is listed too.
+  const [coursesLoad, setCoursesLoad] = useState(0);
 
   useEffect(() => {
     let active = true;
@@ -149,10 +151,10 @@ function EditDialog({
     return () => {
       active = false;
     };
-  }, [departmentId]);
+  }, [departmentId, coursesLoad]);
 
-  const courseChanged = choice === "new" || (choice !== "" && Number(choice) !== syllabus.course?.id);
-  const dirty = courseChanged || term !== syllabus.term;
+  const courseChanged = choice === "new" || (choice !== "" && Number(choice) !== base.course?.id);
+  const dirty = courseChanged || term !== base.term;
 
   const save = async () => {
     setError(null);
@@ -168,15 +170,14 @@ function EditDialog({
         courseId = created.id;
       }
       await apiPatch<SyllabusDetail>(`/syllabi/${syllabus.id}`, {
-        version,
+        version: base.version,
         ...(courseId !== undefined && { course: courseId }),
-        ...(term !== syllabus.term && { term }),
+        ...(term !== base.term && { term }),
       });
       onSaved();
     } catch (e) {
       if (e instanceof VersionConflictError) {
-        const current = e.current as Syllabus | undefined;
-        setConflict(current?.version ?? version);
+        setConflict((e.current as Syllabus | undefined) ?? base);
       } else setError(apiMessage(e, "Could not save."));
     } finally {
       setSaving(false);
@@ -214,8 +215,12 @@ function EditDialog({
         <ConflictNotice
           message="Another person changed this syllabus."
           onReload={() => {
-            setVersion(conflict);
+            // Show the other edit and start from it; Save waits for a new change.
+            setBase(conflict);
+            setChoice(conflict.course ? String(conflict.course.id) : "");
+            setTerm(conflict.term);
             setConflict(null);
+            setCoursesLoad((n) => n + 1);
             onReload();
           }}
         />
@@ -289,6 +294,8 @@ function SyllabusRow({
   const { job, cancel } = useJob(following ? s.job : null);
   const [cancelError, setCancelError] = useState<string | null>(null);
   const fired = useRef<number | null>(null);
+  // Uploaded or parsing, but its job ended (say, cancelled before it started): retry is allowed.
+  const stranded = (s.status === "uploaded" || s.status === "parsing") && (s.job === null || (job !== null && !isActive(job)));
 
   useEffect(() => {
     // Once per job: the reloaded row may briefly still show the old status.
@@ -326,7 +333,7 @@ function SyllabusRow({
         <button type="button" onClick={onEdit}>
           Edit
         </button>
-        {s.status === "failed" && (
+        {(s.status === "failed" || stranded) && (
           <>
             {" "}
             <button type="button" onClick={onRetry}>

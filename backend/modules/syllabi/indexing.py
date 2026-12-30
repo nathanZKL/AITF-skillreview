@@ -44,16 +44,31 @@ def execute(job_id, syllabus_id):
 
 
 def _fail(syllabus_id, message):
-    Syllabus.objects.filter(pk=syllabus_id).update(
-        status=Syllabus.Status.FAILED, message=message
-    )
+    _transition(syllabus_id, "fail", status=Syllabus.Status.FAILED, message=message)
+
+
+def _transition(syllabus_id, action, **fields):
+    """Lock, change, bump and log one job step, so stale edits get a 409."""
+    with transaction.atomic():
+        row = lock_syllabus(Syllabus.objects.all(), syllabus_id)
+        before = _snapshot(row)
+        for field, value in fields.items():
+            setattr(row, field, value)
+        row.version += 1
+        row.save(update_fields=[*fields, "version"])
+        record_change(
+            None,
+            "syllabus",
+            str(row.pk),
+            row.department_id,
+            action,
+            *changed_fields(before, _snapshot(row)),
+        )
 
 
 def _run(execution, syllabus_id):
     syllabus = Syllabus.objects.get(pk=syllabus_id)
-    Syllabus.objects.filter(pk=syllabus_id).update(
-        status=Syllabus.Status.PARSING, message=""
-    )
+    _transition(syllabus_id, "parse", status=Syllabus.Status.PARSING, message="")
     execution.progress(5, "Reading the file")
     content = files.open(syllabus.file_key)
     execution.check_cancelled()
@@ -62,7 +77,7 @@ def _run(execution, syllabus_id):
     execution.check_cancelled()
     if extraction.status != "ok":
         raise Failed(extraction.message or "The document could not be read.")
-    if not _store_text(syllabus, extraction):
+    if not _store_text(execution, syllabus, extraction):
         return
     execution.check_cancelled()
     execution.progress(25, "Splitting the text")
@@ -83,7 +98,7 @@ def _run(execution, syllabus_id):
         warnings.append(f"The text was cut at {services.MAX_TEXT:,} characters.")
     if not extraction.looks_like_syllabus:
         warnings.append("The document does not look like a syllabus.")
-    _save(syllabus_id, pieces, vectors, " ".join(warnings))
+    _save(execution, syllabus_id, pieces, vectors, " ".join(warnings))
 
 
 def _embed(batch):
@@ -99,7 +114,7 @@ def _embed(batch):
         raise Failed(EMBED_BAD) from None
 
 
-def _store_text(syllabus, extraction):
+def _store_text(execution, syllabus, extraction):
     """Keep the text; fill in an empty course and term. False: a course is needed."""
     code = services.detect_course(extraction.text)
     course = None
@@ -128,23 +143,10 @@ def _store_text(syllabus, extraction):
         # A person's edit made while the job ran wins: fill only what is empty.
         if row.course_id is None and course:
             row.course = course
-        if not row.term:
+        if not row.term and not row.term_set_by_person:
             row.term = term
-        changed = _snapshot(row) != before
-        if changed:
-            row.version += 1
-            row.save(update_fields=["text", "course", "term", "version"])
-            record_change(
-                None,
-                "syllabus",
-                str(row.pk),
-                row.department_id,
-                "update",
-                *changed_fields(before, _snapshot(row)),
-            )
-        else:
-            row.save(update_fields=["text"])
-        if row.course_id is None:
+        waiting = row.course_id is None
+        if waiting:
             codes = ", ".join(extraction.course_codes[:10])
             codes += ", ..." if len(extraction.course_codes) > 10 else ""
             row.status = Syllabus.Status.NEEDS_COURSE
@@ -153,11 +155,25 @@ def _store_text(syllabus, extraction):
                 if codes
                 else "No course code was found in the document. Choose the course."
             )
-            row.save(update_fields=["status", "message"])
-    return row.course_id is not None
+        row.version += 1
+        row.save(
+            update_fields=["text", "course", "term", "status", "message", "version"]
+        )
+        record_change(
+            None,
+            "syllabus",
+            str(row.pk),
+            row.department_id,
+            "needs_course" if waiting else "update",
+            *changed_fields(before, _snapshot(row)),
+        )
+        if waiting:
+            # The job ends in this commit, so a course chosen next queues a new job.
+            execution.complete()
+    return not waiting
 
 
-def _save(syllabus_id, pieces, vectors, message):
+def _save(execution, syllabus_id, pieces, vectors, message):
     with transaction.atomic():
         syllabus = lock_syllabus(Syllabus.objects.all(), syllabus_id)
         before = _snapshot(syllabus)
@@ -174,15 +190,16 @@ def _save(syllabus_id, pieces, vectors, message):
         )
         syllabus.status = Syllabus.Status.INDEXED
         syllabus.message = message
-        syllabus.save(update_fields=["status", "message"])
-        _, after = changed_fields(before, _snapshot(syllabus))
-        if after:
-            record_change(
-                None,
-                "syllabus",
-                str(syllabus.pk),
-                syllabus.department_id,
-                "index",
-                *changed_fields(before, _snapshot(syllabus)),
-            )
+        syllabus.version += 1
+        syllabus.save(update_fields=["status", "message", "version"])
+        record_change(
+            None,
+            "syllabus",
+            str(syllabus.pk),
+            syllabus.department_id,
+            "index",
+            *changed_fields(before, _snapshot(syllabus)),
+        )
         _refresh_current(syllabus.course_id, None)
+        # A cancel that arrived during the save rolls all of it back.
+        execution.complete()

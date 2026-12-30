@@ -216,7 +216,14 @@ def _parse_result(kind, content, parser):
                 int(match["year"]) if match["year"] else 2000 + int(match["short_year"])
             )
             name = match["season"] or match["abbreviation"]
-            season = "fall" if name.lower().startswith("f") else "spring"
+            name = name.lower()
+            season = (
+                "fall"
+                if name.startswith("f")
+                else "summer"
+                if name.startswith("su")
+                else "spring"
+            )
             term = f"{year:04d}-{season}"
             if term not in terms:
                 terms.append(term)
@@ -275,8 +282,8 @@ _MESSAGES = {
 
 _COURSE = re.compile(r"\b(CSCI|CSCY|ELEC|MECH|BIOE|CVEN)\s*(?:-\s*)?(\d{4})\b", re.I)
 _TERM = re.compile(
-    r"\b(?:(?P<season>(?i:Fall|Spring))\s*(?P<year>\d{4})"
-    r"|(?P<abbreviation>FA|SP|F['’])(?P<short_year>\d{2}))\b"
+    r"\b(?:(?P<season>(?i:Fall|Spring|Summer))\s*(?P<year>\d{4})"
+    r"|(?P<abbreviation>FA|SP|SU|F['’])(?P<short_year>\d{2}))\b"
 )
 _HEADINGS = (
     r"course\s+description",

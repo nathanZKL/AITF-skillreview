@@ -33,6 +33,8 @@ class Syllabus(models.Model):
     department = models.ForeignKey("departments.Unit", on_delete=models.PROTECT)
     filename = models.CharField(max_length=255)
     term = models.CharField(max_length=16, blank=True)
+    # True once a person sets the term, even to empty; jobs then leave it alone.
+    term_set_by_person = models.BooleanField(default=False)
     file_key = models.CharField(max_length=512)
     sha256 = models.CharField(max_length=64)
     size = models.PositiveIntegerField()

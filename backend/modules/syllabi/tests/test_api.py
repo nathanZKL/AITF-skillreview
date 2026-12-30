@@ -312,6 +312,9 @@ def test_retry_rules(desk, published):
         Syllabus.objects.filter(pk=sid).update(status=status)
         assert desk.send("post", url, {"version": 2}).status_code == 400
     Syllabus.objects.filter(pk=sid).update(status="failed", message="boom")
+    # Not while its job is still active: enqueue would hand back that same job.
+    assert desk.send("post", url, {"version": 2}).status_code == 400
+    job_model().objects.filter(pk=new_job).update(status="failed")
     again = desk.send("post", url, {"version": 2})
     assert again.status_code == 200 and again.json()["message"] == ""
     stale = desk.send("post", url, {"version": 1})

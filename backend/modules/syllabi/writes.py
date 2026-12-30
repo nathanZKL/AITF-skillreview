@@ -23,6 +23,8 @@ KINDS = {
         b"PK\x03\x04",
     ),
     "odt": ("application/vnd.oasis.opendocument.text", b"PK\x03\x04"),
+    # Kept so the row can fail with the extractor's advice to convert it.
+    "doc": ("application/msword", b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"),
 }
 TERM = re.compile(r"\d{4}-(spring|summer|fall)")
 CODE = re.compile(r"([A-Za-z]{2,5})\s*-?\s*(\d{4})")
@@ -191,9 +193,11 @@ def update_syllabus(user, syllabus_id, version, changes):
             syllabus.course_id = course_id
             # The new course may already have a current syllabus; refresh decides.
             syllabus.is_current = syllabus.is_current and course_id == old_course
+        first_term_edit = "term" in changes and not syllabus.term_set_by_person
         if "term" in changes:
-            syllabus.term = term
-        if _snapshot(syllabus) == before:
+            # Even a cleared term is the person's choice; jobs never refill it.
+            syllabus.term, syllabus.term_set_by_person = term, True
+        if _snapshot(syllabus) == before and not first_term_edit:
             return syllabus
         if old_course is None and syllabus.status == Syllabus.Status.NEEDS_COURSE:
             syllabus.status, syllabus.message = Syllabus.Status.UPLOADED, ""
@@ -220,12 +224,17 @@ def retry(user, syllabus_id, version):
         syllabus = lock_syllabus(queryset, syllabus_id)
         if syllabus.version != version:
             raise VersionConflict(syllabus_dict(syllabus, text=True))
-        stuck = syllabus.status in (Syllabus.Status.UPLOADED, Syllabus.Status.PARSING)
+        # A job that is still finishing would be reused by enqueue; wait for it.
         running = syllabus.job_id and jobs.job_status(syllabus.job_id) in (
             "queued",
             "running",
         )
-        if not (syllabus.status == Syllabus.Status.FAILED or (stuck and not running)):
+        retryable = (
+            Syllabus.Status.FAILED,
+            Syllabus.Status.UPLOADED,
+            Syllabus.Status.PARSING,
+        )
+        if syllabus.status not in retryable or running:
             raise Rejected("not_retryable", "This syllabus cannot be retried now.")
         before = _snapshot(syllabus)
         syllabus.status, syllabus.message = Syllabus.Status.UPLOADED, ""
@@ -251,8 +260,15 @@ def normalize_code(value):
 
 
 def _title(value):
-    if type(value) is not str or len(value.strip()) > 255:
-        raise Rejected("invalid_title", "A title has at most 255 characters.")
+    # isprintable() also refuses NUL and lone surrogates, which PostgreSQL rejects.
+    if (
+        type(value) is not str
+        or len(value.strip()) > 255
+        or not all(c.isprintable() for c in value)
+    ):
+        raise Rejected(
+            "invalid_title", "A title has at most 255 characters, all printable."
+        )
     return value.strip()
 
 

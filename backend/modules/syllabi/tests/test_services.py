@@ -620,3 +620,15 @@ def test_parent_refuses_a_malformed_child_result(monkeypatch, output):
     result = services.extract("child.docx", b"payload")
     assert (result.status, result.text) == ("error", "")
     assert result.message
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("Summer 2026", "2026-summer"),
+        ("summer2026", "2026-summer"),
+        ("SU26", "2026-summer"),
+    ],
+)
+def test_summer_terms_are_recognized(text, expected):
+    assert services.extract("term.odt", odt_bytes(text=text)).terms == [expected]
