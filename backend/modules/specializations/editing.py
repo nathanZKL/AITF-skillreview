@@ -13,7 +13,12 @@ from modules.history.services import (
     resolve_flags,
 )
 from modules.jobs.services import enqueue
-from modules.skills.services import latest_basis, lock_skills, skills_for
+from modules.skills.services import (
+    latest_basis,
+    lock_skills,
+    skill_labels,
+    skills_for,
+)
 
 from .models import DEPTHS, LEVELS, TYPES, Module, ModuleSkill, Specialization
 from .queries import get_specialization
@@ -188,17 +193,23 @@ def _confirm_errors(spec, retired_ok=frozenset()):
             errors[field] = [f"A {field} is required."]
     problems = []
     modules = Module.objects.filter(specialization=spec)
-    modules = list(modules.prefetch_related("skills__skill"))
+    modules = list(modules.prefetch_related("skills"))
     status = lock_skills([ms.skill_id for m in modules for ms in m.skills.all()])
+    retired = {
+        skill_id
+        for skill_id, value in status.items()
+        if value == "retired" and skill_id not in retired_ok
+    }
+    names = skill_labels(spec.department_id, retired) if retired else {}
     if not modules:
         problems.append("At least one module is required.")
     for module in modules:
         if not module.skills.all():
             problems.append(f"Module {module.title} has no skills.")
         problems += [
-            f"Skill {ms.skill.name} is retired."
+            f"Skill {names[ms.skill_id]['name']} is retired."
             for ms in module.skills.all()
-            if status.get(ms.skill_id) == "retired" and ms.skill_id not in retired_ok
+            if ms.skill_id in retired
         ]
     if problems:
         errors["modules"] = problems
@@ -597,30 +608,39 @@ def accept_suggestion(
 
 
 def request_improve(specialization_id, version, instruction, user):
-    """Queue an improve job; the row then counts as touched and a re-run keeps it."""
+    """Queue an improve job; the row then counts as touched and a re-run keeps it.
+
+    Returns (job, version): the version the job was queued for.
+    """
     with transaction.atomic():
         spec = _locked(specialization_id, version)
         check_writable(spec)
+        before, after = {}, {}
         if not spec.edited:
+            # Turning `edited` on is a change: versioned and logged, so a write
+            # made with the version from before the request is refused.
+            before = {"edited": False, "version": spec.version}
             spec.edited = True
-            spec.save(update_fields=["edited"])
-        # Logged, not versioned: the text is unchanged until a suggestion is taken.
+            spec.version += 1
+            spec.save(update_fields=["edited", "version", "updated_at"])
+            after = {"edited": True, "version": spec.version}
         record_change(
             user,
             "specialization",
             str(spec.pk),
             spec.department_id,
             "improve_requested",
-            {},
-            {"instruction": instruction},
+            before,
+            {**after, "instruction": instruction},
         )
-        return enqueue(
+        job = enqueue(
             "specializations.improve",
             spec.department_id,
             {
                 "specialization_id": spec.pk,
-                "version": version,
+                "version": spec.version,
                 "instruction": instruction,
             },
             user,
         )
+        return job, spec.version

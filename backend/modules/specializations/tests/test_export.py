@@ -40,6 +40,7 @@ def test_without_specializations_the_document_says_so(world):
         "ids": [],
         "run_id": None,
         "settings_version": None,
+        "syllabus_state": None,
     }
     assert paragraphs(doc) == ["No specializations yet."]
     assert tables(doc) == []
@@ -112,6 +113,7 @@ def test_a_single_row_by_id(api, world):
         "ids": [one["id"]],
         "run_id": world.run.pk,
         "settings_version": 3,
+        "syllabus_state": None,
     }
     assert headings(doc) == ["One"]
 

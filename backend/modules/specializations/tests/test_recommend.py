@@ -205,15 +205,6 @@ def test_valid_groups_become_proposed_ai_rows_with_the_latest_basis(
             "k02",
             type="module",
             modules=[
-                {"title": "A", "skills": ["k01", "k02"]},
-                {"title": "B", "skills": ["k01"]},
-            ],
-        ),
-        group(
-            "k01",
-            "k02",
-            type="module",
-            modules=[
                 {"title": "A", "skills": ["k01"]},
                 {"title": "B", "skills": ["k02"]},
             ],
@@ -255,21 +246,26 @@ def layout_of(row):
 
 
 @pytest.mark.parametrize(
-    "modules, stored",
+    "kind, modules, stored",
     [
-        ([("A", ["k01", "k02", "k01"])], [("A", ["k01", "k02"])]),
-        ([("A", ["k01", "k02"]), ("B", ["k01"])], [("A", ["k01", "k02"])]),
+        ("pathway", [("A", ["k01", "k02", "k01"])], [("A", ["k01", "k02"])]),
+        ("pathway", [("A", ["k01", "k02"]), ("B", ["k01"])], [("A", ["k01", "k02"])]),
         (
+            "pathway",
             [("A", ["k01", "k02"]), ("B", ["k02", "k03", "k01"])],
             [("A", ["k01", "k02"]), ("B", ["k03"])],
         ),
+        # The repair comes first, so the one-module rule sees the module left.
+        ("module", [("A", ["k01", "k02"]), ("B", ["k01"])], [("A", ["k01", "k02"])]),
+        # The title of a module the repair drops is never checked.
+        ("pathway", [("A", ["k01", "k02"]), ("", ["k02"])], [("A", ["k01", "k02"])]),
     ],
 )
 def test_a_repeated_skill_keeps_its_first_place_and_an_emptied_module_goes(
-    api, world, jobs, model, modules, stored
+    api, world, jobs, model, kind, modules, stored
 ):
     raw = [{"title": t, "skills": keys} for t, keys in modules]
-    model.reply = {"groups": [group(modules=raw)]}
+    model.reply = {"groups": [group(type=kind, modules=raw)]}
     start_and_run(jobs, world)
     assert jobs.job()["status"] == "succeeded"
     [row] = rows(api, world)

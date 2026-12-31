@@ -11,7 +11,7 @@ from modules.jobs.services import enqueue
 
 from . import editing
 from .models import STATUSES, TYPES, Specialization
-from .queries import get_specialization, specialization_dict, with_modules
+from .queries import get_specialization, specialization_dicts
 
 INSTRUCTION_LIMIT = 2000
 MAX_INT = 2**31 - 1  # the largest version a PositiveIntegerField holds
@@ -67,8 +67,9 @@ class SpecializationViewSet(ApiViewMixin, GenericViewSet):
             value = _filter(request, field, allowed)
             if value is not None:
                 rows = rows.filter(**{field: value})
-        page = self.paginate_queryset(with_modules(rows.order_by("id")))
-        return self.get_paginated_response([specialization_dict(s) for s in page])
+        page = self.paginate_queryset(rows.order_by("id").values_list("id", flat=True))
+        page = specialization_dicts(Specialization.objects.filter(pk__in=list(page)))
+        return self.get_paginated_response(page)
 
     def create(self, request):
         body = _body(request)
@@ -173,10 +174,10 @@ class SpecializationViewSet(ApiViewMixin, GenericViewSet):
                 {"instruction": [f"Give 1 to {INSTRUCTION_LIMIT} characters."]}
             )
         editing.check_text("instruction", instruction)
-        job = editing.request_improve(
+        job, version = editing.request_improve(
             spec.pk, version, instruction.strip(), request.user
         )
-        return Response({"job": job.pk}, status=202)
+        return Response({"job": job.pk, "version": version}, status=202)
 
     @action(
         detail=True,

@@ -35,13 +35,12 @@ def _group(group, keys):
         raise ValueError("not an object")
     kind = _choice(group.get("type"), TYPES)
     modules = group.get("modules")
-    if (
-        type(modules) is not list
-        or not modules
-        or (kind == "module" and len(modules) != 1)
-    ):
+    if type(modules) is not list or not modules:
         raise ValueError("bad modules")
-    layout, seen = [], set()
+    # Repair first: the model often repeats a skill. Its first use, in teaching
+    # order, stays and later ones are skipped; a module that repair empties is
+    # dropped. A module the model itself sent empty stays invalid.
+    repaired, seen = [], set()
     for module in modules:
         if type(module) is not dict:
             raise ValueError("not an object")
@@ -52,16 +51,20 @@ def _group(group, keys):
         for key in skills:
             if type(key) is not str or key not in keys:
                 raise ValueError("unknown skill")
-            # The model often repeats a skill: its first use, in teaching order,
-            # stays and later ones are skipped.
             if key not in seen:
                 seen.add(key)
                 kept.append(key)
-        title = _text(module.get("title"), 255)
-        if kept:  # a module emptied only by that repair is dropped
-            layout.append({"title": title, "skills": kept})
+        if kept:
+            repaired.append((module, kept))
+    # Then every rule, on what the repair left.
+    if kind == "module" and len(repaired) != 1:
+        raise ValueError("a module type has exactly one module")
     if not 2 <= len(seen) <= 8:
         raise ValueError("a group needs 2 to 8 skills")
+    layout = [
+        {"title": _text(module.get("title"), 255), "skills": kept}
+        for module, kept in repaired
+    ]
     return {
         "type": kind,
         "name": _text(group.get("name"), 255),

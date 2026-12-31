@@ -478,6 +478,14 @@ def latest_basis(department_id: int) -> dict:
     return basis.latest_basis(department_id)
 
 
+def skill_labels(department_id: int, ids) -> dict[int, dict]:
+    """{id: {id, key, name, status}} of the department's skills in `ids`; one query."""
+    from .models import Skill
+
+    rows = Skill.objects.filter(department_id=department_id, pk__in=list(ids))
+    return {row["id"]: row for row in rows.values("id", "key", "name", "status")}
+
+
 def lock_skills(ids: list[int]) -> dict[int, str]:
     """Lock the skills in id order inside the caller's transaction; {id: status}.
 

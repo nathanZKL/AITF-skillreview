@@ -50,7 +50,7 @@ def test_improve_queues_the_job_with_the_version_and_instruction(
 ):
     response = improve()
     [call] = queued
-    assert response.json() == {"job": call["args"][0]}
+    assert response.json() == {"job": call["args"][0], "version": spec["version"]}
     assert call["task"] == "specializations.improve"
     assert call["kwargs"] == {
         "specialization_id": spec["id"],
@@ -440,10 +440,11 @@ def test_a_cancel_while_the_model_answers_stores_no_suggestion(
     ]
 
 
-def test_an_improve_request_is_logged_without_a_new_version(
+def test_an_improve_request_on_an_edited_row_is_logged_without_a_new_version(
     api, spec, improve, changes
 ):
-    improve()
+    response = improve()
+    assert response.json()["version"] == spec["version"]
     [entry] = changes("specialization", "improve_requested", str(spec["id"]))
     assert entry["before"] == {} and entry["after"] == {
         "instruction": "Make it clearer"
@@ -451,6 +452,100 @@ def test_an_improve_request_is_logged_without_a_new_version(
     assert api.one(spec["id"])["version"] == spec["version"]
     improve(api.one(spec["id"]))
     assert len(changes("specialization", "improve_requested")) == 2
+
+
+GROUP = {
+    "type": "pathway",
+    "name": "Proposal",
+    "summary": "A summary.",
+    "reason": "A reason.",
+    "level": "applied",
+    "depth": "compose",
+    "modules": [{"title": "Core", "skills": ["k01", "k02", "k03"]}],
+}
+
+
+@pytest.fixture
+def proposal(api, world, jobs, model):
+    """An untouched AI proposal, as the recommend job leaves it."""
+    reply = model.reply
+    model.reply = {"groups": [GROUP]}
+    jobs.start("/recommend", {"department": world.cs.pk})
+    jobs.run()
+    model.reply = reply
+    body = api.ok(api.get("", department=world.cs.pk))
+    [row] = [r for r in body["results"] if r["source"] == "ai"]
+    return row
+
+
+def test_improving_an_untouched_proposal_bumps_and_logs_the_version(
+    api, proposal, improve, jobs, queued, changes
+):
+    response = improve(proposal)
+    version = proposal["version"] + 1
+    assert response.json() == {"job": queued[-1]["args"][0], "version": version}
+    assert queued[-1]["kwargs"]["version"] == version
+    assert api.one(proposal["id"])["version"] == version
+    [entry] = changes("specialization", "improve_requested", str(proposal["id"]))
+    assert entry["before"] == {"edited": False, "version": proposal["version"]}
+    assert entry["after"] == {
+        "edited": True,
+        "version": version,
+        "instruction": "Make it clearer",
+    }
+    jobs.run()
+    assert jobs.job()["status"] == "succeeded"
+    [suggestion] = suggestions(api, proposal)
+    assert suggestion["item_version"] == version
+
+
+def after_improve(api, world, row, improve):
+    return {**row, "version": improve(row).json()["version"]}
+
+
+def merge(api, world, row):
+    other = api.make("Other", ("B", ["k05"]))
+    items = [{"id": r["id"], "version": r["version"]} for r in (row, other)]
+    body = {"department": world.cs.pk, "items": items, "name": "Merged"}
+    return api.post("/merge", {**body, "type": "pathway"})
+
+
+ACTIONS = {
+    "patch": lambda api, world, row: api.patch(
+        row["id"], {"version": row["version"], "summary": "Mine"}
+    ),
+    "modules": lambda api, world, row: api.put(
+        row["id"],
+        {
+            "version": row["version"],
+            "modules": [{"title": "A", "skills": [{"skill": world.skills["k01"].pk}]}],
+        },
+    ),
+    "confirm": lambda api, world, row: api.act(row, "confirm"),
+    "reject": lambda api, world, row: api.act(row, "reject"),
+    "delete": lambda api, world, row: api.delete(row["id"], row["version"]),
+    "split": lambda api, world, row: api.post(
+        f"/{row['id']}/split",
+        {
+            "version": row["version"],
+            "skills": [world.skills["k01"].pk],
+            "name": "Half",
+        },
+    ),
+    "merge": lambda api, world, row: merge(api, world, row),
+}
+
+
+@pytest.mark.parametrize("action", [*ACTIONS, "improve"])
+def test_every_action_works_right_after_an_improve_request(
+    api, world, proposal, improve, action
+):
+    row = after_improve(api, world, proposal, improve)
+    if action == "improve":
+        assert improve(row).status_code == 202
+        return
+    response = ACTIONS[action](api, world, row)
+    assert response.status_code in (200, 201, 204), response.content
 
 
 def test_accepting_into_a_confirmed_row_with_a_skill_retired_since_is_allowed(

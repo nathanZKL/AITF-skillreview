@@ -1,7 +1,7 @@
 from modules.exports.services import Document, Heading, Paragraph, Table, register
 
 from .models import Specialization
-from .queries import with_modules
+from .queries import specialization_dicts
 
 COLUMNS = ["Module", "Skill", "Key", "Level", "Depth"]
 
@@ -13,10 +13,30 @@ def _show(value):
 def _based_on(basis):
     if basis.get("run_id") is None:
         return "Based on no finished run."
-    return (
+    text = (
         f"Based on run {basis['run_id']}, "
-        f"settings version {basis.get('settings_version')}."
+        f"settings version {basis.get('settings_version')}"
     )
+    if basis.get("syllabus_state"):
+        text += f", syllabus state {basis['syllabus_state']}"
+    return text + "."
+
+
+def _table(spec):
+    """One row per placed skill; an empty module is a row of its own, in place."""
+    rows = []
+    for module in spec["modules"]:
+        rows += [
+            [
+                module["title"],
+                skill["name"],
+                skill["key"],
+                _show(skill["level"]),
+                _show(skill["depth"]),
+            ]
+            for skill in module["skills"]
+        ] or [[module["title"], "", "", "", ""]]
+    return rows
 
 
 def specializations_document(department_id, params):
@@ -25,43 +45,37 @@ def specializations_document(department_id, params):
     rows = Specialization.objects.filter(department_id=department_id)
     if "id" in params:
         rows = rows.filter(pk=params["id"])
-        if not rows:
-            raise ValueError("That specialization is not in this department.")
     else:
         rows = rows.exclude(status="rejected")
-    specs = list(with_modules(rows))
+    # One statement for rows, modules and skills: the file shows one real state.
+    specs = specialization_dicts(rows)
+    if "id" in params and not specs:
+        raise ValueError("That specialization is not in this department.")
     blocks = [Paragraph("No specializations yet.")] if not specs else []
     for spec in specs:
-        blocks.append(Heading(spec.name))
+        blocks.append(Heading(spec["name"]))
         blocks.append(
             Paragraph(
-                f"{_show(spec.type)} · {_show(spec.status)} · "
-                f"Level {_show(spec.level)} · Depth {_show(spec.depth)}"
+                f"{_show(spec['type'])} · {_show(spec['status'])} · "
+                f"Level {_show(spec['level'])} · Depth {_show(spec['depth'])}"
             )
         )
-        blocks.append(Paragraph(_based_on(spec.basis)))
-        blocks += [Paragraph(text) for text in (spec.summary, spec.reason) if text]
-        table = [
-            [
-                module.title,
-                ms.skill.name,
-                ms.skill.key,
-                _show(ms.level),
-                _show(ms.depth),
-            ]
-            for module in spec.modules.all()
-            for ms in module.skills.all()
+        blocks.append(Paragraph(_based_on(spec["basis"])))
+        blocks += [
+            Paragraph(text) for text in (spec["summary"], spec["reason"]) if text
         ]
-        blocks.append(Table(COLUMNS, table))
-    # One row's file states its pinned basis; several rows have no single basis.
-    basis = specs[0].basis if "id" in params else {}
+        blocks.append(Table(COLUMNS, _table(spec)))
+    # One row's file states its pinned basis; several rows have no single basis,
+    # and each row states its own above.
+    basis = specs[0]["basis"] if len(specs) == 1 else {}
     return Document(
         "Specializations",
         {
             "department_id": department_id,
-            "ids": [spec.id for spec in specs],
+            "ids": [spec["id"] for spec in specs],
             "run_id": basis.get("run_id"),
             "settings_version": basis.get("settings_version"),
+            "syllabus_state": basis.get("syllabus_state"),
         },
         blocks,
     )
