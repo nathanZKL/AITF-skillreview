@@ -2,7 +2,7 @@ from modules.exports.services import Document, Paragraph, Table, register
 from modules.ingest.services import get_run, latest_finished_run
 
 from .models import Skill
-from .queries import latest_scores, ranked
+from .queries import ranked, run_scores
 
 COLUMNS = [
     "Rank",
@@ -41,8 +41,8 @@ def _row(skill, score, rank):
 def skills_document(department_id, params):
     run_id = latest_finished_run(department_id)
     version = get_run(run_id)["settings"]["version"] if run_id else None
-    # The same scores and order as GET /skills, so the export and the list cannot drift.
-    scores = latest_scores(department_id)
+    # Scores from the run named above, ranked as GET /skills ranks them.
+    scores = run_scores(run_id)
     rows, rank = [], 0
     for skill in ranked(Skill.objects.filter(department_id=department_id), scores):
         score = scores.get(skill.id)

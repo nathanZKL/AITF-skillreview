@@ -8,7 +8,14 @@ from .serializers import SkillSerializer
 
 def latest_scores(department_id):
     """Scores of the department's latest succeeded run, keyed by skill id."""
-    scores = Score.objects.filter(run_id=latest_finished_run(department_id))
+    return run_scores(latest_finished_run(department_id))
+
+
+def run_scores(run_id):
+    """Scores of one run, keyed by skill id; none when there is no run."""
+    if run_id is None:
+        return {}
+    scores = Score.objects.filter(run_id=run_id)
     return {s.skill_id: s for s in scores.select_related("override_by")}
 
 

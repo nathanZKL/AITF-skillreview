@@ -143,3 +143,62 @@ def test_export_rows_follow_the_list_order_and_numbering(runs, scored):
         round(Score.objects.get(run_id=scored.run, skill__key="sql").total, 4),
         1.0,
     ]
+
+
+@pytest.fixture
+def run_finishes_after_the_export_picks_its_run(runs, web, monkeypatch):
+    """Completes a second run, with other scores, right after the export picks one."""
+    from modules.skills import export
+
+    finished = []
+    real = export.latest_finished_run
+
+    def pick_then_finish(department_id):
+        run_id = real(department_id)
+        if not finished:
+            web.greenhouse("acme", ("3", "SQL."), ("4", "SQL."))
+            started = runs.start()
+            runs.execute(started)
+            finished.append(started)
+        return run_id
+
+    monkeypatch.setattr(export, "latest_finished_run", pick_then_finish)
+    return finished
+
+
+def test_the_scores_come_from_the_run_the_document_names(
+    runs, scored, run_finishes_after_the_export_picks_its_run
+):
+    Score.objects.filter(run_id=scored.run, skill__key="sql").update(
+        override_total=1.0, override_reason="Asked"
+    )
+    run_version = ingest.get_run(scored.run)["settings"]["version"]
+    doc = document(runs.cs)
+    [later] = run_finishes_after_the_export_picks_its_run
+    later_sql = Score.objects.get(run_id=later.run, skill__key="sql")
+    assert (
+        later_sql.total != Score.objects.get(run_id=scored.run, skill__key="sql").total
+    )
+    assert ingest.get_run(later.run)["settings"]["version"] != run_version
+    assert doc.meta == {"run_id": scored.run, "settings_version": run_version}
+    rows = table_of(doc).rows
+    assert [row[:2] for row in rows] == [[1, "sql"], [2, "python"]]
+    for row in rows:
+        score = Score.objects.get(run_id=scored.run, skill__key=row[1])
+        assert row[4:6] == [
+            round(score.total, 4),
+            None if score.override_total is None else round(score.override_total, 4),
+        ]
+
+
+def test_with_no_run_picked_a_run_finishing_meanwhile_leaves_the_scores_empty(
+    runs, cs_skills, run_finishes_after_the_export_picks_its_run
+):
+    doc = document(runs.cs)
+    assert run_finishes_after_the_export_picks_its_run
+    assert doc.meta == {"run_id": None, "settings_version": None}
+    assert any("No run has finished yet" in text for text in paragraphs_of(doc))
+    assert table_of(doc).rows == [
+        [None, "python", "Python", "active"] + [None] * 7,
+        [None, "sql", "SQL", "active"] + [None] * 7,
+    ]
