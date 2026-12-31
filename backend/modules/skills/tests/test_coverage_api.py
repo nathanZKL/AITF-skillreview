@@ -51,7 +51,10 @@ def test_list_by_skill_orders_by_status_then_course(desk, python_skill, done):
         "/api/v2/coverage", department=desk.cs.pk, skill=python_skill.pk
     )
 
-    rows = response.json()["results"]
+    body = response.json()
+    rows = body["results"]
+    assert (body["count"], body["truncated"]) == (2, False)
+    assert set(body) == {"count", "results", "truncated"}
     assert [r["status"] for r in rows] == ["covered", "potential gap"]
     first = rows[0]
     assert set(first) == {
@@ -172,6 +175,7 @@ def test_patch_refuses_stale_versions_unknown_keys_and_bad_values(
         {"status": "covered", "version": row.version},
         {"status": "covered", "version": row.version, "syllabus": "1"},
         {"status": "covered", "version": row.version, "syllabus": 0},
+        {"status": "covered", "version": row.version, "syllabus": None},
     ):
         assert desk.send("patch", url, body).status_code == 400, body
 
@@ -188,7 +192,7 @@ def test_patch_of_another_departments_row_is_404(desk, python_skill, done):
     response = desk.send(
         "patch",
         f"/api/v2/coverage/{row.pk}",
-        {"status": "potential gap", "version": 1, "syllabus": None},
+        {"status": "potential gap", "version": 1, "syllabus": 1},
     )
 
     assert response.status_code == 404
@@ -400,18 +404,64 @@ def test_the_current_syllabus_is_null_when_the_course_has_none(
     desk, python_skill, done
 ):
     course, row = done
-    model = support.model("Syllabus")
-    model.objects.filter(course=course).update(is_current=False)
+    support.model("Syllabus").objects.filter(course=course).update(is_current=False)
 
     rows = desk.get(
         "/api/v2/coverage", department=desk.cs.pk, skill=python_skill.pk
     ).json()["results"]
+
     assert rows[0]["current_syllabus_id"] is None
-    assert (
-        desk.send(
-            "patch",
-            f"/api/v2/coverage/{row.pk}",
-            {"status": "covered", "version": row.version, "syllabus": None},
-        ).status_code
-        == 200
+
+
+def test_confirming_a_course_without_a_current_syllabus_is_refused(
+    desk, python_skill, done
+):
+    course, row = done
+    support.model("Syllabus").objects.filter(course=course).update(is_current=False)
+
+    response = desk.send(
+        "patch",
+        f"/api/v2/coverage/{row.pk}",
+        {
+            "status": "potential gap",
+            "version": row.version,
+            "syllabus": row.syllabus_id,
+        },
     )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "no_current_syllabus"
+    after = Coverage.objects.get(pk=row.pk)
+    assert (after.version, after.source, after.status) == (row.version, "ai", "covered")
+
+
+@pytest.mark.parametrize("by", ["skill", "course"])
+def test_a_list_returns_every_row_up_to_a_fixed_limit_and_says_so(
+    desk, python_skill, done, monkeypatch, by
+):
+    from modules.skills import coverage_api
+    from modules.skills.models import Skill
+
+    course, _ = done
+    other_course, other_syllabus = add_course(desk.cs, "CSCI 3000", ["More."], [2])
+    other = Skill.objects.create(department=desk.cs, key="c", name="C", status="active")
+    for skill, owner in ((python_skill, other_course), (other, course)):
+        Coverage.objects.get_or_create(
+            department=desk.cs,
+            skill=skill,
+            course=owner,
+            defaults={"syllabus_id": other_syllabus.pk, "status": "covered"},
+        )
+    query = {"skill": python_skill.pk} if by == "skill" else {"course": course.pk}
+    url = "/api/v2/coverage"
+
+    everything = desk.get(url, department=desk.cs.pk, **query).json()
+    total = 3 if by == "skill" else 2
+    assert (everything["count"], len(everything["results"])) == (total, total)
+    assert everything["truncated"] is False
+
+    monkeypatch.setattr(coverage_api, "COVERAGE_LIMIT", 1)
+    cut = desk.get(url, department=desk.cs.pk, **query).json()
+
+    assert (cut["count"], len(cut["results"]), cut["truncated"]) == (total, 1, True)
+    assert cut["results"][0] == everything["results"][0]

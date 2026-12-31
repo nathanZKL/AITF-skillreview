@@ -4,7 +4,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { AuthProvider } from "../../app/auth";
 import { SyllabiPage } from "../syllabi/SyllabiPage";
-import { coverage, json, page, run, stubApi } from "./coverageTestKit";
+import { coverage, json, list, page, run, stubApi } from "./coverageTestKit";
 import { SkillDetail } from "./SkillDetail";
 import { SkillsPage } from "./SkillsPage";
 
@@ -51,7 +51,7 @@ describe("coverage screens are mounted", () => {
       "GET /api/v2/skills/88/scores": () => json(page([])),
       "GET /api/v2/skills/88/evidence": () => json(page([])),
       "GET /api/v2/suggestions?item_type=skill&item_id=88&status=pending": () => json(page([])),
-      "GET /api/v2/coverage?department=3&skill=88": () => json(page([coverage()])),
+      "GET /api/v2/coverage?department=3&skill=88": () => json(list([coverage()])),
     });
     render(
       <MemoryRouter>
@@ -67,7 +67,7 @@ describe("coverage screens are mounted", () => {
       "GET /api/v2/auth/me": () => json(USER),
       "GET /api/v2/syllabi?department=3": () => json(page([SYLLABUS])),
       "GET /api/v2/syllabi/7": () => json({ ...SYLLABUS, text: "Week 1" }),
-      "GET /api/v2/coverage?department=3&course=5": () => json(page([coverage()])),
+      "GET /api/v2/coverage?department=3&course=5": () => json(list([coverage()])),
     });
     render(
       <AuthProvider>

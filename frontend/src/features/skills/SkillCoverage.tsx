@@ -1,107 +1,146 @@
-import { useState } from "react";
+import { useState, type Dispatch, type SetStateAction } from "react";
 import { ApiError, VersionConflictError, apiPatch } from "../../api/client";
 import { ConflictNotice } from "../../components/ConflictNotice";
 import { EmptyState } from "../../components/EmptyState";
 import { Field } from "../../components/Field";
 import { COVERAGE_LABELS, CoverageDetails } from "./CoverageDetails";
 import type { Coverage, CoverageStatus } from "./types";
-import { useCoverageList } from "./useCoverageList";
+import { SnapshotNotices } from "./SnapshotNotices";
+import { useCoverageSnapshot } from "./useCoverageSnapshot";
 
 const SETTABLE: CoverageStatus[] = ["covered", "needs verification", "potential gap"];
 const message = (e: unknown, fallback: string) => (e instanceof ApiError ? e.message : fallback);
-type Draft = { status: CoverageStatus | ""; note: string };
-const draftOf = (r: Coverage): Draft => ({
+type Base = { version: number; current: number | null; status: CoverageStatus | ""; note: string };
+type Draft = { base: Base; status: CoverageStatus | ""; note: string };
+const baseOf = (r: Coverage): Base => ({
+  version: r.version,
+  current: r.current_syllabus_id,
   status: SETTABLE.includes(r.status) ? r.status : "",
   note: r.note,
 });
 
-/**
- * One row's form. A save sends the version and syllabus the reviewer saw. While a draft is unsaved
- * the row it started from is kept; if the server row moves on meanwhile (a 409 or a re-read), the
- * form shows the notice and stays locked until Reload. Without a draft it follows the server row.
- */
-function RowForm({ row, onSaved }: { row: Coverage; onSaved: (r: Coverage) => void }) {
-  const [edit, setEdit] = useState<{ base: Coverage; draft: Draft } | null>(null);
-  const [pending, setPending] = useState(false);
-  const [theirs, setTheirs] = useState<{ row: Coverage; text: string } | null>(null);
-  const [problem, setProblem] = useState<string | null>(null);
+/** Sets or (with no value) clears the entry of one row id. */
+const put = <T,>(set: Dispatch<SetStateAction<Record<number, T | undefined>>>, id: number, value?: T) =>
+  set((cur) => ({ ...cur, [id]: value }));
 
-  const dirty = edit !== null && (edit.draft.status !== draftOf(edit.base).status || edit.draft.note !== edit.base.note);
-  const base = dirty ? edit.base : row;
-  const draft = dirty ? edit.draft : draftOf(row);
-  const moved = dirty && (row.version !== base.version || row.current_syllabus_id !== base.current_syllabus_id);
-  const incoming = theirs ? theirs : moved ? { row, text: "This course was updated while you were editing." } : null;
-  const lock = pending || incoming !== null;
-  const reconfirm = row.check_again || row.out_of_date;
+const LOAD_FAILED = "Could not load the courses.";
 
-  const change = (patch: Partial<Draft>) => setEdit({ base, draft: { ...draft, ...patch } });
+function Panel({ path, coverageKey }: { path: string; coverageKey: number }) {
+  const { snapshot, error, loading, refresh } = useCoverageSnapshot(path, coverageKey, LOAD_FAILED);
+  // Drafts sit beside the snapshot by row id: a refresh, or a row that is gone for a while, never
+  // destroys one. Each remembers the version it started from and locks when the snapshot moves on.
+  const [drafts, setDrafts] = useState<Record<number, Draft | undefined>>({});
+  const [pending, setPending] = useState<Record<number, boolean | undefined>>({});
+  const [problems, setProblems] = useState<Record<number, string | undefined>>({});
+  // While a refresh is out or has failed, nothing is written.
+  const blocked = loading || error !== null;
 
-  const save = async () => {
-    if (lock || !draft.status) return;
-    setProblem(null);
-    setPending(true);
+  const change = (row: Coverage, patch: Partial<Pick<Draft, "status" | "note">>) => {
+    const have = drafts[row.id];
+    const base = have?.base ?? baseOf(row);
+    const next = { status: have?.status ?? base.status, note: have?.note ?? base.note, ...patch };
+    put(setProblems, row.id, undefined);
+    put(setDrafts, row.id, next.status === base.status && next.note === base.note ? undefined : { ...next, base });
+  };
+
+  const save = async (row: Coverage) => {
+    const have = drafts[row.id];
+    const base = have?.base ?? baseOf(row);
+    const status = have?.status ?? base.status;
+    if (!status || blocked || pending[row.id]) return;
+    put(setProblems, row.id, undefined);
+    put<boolean>(setPending, row.id, true);
     try {
-      const saved = await apiPatch<Coverage>(`/coverage/${base.id}`, {
-        ...draft,
-        version: base.version,
-        syllabus: base.current_syllabus_id,
-      });
-      setEdit(null);
-      onSaved(saved);
+      await apiPatch(`/coverage/${row.id}`, { status, note: have?.note ?? base.note, version: base.version, syllabus: base.current });
+      put(setDrafts, row.id, undefined);
+      refresh();
     } catch (e) {
-      if (e instanceof VersionConflictError) setTheirs({ row: e.current as Coverage, text: e.message });
-      else setProblem(message(e, "Could not save the status."));
+      // A 409 is only a signal: the refresh decides what is shown.
+      if (e instanceof VersionConflictError) refresh();
+      else put(setProblems, row.id, message(e, "Could not save the status."));
     } finally {
-      setPending(false);
+      put<boolean>(setPending, row.id, undefined);
     }
   };
 
-  const reload = () => {
-    if (!incoming) return;
-    setEdit(null);
-    setTheirs(null);
-    onSaved(incoming.row);
+  const reload = (row: Coverage) => {
+    put(setDrafts, row.id, undefined);
+    refresh();
   };
 
+  const rows = snapshot?.rows;
   return (
-    <>
-      {incoming && <ConflictNotice message={`${incoming.text} Your draft is kept but cannot be saved.`} onReload={reload} />}
-      {problem && <p role="alert">{problem}</p>}
-      <fieldset className="form-lock stack" disabled={lock}>
-        <div className="field-row">
-          <Field label="Status">
-            <select
-              value={draft.status}
-              onChange={(e) => change({ status: e.target.value as CoverageStatus })}
-            >
-              <option value="">Choose a status</option>
-              {SETTABLE.map((s) => (
-                <option key={s} value={s}>
-                  {COVERAGE_LABELS[s]}
-                </option>
-              ))}
-            </select>
-          </Field>
-          <Field label="Note">
-            <input value={draft.note} onChange={(e) => change({ note: e.target.value })} />
-          </Field>
-        </div>
-        <div>
-          <button type="button" disabled={!draft.status || !dirty} onClick={() => void save()}>
-            Save status
-          </button>
-          {reconfirm && (
-            <button type="button" disabled={!draft.status} onClick={() => void save()}>
-              Confirm against the current syllabus
-            </button>
-          )}
-        </div>
-      </fieldset>
-    </>
+    <section aria-labelledby="coverage-heading" className="panel">
+      <h2 id="coverage-heading">Courses</h2>
+      <p>
+        Only the 26 courses most similar to this skill are checked by the model; the others are shown as not checked.
+      </p>
+      <SnapshotNotices
+        noun="courses"
+        loaded={!!snapshot}
+        loading={loading}
+        error={error}
+        truncatedCount={snapshot?.truncated ? (rows?.length ?? 0) : null}
+        onRetry={refresh}
+      />
+      {rows && rows.length === 0 && <EmptyState title="No course has been matched to this skill yet." />}
+      <ul className="stack">
+        {rows?.map((row) => {
+          const have = drafts[row.id];
+          const base = have?.base ?? baseOf(row);
+          const status = have?.status ?? base.status;
+          const note = have?.note ?? base.note;
+          const moved = have !== undefined && (row.version !== base.version || row.current_syllabus_id !== base.current);
+          const writing = pending[row.id] === true;
+          const offConfirm = (row.check_again || row.out_of_date) && row.current_syllabus_id !== null;
+          return (
+            <li key={row.id}>
+              <h3>
+                {row.course.code} - {row.course.title}
+              </h3>
+              <CoverageDetails row={row} />
+              {moved && (
+                <ConflictNotice
+                  message="This course was updated while you were editing. Your draft is kept but cannot be saved."
+                  disabled={blocked || writing}
+                  onReload={() => reload(row)}
+                />
+              )}
+              {problems[row.id] && <p role="alert">{problems[row.id]}</p>}
+              <fieldset className="form-lock stack" disabled={writing || moved}>
+                <div className="field-row">
+                  <Field label="Status">
+                    <select value={status} onChange={(e) => change(row, { status: e.target.value as CoverageStatus })}>
+                      <option value="">Choose a status</option>
+                      {SETTABLE.map((s) => (
+                        <option key={s} value={s}>
+                          {COVERAGE_LABELS[s]}
+                        </option>
+                      ))}
+                    </select>
+                  </Field>
+                  <Field label="Note">
+                    <input value={note} onChange={(e) => change(row, { note: e.target.value })} />
+                  </Field>
+                </div>
+                <div>
+                  <button type="button" disabled={!status || !have || blocked} onClick={() => void save(row)}>
+                    Save status
+                  </button>
+                  {offConfirm && (
+                    <button type="button" disabled={!status || blocked} onClick={() => void save(row)}>
+                      Confirm against the current syllabus
+                    </button>
+                  )}
+                </div>
+              </fieldset>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }
-
-const LOAD_FAILED = "Could not load the courses.";
 
 /** `coverageKey` changes when a coverage job ended: the rows are read again, drafts are kept. */
 export function SkillCoverage({
@@ -114,30 +153,5 @@ export function SkillCoverage({
   coverageKey?: number;
 }) {
   const path = `/coverage?department=${departmentId}&skill=${skillId}`;
-  const { now, replaceRow } = useCoverageList(path, coverageKey, LOAD_FAILED);
-
-  return (
-    <section aria-labelledby="coverage-heading" className="panel">
-      <h2 id="coverage-heading">Courses</h2>
-      <p>
-        Only the 26 courses most similar to this skill are checked by the model; the others are shown as not checked.
-      </p>
-      {!now && <p className="loading">Loading courses…</p>}
-      {now?.error && <p className="notice" aria-live="polite">{now.error}</p>}
-      {now?.rows && now.rows.length === 0 && (
-        <EmptyState title="No course has been matched to this skill yet." />
-      )}
-      <ul className="stack">
-        {now?.rows?.map((r) => (
-          <li key={r.id}>
-            <h3>
-              {r.course.code} - {r.course.title}
-            </h3>
-            <CoverageDetails row={r} />
-            <RowForm row={r} onSaved={replaceRow} />
-          </li>
-        ))}
-      </ul>
-    </section>
-  );
+  return <Panel key={path} path={path} coverageKey={coverageKey} />;
 }

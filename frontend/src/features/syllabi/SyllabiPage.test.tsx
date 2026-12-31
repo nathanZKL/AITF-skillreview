@@ -522,6 +522,36 @@ describe("an open view", () => {
     expect(calls(mock, "GET", "/api/v2/syllabi/11")).toHaveLength(2);
   });
 
+  test("an old syllabus stays open while its replacement finishes indexing: the skills of its course are read again", async () => {
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+    const old = syllabus({ id: 7, filename: "old.pdf", is_current: true });
+    const replacement = syllabus({ id: 12, filename: "new.pdf", status: "parsing", job: 5, is_current: false, passage_count: 0, version: 2 });
+    let jobStatus = "running";
+    const s = { list: [replacement, old] };
+    const { mock } = scene(s.list, {
+      [`GET ${LIST}`]: () => json(page(s.list)),
+      "GET /api/v2/jobs/5": () =>
+        json({ id: 5, kind: "syllabi.index", status: jobStatus, progress: 40, message: "", department: 3, created_at: "x", finished_at: null }),
+      "GET /api/v2/syllabi/7": () => json(detail(old)),
+      "GET /api/v2/coverage?department=3&course=1": () =>
+        json({ count: 0, results: [], truncated: false }),
+    });
+    renderPage();
+    await screen.findByRole("progressbar", { name: /new.pdf/ });
+    await user.click(within(row("old.pdf")).getByRole("button", { name: /View/ }));
+    await screen.findByText("No skill has been matched to this course yet.");
+    expect(calls(mock, "GET", "/api/v2/coverage?department=3&course=1")).toHaveLength(1);
+
+    // The old file keeps its version; only the course's current syllabus moves to the new one.
+    jobStatus = "succeeded";
+    s.list = [{ ...replacement, status: "indexed", job: null, is_current: true, passage_count: 4 }, { ...old, is_current: false }];
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_MS + 100);
+    });
+    await waitFor(() => expect(calls(mock, "GET", "/api/v2/coverage?department=3&course=1")).toHaveLength(2));
+    expect(calls(mock, "GET", "/api/v2/syllabi/7")).toHaveLength(1);
+  });
+
   test("a refresh that fails says so and keeps what was shown", async () => {
     const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
     const parsing = syllabus({ id: 11, filename: "live.pdf", status: "parsing", job: 5, passage_count: 0, version: 2 });
@@ -531,6 +561,7 @@ describe("an open view", () => {
       [`GET ${LIST}`]: () => json(page(s.list)),
       "GET /api/v2/jobs/5": () =>
         json({ id: 5, kind: "syllabi.index", status: jobStatus, progress: 40, message: "", department: 3, created_at: "x", finished_at: null }),
+      "GET /api/v2/coverage?department=3&course=1": () => json({ count: 0, results: [], truncated: false }),
       "GET /api/v2/syllabi/11": () =>
         jobStatus === "running" ? json(detail(parsing, "Week 1")) : apiError(500, "server_error", "Try later."),
     });

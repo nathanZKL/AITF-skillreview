@@ -206,19 +206,26 @@ def _thresholds(settings):
     return recent, prior, minimum
 
 
+def _read_skills(department_id):
+    found = list(
+        Skill.objects.filter(
+            department_id=department_id, status__in=["active", "watch"]
+        ).order_by("key")
+    )
+    index = syllabus_index(department_id)
+    values = coverage.coverage_values(department_id, [s.id for s in found], index=index)
+    return found, index, values
+
+
 def _snapshot(execution, run_id, department_id):
+    # One read, so the values and the state agree; it runs before the transaction
+    # because it needs its own isolation level.
+    found, index, values = coverage.consistent(lambda: _read_skills(department_id))
     with transaction.atomic():
         execution.check_lock()
         row = RunSkills.objects.filter(run_id=run_id).first()
         if row:
             return row.skills
-        found = Skill.objects.filter(
-            department_id=department_id, status__in=["active", "watch"]
-        ).order_by("key")
-        index = syllabus_index(department_id)  # one read: values and state agree
-        values = coverage.coverage_values(
-            department_id, [s.id for s in found], index=index
-        )
         skills = [
             {
                 "id": s.id,

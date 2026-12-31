@@ -11,7 +11,7 @@ import logging
 from collections import defaultdict
 from datetime import timedelta
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.http import Http404
 from django.utils import timezone
 
@@ -65,11 +65,32 @@ def _matcher():
     return ai.stage_model("skills")["model"], ai.prompt_sha(PURPOSE)
 
 
+def consistent(read):
+    """Run `read` against one snapshot, so what it reads together agrees.
+
+    Without it a row stored after the syllabus index was read can name a syllabus or
+    course the index does not know. Inside an already open transaction (tests, or a
+    caller that wraps several reads) the isolation level cannot change: `read` just
+    runs there and the caller owns consistency.
+    """
+    if connection.in_atomic_block:
+        return read()
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        return read()
+
+
 def coverage_values(department_id, skill_ids=None, index=None):
     """Coverage for scoring per skill id: 1.0, 0.5, 0.0, or None while unknown.
 
-    `index` is a syllabus_index read the caller also uses for its own state.
+    The rows and the syllabus index come from one read. `index` is one the caller
+    took in the same `consistent` read, to use for its own state.
     """
+    return consistent(lambda: _values(department_id, skill_ids, index))
+
+
+def _values(department_id, skill_ids, index):
     skills = _skills(department_id)
     if skill_ids is not None:
         skills = skills.filter(id__in=list(skill_ids))
@@ -134,6 +155,10 @@ def row_dict(row, current, by_course):
 
 def counting_courses(skill_id):
     """The skill's rows that count for scoring and show some teaching evidence."""
+    return consistent(lambda: _counting_courses(skill_id))
+
+
+def _counting_courses(skill_id):
     skill = Skill.objects.get(pk=skill_id)
     current = syllabus_index(skill.department_id)["syllabi"]
     rows = Coverage.objects.filter(
@@ -186,12 +211,17 @@ def _adopt(row, syllabus_id):
     return True
 
 
+class NoCurrentSyllabus(Exception):
+    """The course has no current syllabus, so there is nothing to confirm against."""
+
+
 def set_by_person(row_id, version, syllabus, status, note, user):
     """A faculty answer for one pair; a later refresh leaves it alone.
 
-    `syllabus` is the course's current syllabus id the reviewer saw (or None). A
-    change since then is a conflict; confirming against a newer syllabus than the
-    row's drops the old evidence unless it is still in the new text.
+    `syllabus` is the course's current syllabus id the reviewer saw. A course with
+    none cannot be confirmed; a change since then is a conflict; confirming against
+    a newer syllabus than the row's drops the old evidence unless it is still in the
+    new text.
     """
     with transaction.atomic():
         row = (
@@ -205,10 +235,12 @@ def set_by_person(row_id, version, syllabus, status, note, user):
         current = syllabus_index(row.department_id)["syllabi"]
         by_course = course_map(row.department_id, [row.course_id])
         now = current.get(row.course_id)
+        if now is None:
+            raise NoCurrentSyllabus
         if row.version != version or syllabus != now:
             raise VersionConflict(row_dict(row, current, by_course))
         before = _state(row)
-        if now is not None and row.syllabus_id != now and not _adopt(row, now):
+        if row.syllabus_id != now and not _adopt(row, now):
             raise VersionConflict(row_dict(row, current, by_course))
         row.status, row.source, row.check_again = status, "faculty", False
         if note is not None:
@@ -287,10 +319,19 @@ def _walk(passages, answer_for):
     return _result(seen)
 
 
-def _write(execution, department_id, items):
-    """Write pair rows in one transaction from (skill, course, syllabus, values)."""
+def _write(execution, department_id, items, unmatch=False):
+    """Write pair rows in one transaction from (skill, course, syllabus, values).
+
+    Returns how many pairs were skipped. `unmatch` also clears the matched state in
+    that transaction, so it never claims rows that are about to wait.
+    """
+    skipped = 0
     with transaction.atomic():
         execution.check_lock()
+        if unmatch:
+            CoverageState.objects.update_or_create(
+                department_id=department_id, defaults={"matched_state": ""}
+            )
         rows = {
             (r.skill_id, r.course_id): r
             for r in Coverage.objects.select_for_update().filter(
@@ -300,7 +341,8 @@ def _write(execution, department_id, items):
         current = syllabus_index(department_id)["syllabi"]
         for skill_id, course_id, syllabus_id, values in items:
             if current.get(course_id) != syllabus_id:
-                continue  # ranked before a replacement; the next refresh redoes it
+                skipped += 1  # ranked before a replacement; the next refresh redoes it
+                continue
             row = rows.get((skill_id, course_id))
             new = {"syllabus_id": syllabus_id, **values}
             if row is None:
@@ -336,6 +378,7 @@ def _write(execution, department_id, items):
             record_change(
                 None, "coverage", str(row.pk), department_id, "match", old, changed
             )
+    return skipped
 
 
 def _ask(execution, skill, skill_hash, matcher, passage):
@@ -385,7 +428,7 @@ def _cached(skill_hash, matcher, ranked):
 def _refresh(execution, department_id, start):
     skills = list(_skills(department_id))
     if not skills or not indexed_courses(department_id):
-        return
+        return 0
     matcher = _matcher()
     execution.progress(5, "Embedding the skills")
     vectors = ai.embed([f"{QUERY_PREFIX}{s.name}: {s.description}" for s in skills])
@@ -412,7 +455,7 @@ def _refresh(execution, department_id, start):
                     _empty("not checked"),
                 )
             )
-    _write(execution, department_id, items)
+    skipped = _write(execution, department_id, items, unmatch=True)
     for done, (skill, skill_hash, pair) in enumerate(waiting):
         execution.check_cancelled()
         execution.progress(10 + 85 * done // len(waiting), f"Checking {skill.name}")
@@ -426,11 +469,22 @@ def _refresh(execution, department_id, start):
             return cache[passage["sha256"]]
 
         result = _walk(pair["passages"], answer_for)
-        _write(
+        skipped += _write(
             execution,
             department_id,
             [(skill.id, pair["course_id"], pair["syllabus_id"], result)],
         )
+    return skipped
+
+
+def _waiting(department_id):
+    """Whether a pair of a current course still waits for its answer."""
+    current = syllabus_index(department_id)["syllabi"]
+    return Coverage.objects.filter(
+        skill_id__in=_skills(department_id).values("id"),
+        course_id__in=list(current),
+        status="waiting",
+    ).exists()
 
 
 def _empty(status):
@@ -444,13 +498,16 @@ def execute(job_id, department_id):
         # The state the refresh starts from; a change during it queues another one.
         start = department_state(department_id)
         try:
-            _refresh(execution, department_id, start)
+            skipped = _refresh(execution, department_id, start)
             with transaction.atomic():
                 execution.check_lock()
+                # A skipped pair or a waiting row means the rows are not those of
+                # `start`, even if the state has come back to it: leave it unmatched.
+                clean = not skipped and not _waiting(department_id)
                 CoverageState.objects.update_or_create(
                     department_id=department_id,
                     defaults={
-                        "matched_state": start,
+                        "matched_state": start if clean else "",
                         "failed_state": "",
                         "failed_at": None,
                     },
@@ -462,7 +519,11 @@ def execute(job_id, department_id):
             execution.check_lock()
             CoverageState.objects.update_or_create(
                 department_id=department_id,
-                defaults={"failed_state": start, "failed_at": timezone.now()},
+                defaults={
+                    "matched_state": "",
+                    "failed_state": start,
+                    "failed_at": timezone.now(),
+                },
             )
             raise
 

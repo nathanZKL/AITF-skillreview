@@ -24,6 +24,15 @@ export function stubApi(handlers: Record<string, Handler>) {
 
 export const page = (results: unknown[]) => ({ count: results.length, next: null, previous: null, results });
 
+/** The coverage list: every row in one response, no pages. */
+export const list = (results: unknown[], truncated = false) => ({ count: results.length, results, truncated });
+
+export const deferred = () => {
+  let resolve: (r: Response) => void = () => {};
+  const promise = new Promise<Response>((r) => (resolve = r));
+  return { promise, resolve };
+};
+
 export const coverage = (overrides: Record<string, unknown> = {}) => ({
   id: 1,
   skill: { id: 88, key: "pytorch", name: "PyTorch" },

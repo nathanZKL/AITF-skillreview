@@ -1,25 +1,25 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { bodyOf, coverage, json, page, stubApi } from "./coverageTestKit";
+import { bodyOf, coverage, deferred, json, list, stubApi } from "./coverageTestKit";
 import { SkillCoverage } from "./SkillCoverage";
 
 afterEach(() => vi.unstubAllGlobals());
 
 const LIST = "/api/v2/coverage?department=3&skill=88";
-const renderPanel = (skillId = 88) => render(<SkillCoverage skillId={skillId} departmentId={3} />);
-const deferred = () => {
-  let resolve: (r: Response) => void = () => {};
-  const promise = new Promise<Response>((r) => (resolve = r));
-  return { promise, resolve };
-};
+const renderPanel = (key = 0) => render(<SkillCoverage skillId={88} departmentId={3} coverageKey={key} />);
+const reads = (mock: ReturnType<typeof stubApi>) => mock.mock.calls.filter(([u, i]) => String(u) === LIST && !i?.method).length;
+const noteBox = () => screen.getByLabelText("Note") as HTMLInputElement;
+const button = (name: string | RegExp) => screen.getByRole("button", { name }) as HTMLButtonElement;
+const conflict = (message = "Someone else changed it.", current: unknown = {}) =>
+  json({ error: { code: "version_conflict", message }, current }, 409);
 
-describe("SkillCoverage", () => {
+describe("SkillCoverage rows", () => {
   test("shows each course with status, quote, assessment, syllabus and source", async () => {
     stubApi({
       [`GET ${LIST}`]: () =>
         json(
-          page([
+          list([
             coverage({ assessment_quote: "Final project: train a model." }),
             coverage({
               id: 2,
@@ -41,350 +41,347 @@ describe("SkillCoverage", () => {
     expect(screen.getByText("AI")).toBeTruthy();
     expect(screen.getByText("Faculty")).toBeTruthy();
     expect(screen.getByText(/Covered in lab only\./)).toBeTruthy();
-    expect(screen.getAllByText("Potential gap").length).toBeGreaterThan(0);
     expect(document.body.textContent?.toLowerCase()).not.toContain("not taught");
   });
 
-  test("words waiting and not checked, and says only 26 courses are checked", async () => {
-    stubApi({
-      [`GET ${LIST}`]: () =>
-        json(
-          page([
-            coverage({ status: "waiting", quote: "" }),
-            coverage({ id: 2, course: { id: 6, code: "X 1", title: "Other" }, status: "not checked", quote: "" }),
-          ]),
-        ),
-    });
-    renderPanel();
-    expect(await screen.findByText("Waiting for the model")).toBeTruthy();
-    expect(screen.getByText("Not checked")).toBeTruthy();
-    expect(
-      screen.getByText(
-        "Only the 26 courses most similar to this skill are checked by the model; the others are shown as not checked.",
-      ),
-    ).toBeTruthy();
-  });
-
-  test("marks out of date and check again rows", async () => {
-    stubApi({ [`GET ${LIST}`]: () => json(page([coverage({ out_of_date: true, check_again: true })])) });
-    renderPanel();
-    expect(await screen.findByText(/Out of date/)).toBeTruthy();
-    expect(screen.getByText(/does not count for scoring/)).toBeTruthy();
-    expect(screen.getByText("Check again")).toBeTruthy();
-  });
-
-  test("reads every page", async () => {
-    stubApi({
-      [`GET ${LIST}`]: () => json({ count: 2, next: `http://x/api/v2/coverage?department=3&skill=88&page=2`, previous: null, results: [coverage()] }),
-      [`GET ${LIST}&page=2`]: () => json(page([coverage({ id: 2, course: { id: 6, code: "SECOND 1", title: "Two" } })])),
-    });
-    renderPanel();
-    expect(await screen.findByText(/SECOND 1/)).toBeTruthy();
-  });
-
-  test("an empty list says no course has been matched", async () => {
-    stubApi({ [`GET ${LIST}`]: () => json(page([])) });
-    renderPanel();
+  test("an empty list says so; a truncated one says only the first rows are shown", async () => {
+    stubApi({ [`GET ${LIST}`]: () => json(list([])) });
+    const view = renderPanel();
     expect(await screen.findByText("No course has been matched to this skill yet.")).toBeTruthy();
+    expect(screen.queryByText(/Only the first/)).toBeNull();
+    view.unmount();
+    stubApi({ [`GET ${LIST}`]: () => json(list([coverage()], true)) });
+    renderPanel();
+    expect(await screen.findByText("Only the first 1 courses are shown.")).toBeTruthy();
   });
 
-  test("a failed load shows an error, never the empty message", async () => {
-    stubApi({ [`GET ${LIST}`]: () => json({ error: { code: "x", message: "Coverage is down." } }, 500) });
+  test("a failed first read shows one error with Retry, which loads the rows", async () => {
+    let fail = true;
+    stubApi({
+      [`GET ${LIST}`]: () => (fail ? json({ error: { code: "x", message: "Coverage is down." } }, 500) : json(list([coverage()]))),
+    });
     renderPanel();
     expect(await screen.findByText("Coverage is down.")).toBeTruthy();
     expect(screen.queryByText("No course has been matched to this skill yet.")).toBeNull();
+    fail = false;
+    await userEvent.setup().click(button("Retry"));
+    expect(await screen.findByText(/CSCI 4350/)).toBeTruthy();
+    expect(screen.queryByText("Coverage is down.")).toBeNull();
   });
+});
 
-  test("setting the status sends the version and the note and shows the saved row", async () => {
-    const mock = stubApi({
-      [`GET ${LIST}`]: () => json(page([coverage({ status: "needs verification", quote: "" })])),
-      "PATCH /api/v2/coverage/1": () =>
-        json(coverage({ status: "covered", source: "faculty", note: "Checked the syllabus.", version: 2 })),
-    });
-    renderPanel();
-    const user = userEvent.setup();
-    await screen.findByText(/CSCI 4350/);
-    await user.selectOptions(screen.getByLabelText("Status"), "covered");
-    await user.type(screen.getByLabelText("Note"), "Checked the syllabus.");
-    await user.click(screen.getByRole("button", { name: "Save status" }));
-    expect(await screen.findByText(/Checked the syllabus\./, { selector: "p, span, li, div" })).toBeTruthy();
-    const patch = mock.mock.calls.find(([, init]) => init?.method === "PATCH");
-    expect(bodyOf(patch as [string, RequestInit])).toEqual({
-      status: "covered",
-      note: "Checked the syllabus.",
-      version: 1,
-      syllabus: 12,
-    });
-    expect(screen.getByText("Faculty")).toBeTruthy();
-  });
-
-  test("the form is locked while its write is pending", async () => {
-    let finish: (r: Response) => void = () => {};
+describe("one snapshot, one refresh at a time", () => {
+  test("the rows are replaced only when the whole refresh has arrived", async () => {
+    const second = deferred();
+    let n = 0;
     stubApi({
-      [`GET ${LIST}`]: () => json(page([coverage()])),
-      "PATCH /api/v2/coverage/1": () => new Promise<Response>((r) => (finish = r)),
+      [`GET ${LIST}`]: () => (++n === 1 ? json(list([coverage({ quote: "Old quote." })])) : second.promise),
     });
-    renderPanel();
-    const user = userEvent.setup();
-    await screen.findByText(/CSCI 4350/);
-    await user.selectOptions(screen.getByLabelText("Status"), "potential gap");
-    await user.click(screen.getByRole("button", { name: "Save status" }));
-    await waitFor(() => expect(screen.getByLabelText("Note").matches(":disabled")).toBe(true));
-    expect(screen.getByLabelText("Status").matches(":disabled")).toBe(true);
-    expect(screen.getByRole("button", { name: "Save status" }).matches(":disabled")).toBe(true);
-    finish(json(coverage({ status: "potential gap", version: 2 })));
-    await waitFor(() => expect(screen.getByLabelText("Note").matches(":disabled")).toBe(false));
+    const view = renderPanel();
+    await screen.findByText("Old quote.");
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={1} />);
+    await waitFor(() => expect(n).toBe(2));
+    expect(screen.getByText("Old quote.")).toBeTruthy();
+    second.resolve(json(list([coverage({ quote: "New quote.", version: 2 })])));
+    expect(await screen.findByText("New quote.")).toBeTruthy();
+    expect(screen.queryByText("Old quote.")).toBeNull();
   });
 
-  test("a 409 shows the notice, locks the form, and Reload shows the server's row", async () => {
-    const mock = stubApi({
-      [`GET ${LIST}`]: () => json(page([coverage()])),
-      "PATCH /api/v2/coverage/1": () =>
-        json(
-          {
-            error: { code: "version_conflict", message: "Someone else changed this row." },
-            current: coverage({ status: "potential gap", source: "faculty", note: "Theirs.", version: 4 }),
-          },
-          409,
-        ),
+  test("a newer refresh wins when an older one answers last", async () => {
+    const first = deferred();
+    const second = deferred();
+    const answers = [json(list([coverage({ quote: "Start." })])), first.promise, second.promise];
+    stubApi({ [`GET ${LIST}`]: () => answers.shift() as Promise<Response> | Response });
+    const view = renderPanel();
+    await screen.findByText("Start.");
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={1} />);
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={2} />);
+    await waitFor(() => expect(answers.length).toBe(0));
+    second.resolve(json(list([coverage({ quote: "Newest." })])));
+    await screen.findByText("Newest.");
+    first.resolve(json(list([coverage({ quote: "Stale." })])));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByText("Newest.")).toBeTruthy();
+    expect(screen.queryByText("Stale.")).toBeNull();
+  });
+
+  test("while a refresh is out, Save and Confirm are off, then on again", async () => {
+    const second = deferred();
+    let n = 0;
+    stubApi({
+      [`GET ${LIST}`]: () => (++n === 1 ? json(list([coverage({ check_again: true })])) : second.promise),
     });
-    renderPanel();
-    const user = userEvent.setup();
+    const view = renderPanel();
+    await userEvent.setup().type(await screen.findByLabelText("Note"), "x");
+    expect(button("Save status").matches(":disabled")).toBe(false);
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={1} />);
+    await waitFor(() => expect(n).toBe(2));
+    expect(button("Save status").matches(":disabled")).toBe(true);
+    expect(button(/Confirm against/).matches(":disabled")).toBe(true);
+    second.resolve(json(list([coverage({ check_again: true })])));
+    await waitFor(() => expect(button("Save status").matches(":disabled")).toBe(false));
+    expect(button(/Confirm against/).matches(":disabled")).toBe(false);
+  });
+
+  test("a failed refresh keeps the rows, shows one error with Retry and keeps writes off until Retry works", async () => {
+    let n = 0;
+    stubApi({
+      [`GET ${LIST}`]: () =>
+        ++n === 2 ? json({ error: { code: "x", message: "Coverage is down." } }, 500) : json(list([coverage({ quote: "Kept." })])),
+    });
+    const view = renderPanel();
+    await userEvent.setup().type(await screen.findByLabelText("Note"), "x");
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={1} />);
+    expect(await screen.findByText("Coverage is down.")).toBeTruthy();
+    expect(screen.getAllByText("Coverage is down.").length).toBe(1);
+    expect(screen.getByText("Kept.")).toBeTruthy();
+    expect(button("Save status").matches(":disabled")).toBe(true);
+    await userEvent.setup().click(button("Retry"));
+    await waitFor(() => expect(screen.queryByText("Coverage is down.")).toBeNull());
+    expect(button("Save status").matches(":disabled")).toBe(false);
+    expect(noteBox().value).toBe("x");
+  });
+
+  test("a new coverageKey reads the rows again", async () => {
+    const mock = stubApi({ [`GET ${LIST}`]: () => json(list([coverage()])) });
+    const view = renderPanel();
     await screen.findByText(/CSCI 4350/);
-    await user.selectOptions(screen.getByLabelText("Status"), "needs verification");
-    await user.click(screen.getByRole("button", { name: "Save status" }));
-    const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("Someone else changed this row.");
-    expect(screen.getByLabelText("Status").matches(":disabled")).toBe(true);
-    await user.click(within(alert).getByRole("button", { name: "Reload" }));
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={1} />);
+    await waitFor(() => expect(reads(mock)).toBe(2));
+  });
+});
+
+describe("drafts live beside the snapshot", () => {
+  test("a draft survives a refresh that did not change its row", async () => {
+    stubApi({ [`GET ${LIST}`]: () => json(list([coverage()])) });
+    const view = renderPanel();
+    await userEvent.setup().type(await screen.findByLabelText("Note"), "Mine");
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={1} />);
+    await waitFor(() => expect(button("Save status").matches(":disabled")).toBe(false));
+    expect(noteBox().value).toBe("Mine");
     expect(screen.queryByRole("alert")).toBeNull();
-    expect((screen.getByLabelText("Status") as HTMLSelectElement).value).toBe("potential gap");
-    expect((screen.getByLabelText("Note") as HTMLInputElement).value).toBe("Theirs.");
-    expect(screen.getByLabelText("Status").matches(":disabled")).toBe(false);
-    // The next save sends the server's version.
-    mock.mockClear();
-    await user.type(screen.getByLabelText("Note"), "!");
-    expect(mock).not.toHaveBeenCalled();
   });
 
-  test("a save reply that arrives after the skill changed is ignored", async () => {
-    let finish: (r: Response) => void = () => {};
-    stubApi({
-      [`GET ${LIST}`]: () => json(page([coverage()])),
-      "GET /api/v2/coverage?department=3&skill=99": () =>
-        json(page([coverage({ id: 9, skill: { id: 99, key: "k", name: "K" }, course: { id: 8, code: "OTHER 1", title: "O" } })])),
-      "PATCH /api/v2/coverage/1": () => new Promise<Response>((r) => (finish = r)),
-    });
+  test("a draft survives its row leaving the snapshot and comes back with the row", async () => {
+    let rows = [coverage()];
+    stubApi({ [`GET ${LIST}`]: () => json(list(rows)) });
     const view = renderPanel();
-    const user = userEvent.setup();
+    await userEvent.setup().type(await screen.findByLabelText("Note"), "Mine");
+    rows = [];
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={1} />);
+    await screen.findByText("No course has been matched to this skill yet.");
+    rows = [coverage()];
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={2} />);
     await screen.findByText(/CSCI 4350/);
-    await user.selectOptions(screen.getByLabelText("Status"), "potential gap");
-    await user.click(screen.getByRole("button", { name: "Save status" }));
-    view.rerender(<SkillCoverage skillId={99} departmentId={3} />);
-    await screen.findByText(/OTHER 1/);
-    finish(json(coverage({ status: "potential gap", note: "late", version: 2 })));
-    await new Promise((r) => setTimeout(r, 20));
-    expect(screen.queryByText(/CSCI 4350/)).toBeNull();
-    expect(screen.queryByText(/late/)).toBeNull();
+    expect(noteBox().value).toBe("Mine");
   });
 
-  test("a row marked Check again can be confirmed against the current syllabus without an edit", async () => {
+  test("a draft locks when its row's version moved, and Reload continues from the snapshot", async () => {
+    let row = coverage();
+    const mock = stubApi({ [`GET ${LIST}`]: () => json(list([row])) });
+    const view = renderPanel();
+    await userEvent.setup().type(await screen.findByLabelText("Note"), "Mine");
+    row = coverage({ version: 2, note: "Theirs" });
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={1} />);
+    const notice = await screen.findByRole("alert");
+    expect(notice.textContent).toContain("updated while you were editing");
+    expect(noteBox().value).toBe("Mine");
+    expect(noteBox().matches(":disabled")).toBe(true);
+    expect(button("Save status").matches(":disabled")).toBe(true);
+    const before = reads(mock);
+    await userEvent.setup().click(within(notice).getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(reads(mock)).toBe(before + 1));
+    await waitFor(() => expect(noteBox().value).toBe("Theirs"));
+    expect(noteBox().matches(":disabled")).toBe(false);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("a draft locks when the course's current syllabus changed", async () => {
+    let row = coverage();
+    stubApi({ [`GET ${LIST}`]: () => json(list([row])) });
+    const view = renderPanel();
+    await userEvent.setup().type(await screen.findByLabelText("Note"), "Mine");
+    row = coverage({ current_syllabus_id: 15, out_of_date: true });
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={1} />);
+    expect((await screen.findByRole("alert")).textContent).toContain("updated while you were editing");
+    expect(noteBox().matches(":disabled")).toBe(true);
+    expect(button("Save status").matches(":disabled")).toBe(true);
+  });
+
+  test("a row without a draft just follows the snapshot", async () => {
+    let row = coverage();
+    stubApi({ [`GET ${LIST}`]: () => json(list([row])) });
+    const view = renderPanel();
+    await screen.findByText(/CSCI 4350/);
+    row = coverage({ version: 2, note: "Theirs" });
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={1} />);
+    await waitFor(() => expect(noteBox().value).toBe("Theirs"));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});
+
+describe("writes", () => {
+  test("Save sends the version and syllabus the draft started from, then refreshes; the reply is not shown", async () => {
+    const second = deferred();
+    let n = 0;
     const mock = stubApi({
-      [`GET ${LIST}`]: () =>
-        json(page([coverage({ check_again: true, current_syllabus_id: 15, note: "Kept." })])),
-      "PATCH /api/v2/coverage/1": () => json(coverage({ source: "faculty", version: 2, note: "Kept." })),
+      [`GET ${LIST}`]: () => (++n === 1 ? json(list([coverage({ version: 3 })])) : second.promise),
+      "PATCH /api/v2/coverage/1": () => json(coverage({ version: 4, note: "Reply body", source: "faculty" })),
     });
     renderPanel();
-    await screen.findByText(/CSCI 4350/);
-    expect(screen.getByRole("button", { name: "Save status" }).matches(":disabled")).toBe(true);
-    await userEvent.setup().click(screen.getByRole("button", { name: "Confirm against the current syllabus" }));
-    await screen.findByText("Faculty");
-    const patch = mock.mock.calls.find(([, init]) => init?.method === "PATCH");
-    expect(bodyOf(patch as [string, RequestInit])).toEqual({
-      status: "covered",
-      note: "Kept.",
-      version: 1,
-      syllabus: 15,
-    });
+    await userEvent.setup().selectOptions(await screen.findByLabelText("Status"), "potential gap");
+    await userEvent.setup().type(noteBox(), "Lab");
+    await userEvent.setup().click(button("Save status"));
+    await waitFor(() => expect(n).toBe(2));
+    const patch = mock.mock.calls.find(([, i]) => i?.method === "PATCH") as [string, RequestInit];
+    expect(bodyOf(patch)).toEqual({ status: "potential gap", note: "Lab", version: 3, syllabus: 12 });
+    // The refresh is still out: the reply did not change what is shown.
+    expect(screen.queryByText("Faculty")).toBeNull();
+    expect(screen.queryByDisplayValue("Reply body")).toBeNull();
+    expect(button("Save status").matches(":disabled")).toBe(true);
+    second.resolve(json(list([coverage({ version: 4, note: "Lab", status: "potential gap", source: "faculty" })])));
+    expect(await screen.findByText("Faculty")).toBeTruthy();
+    await waitFor(() => expect(noteBox().value).toBe("Lab"));
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  test("an out of date row can be confirmed too, and an ordinary row has no confirm button", async () => {
+  test("a 409 refreshes, shows the notice and never uses its body", async () => {
+    let n = 0;
     stubApi({
-      [`GET ${LIST}`]: () =>
-        json(page([coverage({ out_of_date: true }), coverage({ id: 2, course: { id: 6, code: "B 1", title: "B" } })])),
+      [`GET ${LIST}`]: () => json(list([n++ === 0 ? coverage() : coverage({ version: 2, note: "From refresh" })])),
+      "PATCH /api/v2/coverage/1": () => conflict("Changed.", coverage({ version: 9, note: "From body" })),
     });
     renderPanel();
-    await screen.findByText(/CSCI 4350/);
-    expect(screen.getAllByRole("button", { name: "Confirm against the current syllabus" })).toHaveLength(1);
+    await userEvent.setup().type(await screen.findByLabelText("Note"), "Mine");
+    await userEvent.setup().selectOptions(screen.getByLabelText("Status"), "covered");
+    await userEvent.setup().click(button("Save status"));
+    expect((await screen.findByRole("alert")).textContent).toContain("updated while you were editing");
+    expect(n).toBe(2);
+    expect(noteBox().value).toBe("Mine");
+    expect(screen.queryByText(/From body/)).toBeNull();
+    expect(screen.queryByDisplayValue("From body")).toBeNull();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(noteBox().value).toBe("From refresh"));
   });
 
-  describe("re-reading when the coverage job ends", () => {
-    const rerender = (view: ReturnType<typeof renderPanel>, key: number) =>
-      view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={key} />);
-
-    test("an untouched row takes the new values", async () => {
-      let status = "waiting";
-      const mock = stubApi({
-        [`GET ${LIST}`]: () => json(page([coverage({ status, quote: "", version: status === "waiting" ? 1 : 2 })])),
-      });
-      const view = renderPanel();
-      await screen.findByText("Waiting for the model");
-      status = "covered";
-      rerender(view, 1);
-      expect(await screen.findByText("Covered", { selector: "span" })).toBeTruthy();
-      expect(screen.queryByText("Waiting for the model")).toBeNull();
-      expect(mock.mock.calls.filter(([u]) => String(u) === LIST)).toHaveLength(2);
-    });
-
-    test("a row with an unsaved draft keeps it and its original version when the server row is the same", async () => {
-      const mock = stubApi({
-        [`GET ${LIST}`]: () => json(page([coverage({ status: "needs verification", quote: "" })])),
-        "PATCH /api/v2/coverage/1": () => json(coverage({ version: 2 })),
-      });
-      const view = renderPanel();
-      const user = userEvent.setup();
-      await screen.findByText(/CSCI 4350/);
-      await user.type(screen.getByLabelText("Note"), "Draft note");
-      rerender(view, 1);
-      await waitFor(() => expect(mock.mock.calls.filter(([u]) => String(u) === LIST)).toHaveLength(2));
-      await new Promise((r) => setTimeout(r, 20));
-      expect((screen.getByLabelText("Note") as HTMLInputElement).value).toBe("Draft note");
-      expect(screen.queryByRole("alert")).toBeNull();
-      await user.selectOptions(screen.getByLabelText("Status"), "covered");
-      await user.click(screen.getByRole("button", { name: "Save status" }));
-      await waitFor(() => expect(mock.mock.calls.some(([, i]) => i?.method === "PATCH")).toBe(true));
-      const patch = mock.mock.calls.find(([, i]) => i?.method === "PATCH");
-      expect(bodyOf(patch as [string, RequestInit])).toMatchObject({ version: 1, note: "Draft note" });
-    });
-
-    test("a changed server row beside an unsaved draft shows the conflict notice, locks the form and keeps the draft", async () => {
-      let theirs = false;
-      stubApi({
-        [`GET ${LIST}`]: () =>
-          json(
-            page([
-              theirs
-                ? coverage({ status: "potential gap", note: "Theirs.", source: "faculty", version: 3 })
-                : coverage({ status: "needs verification", quote: "" }),
-            ]),
-          ),
-      });
-      const view = renderPanel();
-      const user = userEvent.setup();
-      await screen.findByText(/CSCI 4350/);
-      await user.type(screen.getByLabelText("Note"), "Mine");
-      theirs = true;
-      rerender(view, 1);
-      const alert = await screen.findByRole("alert");
-      expect(screen.getByLabelText("Note").matches(":disabled")).toBe(true);
-      expect(screen.getByRole("button", { name: "Save status" }).matches(":disabled")).toBe(true);
-      expect(screen.queryByRole("button", { name: "Confirm against the current syllabus" })).toBeNull();
-      expect((screen.getByLabelText("Note") as HTMLInputElement).value).toBe("Mine");
-      await user.click(within(alert).getByRole("button", { name: "Reload" }));
-      expect((screen.getByLabelText("Note") as HTMLInputElement).value).toBe("Theirs.");
-      expect(screen.getByLabelText("Note").matches(":disabled")).toBe(false);
-    });
-
-    test("a new syllabus beside an unsaved draft is a conflict too", async () => {
-      let syllabus = 12;
-      stubApi({ [`GET ${LIST}`]: () => json(page([coverage({ current_syllabus_id: syllabus })])) });
-      const view = renderPanel();
-      await screen.findByText(/CSCI 4350/);
-      await userEvent.setup().type(screen.getByLabelText("Note"), "Mine");
-      syllabus = 15;
-      rerender(view, 1);
-      expect((await screen.findByRole("alert")).textContent).toContain("Reload");
-    });
-
-    test("a failed re-read keeps the rows and the draft and shows the error", async () => {
-      let fail = false;
-      stubApi({
-        [`GET ${LIST}`]: () =>
-          fail ? json({ error: { code: "x", message: "Coverage is down." } }, 500) : json(page([coverage()])),
-      });
-      const view = renderPanel();
-      await screen.findByText(/CSCI 4350/);
-      await userEvent.setup().type(screen.getByLabelText("Note"), "Mine");
-      fail = true;
-      rerender(view, 1);
-      expect(await screen.findByText("Coverage is down.")).toBeTruthy();
-      expect(screen.getByText(/CSCI 4350/)).toBeTruthy();
-      expect((screen.getByLabelText("Note") as HTMLInputElement).value).toBe("Mine");
-      expect(screen.queryByText("No course has been matched to this skill yet.")).toBeNull();
-    });
-
-    test("a re-read reply older than a save that landed meanwhile does not undo the save", async () => {
-      const slow = deferred();
-      let reads = 0;
-      stubApi({
-        [`GET ${LIST}`]: () => (++reads === 1 ? json(page([coverage()])) : slow.promise),
-        "PATCH /api/v2/coverage/1": () => json(coverage({ status: "potential gap", version: 2, source: "faculty" })),
-      });
-      const view = renderPanel();
-      const user = userEvent.setup();
-      await screen.findByText(/CSCI 4350/);
-      rerender(view, 1);
-      await user.selectOptions(screen.getByLabelText("Status"), "potential gap");
-      await user.click(screen.getByRole("button", { name: "Save status" }));
-      await screen.findByText("Faculty");
-      slow.resolve(json(page([coverage({ version: 1 })])));
-      await new Promise((r) => setTimeout(r, 20));
-      expect(screen.getByText("Faculty")).toBeTruthy();
-      expect((screen.getByLabelText("Status") as HTMLSelectElement).value).toBe("potential gap");
-    });
-  });
-
-  test("a list reply for the skill that was closed is ignored", async () => {
-    const slow = deferred();
+  test("while a write is pending its form is off, and so is that row's Reload", async () => {
+    const patch = deferred();
+    let row = coverage();
     stubApi({
-      [`GET ${LIST}`]: () => slow.promise,
-      "GET /api/v2/coverage?department=3&skill=99": () =>
-        json(page([coverage({ id: 9, course: { id: 8, code: "OTHER 1", title: "O" } })])),
+      [`GET ${LIST}`]: () => json(list([row, coverage({ id: 2, course: { id: 6, code: "CSCI 2000", title: "Basics" } })])),
+      "PATCH /api/v2/coverage/1": () => patch.promise,
+    });
+    const view = renderPanel();
+    await userEvent.setup().type((await screen.findAllByLabelText("Note"))[0], "Mine");
+    await userEvent.setup().click(screen.getAllByRole("button", { name: "Save status" })[0]);
+    const [first, other] = screen.getAllByRole("group") as HTMLFieldSetElement[];
+    expect(first.matches(":disabled")).toBe(true);
+    expect(other.matches(":disabled")).toBe(false);
+    // The row moves while the write is out: the notice shows, but its Reload waits for the write.
+    row = coverage({ version: 2 });
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={1} />);
+    const notice = await screen.findByRole("alert");
+    expect((within(notice).getByRole("button", { name: "Reload" }) as HTMLButtonElement).matches(":disabled")).toBe(true);
+    patch.resolve(conflict());
+    await waitFor(() => expect((within(screen.getByRole("alert")).getByRole("button", { name: "Reload" }) as HTMLButtonElement).matches(":disabled")).toBe(false));
+  });
+
+  test("a 400 no_current_syllabus shows its message and keeps the draft", async () => {
+    stubApi({
+      [`GET ${LIST}`]: () => json(list([coverage({ check_again: true })])),
+      "PATCH /api/v2/coverage/1": () => json({ error: { code: "no_current_syllabus", message: "The course has no current syllabus." } }, 400),
+    });
+    renderPanel();
+    await userEvent.setup().type(await screen.findByLabelText("Note"), "Mine");
+    await userEvent.setup().click(button("Save status"));
+    expect((await screen.findByRole("alert")).textContent).toContain("The course has no current syllabus.");
+    expect(noteBox().value).toBe("Mine");
+  });
+
+  test("Confirm is offered only when the course has a current syllabus, and sends it", async () => {
+    stubApi({ [`GET ${LIST}`]: () => json(list([coverage({ check_again: true, current_syllabus_id: null })])) });
+    const view = renderPanel();
+    await screen.findByText(/CSCI 4350/);
+    expect(screen.queryByRole("button", { name: /Confirm against/ })).toBeNull();
+    view.unmount();
+    const mock = stubApi({
+      [`GET ${LIST}`]: () => json(list([coverage({ out_of_date: true, current_syllabus_id: 15, version: 3 })])),
+      "PATCH /api/v2/coverage/1": () => json(coverage()),
+    });
+    renderPanel();
+    await userEvent.setup().click(await screen.findByRole("button", { name: /Confirm against/ }));
+    const patch = mock.mock.calls.find(([, i]) => i?.method === "PATCH") as [string, RequestInit];
+    expect(bodyOf(patch)).toEqual({ status: "covered", note: "", version: 3, syllabus: 15 });
+  });
+});
+
+describe("replies that no longer belong", () => {
+  test("another skill opened: the old read is ignored", async () => {
+    const old = deferred();
+    stubApi({
+      [`GET ${LIST}`]: () => old.promise,
+      "GET /api/v2/coverage?department=3&skill=99": () => json(list([coverage({ id: 9, quote: "Other skill row." })])),
     });
     const view = renderPanel();
     view.rerender(<SkillCoverage skillId={99} departmentId={3} />);
-    await screen.findByText(/OTHER 1/);
-    slow.resolve(json(page([coverage()])));
+    await screen.findByText("Other skill row.");
+    old.resolve(json(list([coverage({ quote: "Old skill row." })])));
     await new Promise((r) => setTimeout(r, 20));
-    expect(screen.queryByText(/CSCI 4350/)).toBeNull();
+    expect(screen.queryByText("Old skill row.")).toBeNull();
   });
 
-  test("a save reply that arrives after the department changed is ignored", async () => {
-    const save = deferred();
+  test("another department opened: the old read is ignored", async () => {
+    const old = deferred();
     stubApi({
-      [`GET ${LIST}`]: () => json(page([coverage()])),
-      "GET /api/v2/coverage?department=4&skill=88": () =>
-        json(page([coverage({ id: 9, course: { id: 8, code: "OTHER 1", title: "O" } })])),
-      "PATCH /api/v2/coverage/1": () => save.promise,
+      [`GET ${LIST}`]: () => old.promise,
+      "GET /api/v2/coverage?department=4&skill=88": () => json(list([])),
     });
     const view = renderPanel();
-    const user = userEvent.setup();
-    await screen.findByText(/CSCI 4350/);
-    await user.selectOptions(screen.getByLabelText("Status"), "potential gap");
-    await user.click(screen.getByRole("button", { name: "Save status" }));
     view.rerender(<SkillCoverage skillId={88} departmentId={4} />);
-    await screen.findByText(/OTHER 1/);
-    save.resolve(json(coverage({ status: "potential gap", note: "late", version: 2 })));
+    await screen.findByText("No course has been matched to this skill yet.");
+    old.resolve(json(list([coverage({ quote: "Old department row." })])));
     await new Promise((r) => setTimeout(r, 20));
-    expect(screen.queryByText(/CSCI 4350/)).toBeNull();
-    expect(screen.queryByText(/late/)).toBeNull();
+    expect(screen.queryByText("Old department row.")).toBeNull();
   });
 
-  test("leaving the page while a save is pending raises no error when the reply arrives", async () => {
-    const save = deferred();
-    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+  test("another skill opened: a late write reply neither refreshes nor shows anything there", async () => {
+    const patch = deferred();
     stubApi({
-      [`GET ${LIST}`]: () => json(page([coverage()])),
-      "PATCH /api/v2/coverage/1": () => save.promise,
+      [`GET ${LIST}`]: () => json(list([coverage()])),
+      "GET /api/v2/coverage?department=3&skill=99": () => json(list([])),
+      "PATCH /api/v2/coverage/1": () => patch.promise,
     });
     const view = renderPanel();
-    const user = userEvent.setup();
-    await screen.findByText(/CSCI 4350/);
-    await user.selectOptions(screen.getByLabelText("Status"), "potential gap");
-    await user.click(screen.getByRole("button", { name: "Save status" }));
-    view.unmount();
-    save.resolve(json(coverage({ version: 2 })));
+    await userEvent.setup().type(await screen.findByLabelText("Note"), "Mine");
+    await userEvent.setup().click(button("Save status"));
+    view.rerender(<SkillCoverage skillId={99} departmentId={3} />);
+    await screen.findByText("No course has been matched to this skill yet.");
+    // Any refresh of the old path would hit an unrouted URL and throw.
+    patch.resolve(conflict());
     await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByText(/CSCI 4350/)).toBeNull();
+  });
+
+  test("the page is left: late read and write replies raise no error and start nothing", async () => {
+    const read = deferred();
+    const patch = deferred();
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+    let n = 0;
+    const mock = stubApi({
+      [`GET ${LIST}`]: () => (++n === 1 ? json(list([coverage()])) : read.promise),
+      "PATCH /api/v2/coverage/1": () => patch.promise,
+    });
+    const view = renderPanel();
+    await userEvent.setup().type(await screen.findByLabelText("Note"), "Mine");
+    await userEvent.setup().click(button("Save status"));
+    view.rerender(<SkillCoverage skillId={88} departmentId={3} coverageKey={1} />);
+    await waitFor(() => expect(n).toBe(2));
+    view.unmount();
+    read.resolve(json(list([coverage({ version: 2 })])));
+    patch.resolve(json(coverage({ version: 2 })));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(reads(mock)).toBe(2);
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
   });

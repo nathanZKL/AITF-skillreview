@@ -9,7 +9,9 @@ const fresh = (department: number | undefined) => ({
   department,
   jobId: null as number | null,
   starting: false,
-  cancelling: false,
+  // Cancel state belongs to the job it was sent for: another job never inherits it.
+  cancelling: null as number | null,
+  cancelProblem: null as { job: number; text: string } | null,
   problem: null as string | null,
 });
 type State = ReturnType<typeof fresh>;
@@ -44,7 +46,7 @@ export function useCoverageRefresh(departmentId: number | undefined, onFinished?
 
   const start = async () => {
     if (departmentId === undefined) return;
-    patch({ problem: null, starting: true });
+    patch({ problem: null, cancelProblem: null, starting: true });
     try {
       const started = await apiPost<{ job: number | Job }>("/coverage/refresh", { department: departmentId });
       patch({ jobId: typeof started.job === "object" ? started.job.id : started.job });
@@ -58,20 +60,31 @@ export function useCoverageRefresh(departmentId: number | undefined, onFinished?
   };
 
   const cancelJob = () => {
-    if (state.cancelling) return;
-    patch({ cancelling: true });
+    const id = state.jobId;
+    if (id === null || state.cancelling === id) return;
+    patch({ cancelling: id, cancelProblem: null });
+    const done = (text: string | null) =>
+      setState((cur) =>
+        cur.token === token
+          ? {
+              ...cur,
+              cancelling: cur.cancelling === id ? null : cur.cancelling,
+              cancelProblem: text === null ? cur.cancelProblem : { job: id, text },
+            }
+          : cur,
+      );
     cancel().then(
-      () => patch({ cancelling: false }),
-      (e: unknown) => patch({ cancelling: false, problem: message(e, "Could not cancel the refresh.") }),
+      () => done(null),
+      (e: unknown) => done(message(e, "Could not cancel the refresh.")),
     );
   };
 
   return {
     job,
     jobError,
-    problem: state.problem,
+    problem: state.problem ?? (state.cancelProblem?.job === state.jobId ? state.cancelProblem.text : null),
     starting: state.starting,
-    cancelling: state.cancelling,
+    cancelling: state.jobId !== null && state.cancelling === state.jobId,
     busy: state.starting || (!!job && isActive(job)),
     finished,
     start,

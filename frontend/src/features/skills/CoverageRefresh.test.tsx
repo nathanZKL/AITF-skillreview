@@ -60,7 +60,7 @@ describe("CoverageRefresh", () => {
     render(<Harness onFinished={onFinished} />);
     await click();
     await screen.findByText(/Job: succeeded/);
-    expect(onFinished).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onFinished).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(screen.getByLabelText("finished").textContent).toBe("1"));
   });
 
@@ -94,7 +94,7 @@ describe("CoverageRefresh", () => {
     await screen.findByText(/Job: succeeded/);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("button", { name: "Refresh coverage" }).matches(":disabled")).toBe(false);
-    expect(onFinished).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(onFinished).toHaveBeenCalledTimes(1));
   });
 
   describe("while the start is pending or the job is running", () => {
@@ -161,6 +161,52 @@ describe("CoverageRefresh", () => {
       expect(mock.mock.calls.some(([u]) => String(u) === "/api/v2/jobs/51")).toBe(false);
       expect(spy).not.toHaveBeenCalled();
       spy.mockRestore();
+    });
+
+    test("A is cancelled and ends before the cancel reply, B is started: B can be cancelled and A's late error is not shown", async () => {
+      let failA: (r: Response) => void = () => {};
+      let a = job({ id: 51 });
+      let startedJob = 51;
+      const cancelled: string[] = [];
+      stubApi({
+        "POST /api/v2/coverage/refresh": () => json({ job: startedJob }, 202),
+        "GET /api/v2/jobs/51": () => json(a),
+        "GET /api/v2/jobs/52": () => json(job({ id: 52 })),
+        "POST /api/v2/jobs/51/cancel": () => new Promise<Response>((r) => (failA = r)),
+        "POST /api/v2/jobs/52/cancel": () => {
+          cancelled.push("52");
+          return json({}, 202);
+        },
+      });
+      render(<Harness />);
+      await click();
+      await userEvent.setup({ advanceTimers: vi.advanceTimersByTime }).click(await screen.findByRole("button", { name: "Cancel" }));
+      a = { ...done(), id: 51 };
+      await advance(POLL_MS);
+      await screen.findByText(/Job: succeeded/);
+      startedJob = 52;
+      await click();
+      await screen.findByText(/Job: running/);
+      expect((screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement).matches(":disabled")).toBe(false);
+      failA(json({ error: { code: "x", message: "Cannot cancel A." } }, 400));
+      await settle();
+      expect(screen.queryByText("Cannot cancel A.")).toBeNull();
+      expect((screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement).matches(":disabled")).toBe(false);
+      await userEvent.setup({ advanceTimers: vi.advanceTimersByTime }).click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(cancelled).toEqual(["52"]));
+    });
+
+    test("a cancel of the job that is shown fails: its error shows, and Cancel is back", async () => {
+      stubApi({
+        "POST /api/v2/coverage/refresh": () => json({ job: 51 }, 202),
+        "GET /api/v2/jobs/51": () => json(job()),
+        "POST /api/v2/jobs/51/cancel": () => json({ error: { code: "x", message: "Cannot cancel." } }, 400),
+      });
+      render(<Harness />);
+      await click();
+      await userEvent.setup({ advanceTimers: vi.advanceTimersByTime }).click(await screen.findByRole("button", { name: "Cancel" }));
+      expect((await screen.findByRole("alert")).textContent).toContain("Cannot cancel.");
+      expect((screen.getByRole("button", { name: "Cancel" }) as HTMLButtonElement).matches(":disabled")).toBe(false);
     });
 
     test("another department opened during a pending cancel: the late cancel failure shows nowhere", async () => {

@@ -255,7 +255,7 @@ function EditDialog({
 }
 
 /** Shows the row as the list has it now, and loads it again when its version changes. */
-function ViewDialog({ syllabus, onClose }: { syllabus: Syllabus; onClose: () => void }) {
+function ViewDialog({ syllabus, currentId, onClose }: { syllabus: Syllabus; currentId: number | null; onClose: () => void }) {
   const [detail, setDetail] = useState<SyllabusDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -297,7 +297,7 @@ function ViewDialog({ syllabus, onClose }: { syllabus: Syllabus; onClose: () => 
             {detail.text}
           </pre>
           {!detail.text && <p>No text was extracted from this file.</p>}
-          {detail.course && <CourseSkills courseId={detail.course.id} departmentId={detail.department} />}
+          {detail.course && <CourseSkills courseId={detail.course.id} departmentId={detail.department} refreshKey={`${syllabus.id}:${syllabus.version}:${currentId}`} />}
         </>
       )}
     </Dialog>
@@ -474,7 +474,7 @@ function DepartmentSyllabi({ departmentId }: { departmentId: number }) {
           onReload={reload}
         />
       )}
-      {viewed && <ViewDialog key={viewed.id} syllabus={viewed} onClose={() => setViewing(null)} />}
+      {viewed && <ViewDialog key={viewed.id} syllabus={viewed} currentId={results.find((r) => r.is_current && r.course?.id === viewed.course?.id)?.id ?? null} onClose={() => setViewing(null)} />}
     </>
   );
 }

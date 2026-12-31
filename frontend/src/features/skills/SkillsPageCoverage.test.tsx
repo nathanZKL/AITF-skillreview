@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { AuthProvider } from "../../app/auth";
-import { coverage, json, page, run, stubApi } from "./coverageTestKit";
+import { coverage, json, list, page, run, stubApi } from "./coverageTestKit";
 import { POLL_MS, SkillsPage } from "./SkillsPage";
 
 const CS = { id: 3, code: "CS", name: "Computer Science" };
@@ -53,7 +53,7 @@ describe("the page keeps the coverage refresh while a skill is open", () => {
       ...base,
       [`GET ${COVERAGE}`]: () => {
         reads += 1;
-        return json(page([state === "running" ? coverage({ status: "waiting", quote: "" }) : coverage({ version: 2 })]));
+        return json(list([state === "running" ? coverage({ status: "waiting", quote: "" }) : coverage({ version: 2 })]));
       },
       "POST /api/v2/coverage/refresh": () => json({ job: 51 }, 202),
       "GET /api/v2/jobs/51": () => json(job(state)),
@@ -77,7 +77,7 @@ describe("the page keeps the coverage refresh while a skill is open", () => {
     let state = "running";
     stubApi({
       ...base,
-      [`GET ${COVERAGE}`]: () => json(page([coverage({ status: "needs verification", quote: "" })])),
+      [`GET ${COVERAGE}`]: () => json(list([coverage({ status: "needs verification", quote: "" })])),
       "POST /api/v2/coverage/refresh": () => json({ job: 51 }, 202),
       "GET /api/v2/jobs/51": () => json(job(state)),
     });
@@ -96,7 +96,7 @@ describe("the page keeps the coverage refresh while a skill is open", () => {
     let polls = 0;
     stubApi({
       ...base,
-      [`GET ${COVERAGE}`]: () => json(page([coverage()])),
+      [`GET ${COVERAGE}`]: () => json(list([coverage()])),
       "POST /api/v2/coverage/refresh": () => json({ job: 51 }, 202),
       "GET /api/v2/jobs/51": () => {
         polls += 1;

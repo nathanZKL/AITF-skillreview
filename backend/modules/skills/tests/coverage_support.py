@@ -2,9 +2,11 @@
 
 import hashlib
 from itertools import count
+from threading import Thread
 
 import pytest
 from celery import current_app
+from django.db import connections
 from rest_framework.test import APIClient
 
 _ids = count(1)
@@ -15,6 +17,35 @@ def model(name):
     from django.apps import apps
 
     return apps.get_model("syllabi", name)
+
+
+def elsewhere(function):
+    """Run `function` on its own connection and commit, as another request would."""
+
+    def work():
+        try:
+            function()
+        finally:
+            connections.close_all()
+
+    thread = Thread(target=work)
+    thread.start()
+    thread.join()
+
+
+def after_first_call(monkeypatch, module, name, change):
+    """Run `change` elsewhere once, right after `module.name` first returns."""
+    real = getattr(module, name)
+    done = []
+
+    def wrapped(*args, **kwargs):
+        result = real(*args, **kwargs)
+        if not done:
+            done.append(True)
+            elsewhere(change)
+        return result
+
+    monkeypatch.setattr(module, name, wrapped)
 
 
 def axis(i):

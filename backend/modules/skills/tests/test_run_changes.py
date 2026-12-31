@@ -162,3 +162,35 @@ def test_latest_basis_names_the_latest_succeeded_run(runs, served):
         "syllabus_state": syllabi.syllabus_state(runs.cs.pk),
     }
     assert skills.latest_basis(runs.me.pk) == nothing
+
+
+def test_the_snapshot_takes_coverage_and_state_from_one_read(runs, served, monkeypatch):
+    from modules.skills.models import Coverage, Skill
+    from modules.skills.tests import coverage_support as support
+
+    course, old = support.add_course(runs.cs, "CSCI 1000", ["A."], [0])
+    python = Skill.objects.get(department=runs.cs, key="python")
+    row = Coverage.objects.create(
+        department=runs.cs,
+        skill=python,
+        course=course,
+        syllabus_id=old.pk,
+        status="covered",
+    )
+    before = syllabi.syllabus_state(runs.cs.pk)
+
+    def confirm_on_a_new_syllabus():
+        new = support.add_syllabus(runs.cs, course, ["New A."], [0])
+        Coverage.objects.filter(pk=row.pk).update(
+            syllabus_id=new.pk, source="faculty", status="covered"
+        )
+
+    support.after_first_call(
+        monkeypatch, pipeline, "syllabus_index", confirm_on_a_new_syllabus
+    )
+    started = runs.start()
+    runs.execute(started)
+
+    snapshot = RunSkills.objects.get(run_id=started.run)
+    coverage = {s["key"]: s["coverage"] for s in snapshot.skills}["python"]
+    assert (coverage, snapshot.syllabus_state) == (1.0, before)

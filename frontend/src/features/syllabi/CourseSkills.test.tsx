@@ -1,6 +1,7 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { coverage, json, page, stubApi } from "../skills/coverageTestKit";
+import { coverage, deferred, json, list, stubApi } from "../skills/coverageTestKit";
 import { CourseSkills } from "./CourseSkills";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -12,7 +13,7 @@ describe("CourseSkills", () => {
     stubApi({
       [`GET ${LIST}`]: () =>
         json(
-          page([
+          list([
             coverage({ assessment_quote: "Midterm covers autograd." }),
             coverage({
               id: 2,
@@ -42,7 +43,7 @@ describe("CourseSkills", () => {
     expect(await screen.findByText("Coverage is down.")).toBeTruthy();
     expect(screen.queryByText("No skill has been matched to this course yet.")).toBeNull();
     view.unmount();
-    stubApi({ [`GET ${LIST}`]: () => json(page([])) });
+    stubApi({ [`GET ${LIST}`]: () => json(list([])) });
     render(<CourseSkills courseId={5} departmentId={3} />);
     expect(await screen.findByText("No skill has been matched to this course yet.")).toBeTruthy();
   });
@@ -52,12 +53,12 @@ describe("CourseSkills", () => {
     stubApi({
       [`GET ${LIST}`]: () => new Promise<Response>((r) => (release = r)),
       "GET /api/v2/coverage?department=3&course=6": () =>
-        json(page([coverage({ id: 9, skill: { id: 91, key: "k", name: "Other skill" } })])),
+        json(list([coverage({ id: 9, skill: { id: 91, key: "k", name: "Other skill" } })])),
     });
     const view = render(<CourseSkills courseId={5} departmentId={3} />);
     view.rerender(<CourseSkills courseId={6} departmentId={3} />);
     await screen.findByText("Other skill");
-    release(json(page([coverage()])));
+    release(json(list([coverage()])));
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByText("PyTorch")).toBeNull();
   });
@@ -66,12 +67,12 @@ describe("CourseSkills", () => {
     let release: (r: Response) => void = () => {};
     stubApi({
       [`GET ${LIST}`]: () => new Promise<Response>((r) => (release = r)),
-      "GET /api/v2/coverage?department=4&course=5": () => json(page([])),
+      "GET /api/v2/coverage?department=4&course=5": () => json(list([])),
     });
     const view = render(<CourseSkills courseId={5} departmentId={3} />);
     view.rerender(<CourseSkills courseId={5} departmentId={4} />);
     await screen.findByText("No skill has been matched to this course yet.");
-    release(json(page([coverage()])));
+    release(json(list([coverage()])));
     await new Promise((r) => setTimeout(r, 20));
     expect(screen.queryByText("PyTorch")).toBeNull();
   });
@@ -81,30 +82,63 @@ describe("CourseSkills", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     stubApi({ [`GET ${LIST}`]: () => new Promise<Response>((r) => (release = r)) });
     render(<CourseSkills courseId={5} departmentId={3} />).unmount();
-    release(json(page([coverage()])));
+    release(json(list([coverage()])));
     await new Promise((r) => setTimeout(r, 20));
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
   });
 
-  test("a new refreshKey reads the skills again, and a failed read keeps what is shown", async () => {
-    let status = "waiting";
-    let fail = false;
+  test("a truncated list says only the first rows are shown", async () => {
+    stubApi({ [`GET ${LIST}`]: () => json(list([coverage()], true)) });
+    render(<CourseSkills courseId={5} departmentId={3} />);
+    expect(await screen.findByText("Only the first 1 skills are shown.")).toBeTruthy();
+  });
+
+  test("a new refreshKey reads the skills again; the old rows stay until the whole read arrives", async () => {
+    const second = deferred();
+    let n = 0;
     stubApi({
-      [`GET ${LIST}`]: () =>
-        fail
-          ? json({ error: { code: "x", message: "Coverage is down." } }, 500)
-          : json(page([coverage({ status, quote: "" })])),
+      [`GET ${LIST}`]: () => (++n === 1 ? json(list([coverage({ status: "waiting", quote: "" })])) : second.promise),
     });
     const view = render(<CourseSkills courseId={5} departmentId={3} />);
     expect(await screen.findByText("Waiting for the model")).toBeTruthy();
-    status = "covered";
-    view.rerender(<CourseSkills courseId={5} departmentId={3} refreshKey={1} />);
+    view.rerender(<CourseSkills courseId={5} departmentId={3} refreshKey="7:2:9" />);
+    await waitFor(() => expect(n).toBe(2));
+    expect(screen.getByText("Waiting for the model")).toBeTruthy();
+    second.resolve(json(list([coverage()])));
     expect(await screen.findByText("Covered", { selector: "span" })).toBeTruthy();
+    expect(screen.queryByText("Waiting for the model")).toBeNull();
+  });
+
+  test("a failed refresh keeps the rows, shows one error with Retry, and Retry reads again", async () => {
+    let fail = false;
+    stubApi({
+      [`GET ${LIST}`]: () =>
+        fail ? json({ error: { code: "x", message: "Coverage is down." } }, 500) : json(list([coverage()])),
+    });
+    const view = render(<CourseSkills courseId={5} departmentId={3} />);
+    await screen.findByText("PyTorch");
     fail = true;
-    view.rerender(<CourseSkills courseId={5} departmentId={3} refreshKey={2} />);
+    view.rerender(<CourseSkills courseId={5} departmentId={3} refreshKey="2" />);
     expect(await screen.findByText("Coverage is down.")).toBeTruthy();
     expect(screen.getByText("PyTorch")).toBeTruthy();
     expect(screen.queryByText("No skill has been matched to this course yet.")).toBeNull();
+    fail = false;
+    await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByText("Coverage is down.")).toBeNull());
+    expect(screen.getByText("PyTorch")).toBeTruthy();
+  });
+
+  test("a failed first read shows Retry, not an empty list", async () => {
+    let fail = true;
+    stubApi({
+      [`GET ${LIST}`]: () =>
+        fail ? json({ error: { code: "x", message: "Coverage is down." } }, 500) : json(list([coverage()])),
+    });
+    render(<CourseSkills courseId={5} departmentId={3} />);
+    await screen.findByText("Coverage is down.");
+    fail = false;
+    await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("PyTorch")).toBeTruthy();
   });
 });

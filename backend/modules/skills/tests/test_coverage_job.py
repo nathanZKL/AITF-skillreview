@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from modules.ai.services import AIError
@@ -354,3 +356,190 @@ def test_a_pair_ranked_against_a_replaced_syllabus_is_not_written(
         row.version,
         new.pk,
     )
+
+
+def _queued(desk):
+    """How many refreshes the beat queues now."""
+    jobs = job_model().objects.filter(kind="skills.coverage", department=desk.cs)
+    before = jobs.count()
+    coverage.check_departments()
+    return jobs.count() - before
+
+
+def _after_backoff(desk):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    CoverageState.objects.filter(department=desk.cs).update(
+        failed_at=timezone.now() - timedelta(minutes=20)
+    )
+
+
+def _stopped_halfway(desk, python_skill, stop):
+    """A matched department; a skill edit starts a refresh that `stop` ends on its
+    second answer, after the edit was undone: the state equals the matched one
+    while rows wait."""
+    three_courses(desk.cs)
+    desk.run()
+    old = python_skill.description
+    python_skill.description = "Writing programs in Python."
+    python_skill.save()
+    job = desk.refresh().json()["job"]
+    asked = len(desk.complete.calls)
+
+    def before(n):
+        if n == asked + 2:
+            type(python_skill).objects.filter(pk=python_skill.pk).update(
+                description=old
+            )
+            stop(job)
+
+    desk.complete.before = before
+    return job
+
+
+@pytest.fixture
+def halfway(desk, python_skill, complete, embed):
+    desk.complete = complete
+    return lambda stop: _stopped_halfway(desk, python_skill, stop)
+
+
+def _waits(desk, python_skill):
+    assert "waiting" in desk.statuses(python_skill).values()
+    state = CoverageState.objects.get(department=desk.cs)
+    assert state.matched_state == ""
+    return state
+
+
+def test_a_cancel_after_the_state_came_back_does_not_count_as_matched(
+    desk, python_skill, halfway
+):
+    job = halfway(desk.cancel)
+    coverage.execute(job, desk.cs.pk)
+
+    state = _waits(desk, python_skill)
+    assert state.failed_at is not None
+    assert _queued(desk) == 1
+
+
+def test_a_failure_after_the_state_came_back_does_not_count_as_matched(
+    desk, python_skill, halfway
+):
+    def down(job):
+        raise AIError("down")
+
+    job = halfway(down)
+    with pytest.raises(AIError):
+        coverage.execute(job, desk.cs.pk)
+
+    _waits(desk, python_skill)
+    assert _queued(desk) == 1
+
+
+def test_a_lost_lock_after_the_state_came_back_does_not_count_as_matched(
+    desk, python_skill, halfway
+):
+    from modules.jobs.services import JobLockLost
+
+    def lost(job):
+        raise JobLockLost("gone")
+
+    job = halfway(lost)
+    with pytest.raises(JobLockLost):
+        coverage.execute(job, desk.cs.pk)
+
+    state = _waits(desk, python_skill)
+    assert state.failed_at is None
+    assert _queued(desk) == 1
+
+
+def test_a_pair_skipped_for_a_replaced_syllabus_does_not_count_as_matched(
+    desk, python_skill, complete, embed
+):
+    first = three_courses(desk.cs)[0]
+    syllabus_model = support.model("Syllabus")
+    original = syllabus_model.objects.get(course=first, is_current=True)
+    replacement = []
+
+    def term_edit(n):
+        if n == 1:  # the first pair's syllabus is replaced while it is answered
+            replacement.append(add_syllabus(desk.cs, first, ["New text."], [0]))
+        if n == 2:  # and put back before the next pair finishes
+            syllabus_model.objects.filter(pk=replacement[0].pk).update(is_current=False)
+            syllabus_model.objects.filter(pk=original.pk).update(is_current=True)
+
+    complete.before = term_edit
+    desk.run()
+
+    state = CoverageState.objects.get(department=desk.cs)
+    assert desk.statuses(python_skill)["CSCI 1000"] == "waiting"
+    assert state.matched_state == ""
+    assert _queued(desk) == 1
+
+
+def test_a_redelivered_running_job_changes_nothing_and_leaves_the_state_unmatched(
+    desk, python_skill, complete, embed
+):
+    three_courses(desk.cs)
+    job = desk.refresh().json()["job"]
+    seen = []
+
+    def redelivered(n):
+        if n == 2:
+            before = len(complete.calls)
+            # Another worker has its own connection, so the session lock refuses it.
+            other = threading.Thread(target=_deliver, args=(job, desk.cs.pk))
+            other.start()
+            other.join()
+            seen.append((len(complete.calls) - before, _matched(desk)))
+
+    complete.before = redelivered
+    coverage.execute(job, desk.cs.pk)
+
+    assert seen == [(0, "")]
+    assert _matched(desk) == coverage.department_state(desk.cs.pk)
+
+
+def _deliver(job, department_id):
+    from django.db import connection
+
+    try:
+        coverage.execute(job, department_id)
+    finally:
+        connection.close()
+
+
+def _matched(desk):
+    return CoverageState.objects.get(department=desk.cs).matched_state
+
+
+def test_a_redelivered_finished_job_changes_nothing(
+    desk, python_skill, complete, embed
+):
+    three_courses(desk.cs)
+    job = desk.run()
+    state = _matched(desk)
+    calls = len(complete.calls)
+    version = Coverage.objects.latest("updated_at").updated_at
+
+    coverage.execute(job, desk.cs.pk)
+
+    assert (_matched(desk), len(complete.calls)) == (state, calls)
+    assert Coverage.objects.latest("updated_at").updated_at == version
+    assert _queued(desk) == 0
+
+
+def test_a_refresh_that_completes_after_a_stop_is_matched_again(
+    desk, python_skill, halfway
+):
+    job = halfway(desk.cancel)
+    coverage.execute(job, desk.cs.pk)
+    _after_backoff(desk)
+    desk.complete.before = None
+
+    desk.run()
+
+    assert "waiting" not in desk.statuses(python_skill).values()
+    assert _matched(desk) == coverage.department_state(desk.cs.pk)
+    assert _queued(desk) == 0

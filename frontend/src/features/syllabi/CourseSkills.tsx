@@ -1,27 +1,25 @@
 import { EmptyState } from "../../components/EmptyState";
 import { CoverageDetails } from "../skills/CoverageDetails";
-import { useCoverageList } from "../skills/useCoverageList";
+import { SnapshotNotices } from "../skills/SnapshotNotices";
+import { useCoverageSnapshot } from "../skills/useCoverageSnapshot";
 
-/** The skills one course is matched to, read-only. A new `refreshKey` reads them again. */
-export function CourseSkills({
-  courseId,
-  departmentId,
-  refreshKey = 0,
-}: {
-  courseId: number;
-  departmentId: number;
-  refreshKey?: number;
-}) {
-  const path = `/coverage?department=${departmentId}&course=${courseId}`;
-  const { now } = useCoverageList(path, refreshKey, "Could not load the skills.");
+function Skills({ path, refreshKey }: { path: string; refreshKey: number | string }) {
+  const { snapshot, error, loading, refresh } = useCoverageSnapshot(path, refreshKey, "Could not load the skills.");
+  const rows = snapshot?.rows;
   return (
     <section aria-labelledby="course-skills-heading">
       <h3 id="course-skills-heading">Skills</h3>
-      {!now && <p className="loading">Loading skills…</p>}
-      {now?.error && <p className="notice" aria-live="polite">{now.error}</p>}
-      {now?.rows && now.rows.length === 0 && <EmptyState title="No skill has been matched to this course yet." />}
+      <SnapshotNotices
+        noun="skills"
+        loaded={!!snapshot}
+        loading={loading}
+        error={error}
+        truncatedCount={snapshot?.truncated ? (rows?.length ?? 0) : null}
+        onRetry={refresh}
+      />
+      {rows && rows.length === 0 && <EmptyState title="No skill has been matched to this course yet." />}
       <ul className="stack">
-        {now?.rows?.map((r) => (
+        {rows?.map((r) => (
           <li key={r.id}>
             <h4>{r.skill.name}</h4>
             <CoverageDetails row={r} />
@@ -30,4 +28,22 @@ export function CourseSkills({
       </ul>
     </section>
   );
+}
+
+/**
+ * The skills one course is matched to, read-only. A new `refreshKey` reads them again (the page
+ * builds it from the viewed syllabus and the course's current syllabus); what is shown stays until
+ * the whole read has arrived.
+ */
+export function CourseSkills({
+  courseId,
+  departmentId,
+  refreshKey = 0,
+}: {
+  courseId: number;
+  departmentId: number;
+  refreshKey?: number | string;
+}) {
+  const path = `/coverage?department=${departmentId}&course=${courseId}`;
+  return <Skills key={path} path={path} refreshKey={refreshKey} />;
 }

@@ -887,7 +887,7 @@ describe("interactions: a finished run and the forms that depend on it", () => {
     renderPage();
     await heading("PyTorch");
     const listReads = () => calls(mock, "GET", SKILLS_3).length;
-    expect(listReads()).toBe(1);
+    await waitFor(() => expect(listReads()).toBe(1));
 
     await finishRun(w);
     await waitFor(() => expect(detailReads).toBe(2));

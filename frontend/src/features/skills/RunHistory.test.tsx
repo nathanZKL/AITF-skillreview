@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { json, page, run, stubApi } from "./coverageTestKit";
@@ -59,7 +59,7 @@ describe("RunHistory", () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: "Re-score with current settings" }));
     expect(await screen.findByText("Started run #20, a re-score of run #12.")).toBeTruthy();
-    expect(onStarted).toHaveBeenCalledWith(started);
+    await waitFor(() => expect(onStarted).toHaveBeenCalledWith(started));
     expect(mock.mock.calls.some(([u, i]) => String(u) === "/api/v2/runs/12/rescore" && i?.method === "POST")).toBe(true);
   });
 
@@ -190,7 +190,7 @@ describe("RunHistory", () => {
       render(<RunHistory departmentId={3} onStarted={onStarted} />);
       await rescore();
       expect((await screen.findByRole("alert")).textContent).toContain("Another run is already active.");
-      expect(onStarted).toHaveBeenCalledWith(active);
+      await waitFor(() => expect(onStarted).toHaveBeenCalledWith(active));
       expect(screen.queryByText(/Started run/)).toBeNull();
       expect(screen.getByRole("button", { name: "Re-score with current settings" }).matches(":disabled")).toBe(false);
     });
