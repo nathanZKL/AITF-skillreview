@@ -299,7 +299,7 @@ def coverage(monkeypatch):
 
     values = {}
 
-    def fake(department_id, skill_ids=None):
+    def fake(department_id, skill_ids=None, index=None):
         keys = dict(
             Skill.objects.filter(department_id=department_id).values_list("id", "key")
         )

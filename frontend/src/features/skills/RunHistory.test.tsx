@@ -105,4 +105,153 @@ describe("RunHistory", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("Runs are down.");
     expect(screen.queryByText("No runs yet.")).toBeNull();
   });
+
+  describe("while a re-score is pending", () => {
+    const pendingRescore = () => {
+      let finish: (r: Response) => void = () => {};
+      stubApi({
+        [`GET ${RUNS}`]: () => json(page([run({ id: 12 })])),
+        "GET /api/v2/runs?department=4": () => json(page([run({ id: 30, department: 4 })])),
+        "POST /api/v2/runs/12/rescore": () => new Promise<Response>((r) => (finish = r)),
+      });
+      return (r: Response) => finish(r);
+    };
+    const startRescore = async () => {
+      await open();
+      await userEvent.setup().click(await screen.findByRole("button", { name: "Re-score with current settings" }));
+    };
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+
+    test("switching departments (the list is keyed by department) never calls onStarted with the late reply", async () => {
+      const finish = pendingRescore();
+      const onStarted = vi.fn();
+      const view = render(<RunHistory key={3} departmentId={3} onStarted={onStarted} />);
+      await startRescore();
+      view.rerender(<RunHistory key={4} departmentId={4} onStarted={onStarted} />);
+      finish(json(run({ id: 20, status: "running", source_run: 12 }), 201));
+      await settle();
+      expect(onStarted).not.toHaveBeenCalled();
+    });
+
+    test("switching departments on the same mount drops the late reply", async () => {
+      const finish = pendingRescore();
+      const onStarted = vi.fn();
+      const view = render(<RunHistory departmentId={3} onStarted={onStarted} />);
+      await startRescore();
+      view.rerender(<RunHistory departmentId={4} onStarted={onStarted} />);
+      finish(json(run({ id: 20, status: "running", source_run: 12 }), 201));
+      await settle();
+      expect(onStarted).not.toHaveBeenCalled();
+      expect(screen.queryByText(/Started run #20/)).toBeNull();
+    });
+
+    test("hiding the history (the item closed) drops the late reply", async () => {
+      const finish = pendingRescore();
+      const onStarted = vi.fn();
+      render(<RunHistory departmentId={3} onStarted={onStarted} />);
+      await startRescore();
+      await userEvent.setup().click(screen.getByRole("button", { name: "Hide run history" }));
+      finish(json(run({ id: 20, status: "running", source_run: 12 }), 201));
+      await settle();
+      expect(onStarted).not.toHaveBeenCalled();
+    });
+
+    test("leaving the page drops the late reply without an error", async () => {
+      const finish = pendingRescore();
+      const spy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const onStarted = vi.fn();
+      const view = render(<RunHistory departmentId={3} onStarted={onStarted} />);
+      await startRescore();
+      view.unmount();
+      finish(json(run({ id: 20, status: "running", source_run: 12 }), 201));
+      await settle();
+      expect(onStarted).not.toHaveBeenCalled();
+      expect(spy).not.toHaveBeenCalled();
+      spy.mockRestore();
+    });
+  });
+
+  describe("when another run is already active (409 run_in_progress)", () => {
+    const conflict = (current: unknown) =>
+      json({ error: { code: "run_in_progress", message: "Another run is already active." }, current }, 409);
+    const rescore = async () => {
+      await open();
+      await userEvent.setup().click(await screen.findByRole("button", { name: "Re-score with current settings" }));
+    };
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+
+    test("shows the message and follows the active run through onStarted", async () => {
+      const active = run({ id: 21, status: "running", job: 55 });
+      stubApi({
+        [`GET ${RUNS}`]: () => json(page([run({ id: 12 })])),
+        "POST /api/v2/runs/12/rescore": () => conflict(active),
+      });
+      const onStarted = vi.fn();
+      render(<RunHistory departmentId={3} onStarted={onStarted} />);
+      await rescore();
+      expect((await screen.findByRole("alert")).textContent).toContain("Another run is already active.");
+      expect(onStarted).toHaveBeenCalledWith(active);
+      expect(screen.queryByText(/Started run/)).toBeNull();
+      expect(screen.getByRole("button", { name: "Re-score with current settings" }).matches(":disabled")).toBe(false);
+    });
+
+    test("an active run of another department is not followed", async () => {
+      stubApi({
+        [`GET ${RUNS}`]: () => json(page([run({ id: 12 })])),
+        "POST /api/v2/runs/12/rescore": () => conflict(run({ id: 21, department: 4, status: "running" })),
+      });
+      const onStarted = vi.fn();
+      render(<RunHistory departmentId={3} onStarted={onStarted} />);
+      await rescore();
+      await screen.findByRole("alert");
+      expect(onStarted).not.toHaveBeenCalled();
+    });
+
+    test("the conflict reply after the department changed is ignored", async () => {
+      let finish: (r: Response) => void = () => {};
+      stubApi({
+        [`GET ${RUNS}`]: () => json(page([run({ id: 12 })])),
+        "POST /api/v2/runs/12/rescore": () => new Promise<Response>((r) => (finish = r)),
+      });
+      const onStarted = vi.fn();
+      const view = render(<RunHistory key={3} departmentId={3} onStarted={onStarted} />);
+      await rescore();
+      view.rerender(<RunHistory key={4} departmentId={4} onStarted={onStarted} />);
+      finish(conflict(run({ id: 21, status: "running" })));
+      await settle();
+      expect(onStarted).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("when the page starts or finishes a run", () => {
+    test("a new refreshKey reads the open history again, even when no run is running", async () => {
+      let rows = [run({ id: 12 })];
+      const mock = stubApi({ [`GET ${RUNS}`]: () => json(page(rows)) });
+      const view = render(<RunHistory departmentId={3} refreshKey="a" />);
+      await open();
+      await screen.findByText("#12", { selector: "td" });
+      rows = [run({ id: 20, status: "running", source_run: 12 }), run({ id: 12 })];
+      view.rerender(<RunHistory departmentId={3} refreshKey="b" />);
+      expect(await screen.findByText("#20", { selector: "td" })).toBeTruthy();
+      expect(mock.mock.calls.filter(([u]) => String(u) === RUNS)).toHaveLength(2);
+    });
+
+    test("a failed re-read shows the error, never an empty history, and the next key recovers", async () => {
+      let fail = false;
+      stubApi({
+        [`GET ${RUNS}`]: () =>
+          fail ? json({ error: { code: "x", message: "Runs are down." } }, 500) : json(page([run({ id: 12 })])),
+      });
+      const view = render(<RunHistory departmentId={3} refreshKey="a" />);
+      await open();
+      await screen.findByText("#12", { selector: "td" });
+      fail = true;
+      view.rerender(<RunHistory departmentId={3} refreshKey="b" />);
+      expect((await screen.findByRole("alert")).textContent).toContain("Runs are down.");
+      expect(screen.queryByText("No runs yet.")).toBeNull();
+      fail = false;
+      view.rerender(<RunHistory departmentId={3} refreshKey="c" />);
+      expect(await screen.findByText("#12", { selector: "td" })).toBeTruthy();
+    });
+  });
 });

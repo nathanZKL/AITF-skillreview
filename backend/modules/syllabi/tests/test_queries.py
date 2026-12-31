@@ -132,3 +132,36 @@ def test_current_syllabi_maps_courses_to_their_current_indexed_syllabus(access):
     make_syllabus(me, foreign, "foreign", vectors=[axis(1)])
 
     assert services.current_syllabi(cs.pk) == {course.pk: new.pk}
+
+
+def test_syllabus_index_gives_the_state_and_the_current_syllabi_from_one_read(
+    access, django_assert_num_queries
+):
+    cs, me, *_ = access
+    course = Course.objects.create(department=cs, code="CSCI 1000")
+    new = make_syllabus(cs, course, "new", vectors=[axis(1)])
+    make_syllabus(cs, course, "old", vectors=[axis(1)], current=False)
+
+    with django_assert_num_queries(1):
+        index = services.syllabus_index(cs.pk)
+
+    assert index == {
+        "state": services.syllabus_state(cs.pk),
+        "syllabi": {course.pk: new.pk},
+    }
+    assert services.syllabus_index(me.pk)["syllabi"] == {}
+
+
+def test_courses_lists_one_departments_courses_by_code(access):
+    cs, me, *_ = access
+    b = Course.objects.create(department=cs, code="CSCI 2000", title="Data")
+    a = Course.objects.create(department=cs, code="CSCI 1000", title="Basics")
+    foreign = Course.objects.create(department=me, code="MECH 1000")
+
+    assert services.courses(cs.pk) == [
+        {"id": a.pk, "code": "CSCI 1000", "title": "Basics"},
+        {"id": b.pk, "code": "CSCI 2000", "title": "Data"},
+    ]
+    assert services.courses(cs.pk, [b.pk, foreign.pk]) == [
+        {"id": b.pk, "code": "CSCI 2000", "title": "Data"}
+    ]

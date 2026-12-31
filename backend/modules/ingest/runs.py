@@ -57,6 +57,14 @@ class RescoreRefused(ValueError):
     pass
 
 
+class RunInProgress(Exception):
+    """The department's active run is a different operation; nothing was written."""
+
+    def __init__(self, run_id):
+        super().__init__("Another run is already in progress for this department.")
+        self.run_id = run_id
+
+
 def _current_settings(department_id):
     snapshot = get_settings(department_id)
     del snapshot["department"]
@@ -110,7 +118,11 @@ def _launch(department_id, user, snapshot, action, **fields):
     )
     if job.params.get("run_id") != run.id:
         run.delete()
-        return Run.objects.get(pk=job.params["run_id"]), False
+        active = Run.objects.get(pk=job.params["run_id"])
+        wanted = fields["source_run"].pk if "source_run" in fields else None
+        if active.source_run_id != wanted:
+            raise RunInProgress(active.pk)  # rolls the whole call back
+        return active, False
     run.job_id = job.id
     run.save()
     stale = (
@@ -295,6 +307,17 @@ def finish_run(run_id, status, message="", summary=None):
             },
         )
     return True
+
+
+def reconcile(run_list):
+    """Settle running runs whose job ended undelivered, swept or never published."""
+    for run in run_list:
+        if run.status != Run.Status.RUNNING or run.job_id is None:
+            continue
+        status = job_status(run.job_id)
+        if status in ("failed", "cancelled") and finish_run(run.id, status, STALE):
+            run.refresh_from_db()
+    return run_list
 
 
 def latest_finished_run(department_id):

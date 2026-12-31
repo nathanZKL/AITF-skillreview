@@ -22,6 +22,8 @@ type Props = {
   onChanged: () => void;
   /** Change it when a run has finished, so the score, history and evidence are read again. */
   rescoreKey?: number;
+  /** Changes when a coverage job ended, so the Courses panel reads its rows again. */
+  coverageKey?: number;
   /** The department the skill is shown in; the courses panel needs it. */
   departmentId?: number;
 };
@@ -136,7 +138,7 @@ function OverrideForm({
   );
 }
 
-export function SkillDetail({ skillId, backTo, onChanged, rescoreKey = 0, departmentId }: Props) {
+export function SkillDetail({ skillId, backTo, onChanged, rescoreKey = 0, coverageKey = 0, departmentId }: Props) {
   const [skill, setSkill] = useState<Fields | null>(null);
   // The latest score (null: the latest run did not score this skill) and the rescoreKey of the read
   // that supplied it. Behind rescoreKey it is out of date. Only a detail read or an override reply
@@ -536,7 +538,7 @@ export function SkillDetail({ skillId, backTo, onChanged, rescoreKey = 0, depart
         </ul>
       </section>
 
-      {departmentId !== undefined && <SkillCoverage skillId={skillId} departmentId={departmentId} />}
+      {departmentId !== undefined && <SkillCoverage skillId={skillId} departmentId={departmentId} coverageKey={coverageKey} />}
 
       <section aria-labelledby="improve-heading" className="panel">
         <h2 id="improve-heading">Improve with AI</h2>

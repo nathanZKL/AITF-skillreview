@@ -270,3 +270,87 @@ def test_a_changed_prompt_queues_a_refresh_that_asks_the_model_again(
     # Answers stored under the old prompt are never reused.
     assert len(complete.calls) == 2 * sent
     assert MatchCache.objects.filter(prompt_sha="0" * 64).count() == sent
+
+
+def test_two_skills_with_the_same_text_ask_the_model_once_per_passage(
+    desk, python_skill, complete, embed
+):
+    from modules.skills.models import Skill
+
+    twin = Skill.objects.create(
+        department=desk.cs,
+        key="python-twin",
+        name=python_skill.name,
+        description=python_skill.description,
+        status="active",
+    )
+    add_course(desk.cs, "CSCI 1000", [BASICS], [0])
+    complete.say(BASICS, "covered", "Python basics")
+
+    desk.run()
+
+    assert len(complete.calls) == 1
+    assert (
+        desk.statuses(python_skill) == desk.statuses(twin) == {"CSCI 1000": "covered"}
+    )
+
+
+def test_an_answer_stored_while_the_job_runs_is_reused(
+    desk, python_skill, complete, embed
+):
+    add_course(desk.cs, "CSCI 1000", [BASICS], [0])
+    add_course(desk.cs, "CSCI 2000", [OTHER], [1])
+
+    def other_worker_answers(n):
+        if n == 1:
+            model, prompt = coverage._matcher()
+            MatchCache.objects.create(
+                skill_sha=coverage.skill_sha(python_skill),
+                passage_sha=support.sha(OTHER),
+                model=model,
+                prompt_sha=prompt,
+                status="potential gap",
+            )
+
+    complete.before = other_worker_answers
+
+    desk.run()
+
+    assert [c["passage"] for c in complete.calls] == [BASICS]
+    assert desk.statuses(python_skill) == {
+        "CSCI 1000": "potential gap",
+        "CSCI 2000": "potential gap",
+    }
+
+
+class _Execution:
+    def check_lock(self):
+        pass
+
+
+def test_a_pair_ranked_against_a_replaced_syllabus_is_not_written(
+    desk, python_skill, complete, embed
+):
+    """A refresh that ranked before a replacement must not touch the new state."""
+    course, old = add_course(desk.cs, "CSCI 1000", [BASICS], [0])
+    complete.say(BASICS, "covered", "Python basics")
+    desk.run()
+    row = desk.rows(python_skill)["CSCI 1000"]
+    new = add_syllabus(desk.cs, course, ["New text."], [0])
+    Coverage.objects.filter(pk=row.pk).update(
+        source="faculty", syllabus_id=new.pk, status="covered"
+    )
+    row.refresh_from_db()
+
+    coverage._write(
+        _Execution(),
+        desk.cs.pk,
+        [(python_skill.pk, course.pk, old.pk, coverage._empty("potential gap"))],
+    )
+
+    after = Coverage.objects.get(pk=row.pk)
+    assert (after.check_again, after.version, after.syllabus_id) == (
+        False,
+        row.version,
+        new.pk,
+    )

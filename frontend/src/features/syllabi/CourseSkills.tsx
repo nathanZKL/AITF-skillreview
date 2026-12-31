@@ -1,31 +1,19 @@
-import { useEffect, useState } from "react";
-import { ApiError } from "../../api/client";
 import { EmptyState } from "../../components/EmptyState";
 import { CoverageDetails } from "../skills/CoverageDetails";
-import { allPages } from "../skills/paging";
-import type { Coverage } from "../skills/types";
+import { useCoverageList } from "../skills/useCoverageList";
 
-type Loaded = { path: string; rows: Coverage[] | null; error: string | null };
-
-/** The skills one course is matched to, read-only. */
-export function CourseSkills({ courseId, departmentId }: { courseId: number; departmentId: number }) {
+/** The skills one course is matched to, read-only. A new `refreshKey` reads them again. */
+export function CourseSkills({
+  courseId,
+  departmentId,
+  refreshKey = 0,
+}: {
+  courseId: number;
+  departmentId: number;
+  refreshKey?: number;
+}) {
   const path = `/coverage?department=${departmentId}&course=${courseId}`;
-  const [loaded, setLoaded] = useState<Loaded | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    allPages<Coverage>(path, () => active).then(
-      (rows) => active && setLoaded({ path, rows, error: null }),
-      (e: unknown) =>
-        active &&
-        setLoaded({ path, rows: null, error: e instanceof ApiError ? e.message : "Could not load the skills." }),
-    );
-    return () => {
-      active = false;
-    };
-  }, [path]);
-
-  const now = loaded?.path === path ? loaded : null;
+  const { now } = useCoverageList(path, refreshKey, "Could not load the skills.");
   return (
     <section aria-labelledby="course-skills-heading">
       <h3 id="course-skills-heading">Skills</h3>

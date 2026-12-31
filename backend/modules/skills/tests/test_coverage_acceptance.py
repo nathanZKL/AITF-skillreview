@@ -72,6 +72,36 @@ def test_a_run_keeps_the_coverage_it_started_with(runs, served):
     assert state(runs, started) == before
 
 
+def test_the_snapshot_takes_coverage_and_state_from_one_syllabi_read(
+    runs, served, monkeypatch
+):
+    from modules.skills import pipeline
+    from modules.syllabi import services as syllabi
+
+    course, syllabus = add_course(runs.cs, "CSCI 1000", ["Python."], [0])
+    python = Skill.objects.get(key="python", department=runs.cs)
+    set_row(runs.cs, python, course, syllabus, "covered")
+    first_state = syllabi.syllabus_index(runs.cs.pk)["state"]
+    real, reads = syllabi.syllabus_index, []
+
+    def moving(department_id):
+        reads.append(real(department_id))
+        if len(reads) == 1:  # a new syllabus is indexed right after the first read
+            support.add_syllabus(runs.cs, course, ["Python again."], [0])
+        return reads[-1]
+
+    for module in (coverage_module, pipeline):
+        monkeypatch.setattr(module, "syllabus_index", moving)
+
+    started = runs.start()
+    runs.execute(started)
+
+    row = RunSkills.objects.get(run_id=started.run)
+    assert {s["key"]: s["coverage"] for s in row.skills}["python"] == 1.0
+    assert row.syllabus_state == first_state
+    assert len(reads) == 1
+
+
 def test_a_waiting_pair_blocks_coverage_but_a_not_checked_one_does_not(runs, served):
     a, sa = add_course(runs.cs, "CSCI 1000", ["A."], [0])
     b, sb = add_course(runs.cs, "CSCI 2000", ["B."], [0])

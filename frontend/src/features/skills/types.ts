@@ -30,6 +30,8 @@ export type Coverage = {
   skill: { id: number; key: string; name: string };
   course: { id: number; code: string; title: string };
   syllabus_id: number | null;
+  /** The course's current syllabus now; a save sends it as the reviewer saw it. */
+  current_syllabus_id: number | null;
   status: CoverageStatus;
   quote: string;
   assessment_quote: string;

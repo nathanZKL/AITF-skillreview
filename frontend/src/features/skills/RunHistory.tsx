@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError, apiPost } from "../../api/client";
+import { ApiError, VersionConflictError, apiPost } from "../../api/client";
 import { POLL_MS } from "../../api/useJob";
 import { usePaged } from "../../api/usePaged";
 import { EmptyState } from "../../components/EmptyState";
@@ -16,14 +16,19 @@ const COLUMNS = [
   { label: "Actions" },
 ];
 
-type Props = { departmentId: number; onStarted?: (run: Run) => void };
+type Props = {
+  departmentId: number;
+  onStarted?: (run: Run) => void;
+  /** Changes when the page starts or finishes a run, so the open history is read again. */
+  refreshKey?: string | number;
+};
 
-function RunList({ departmentId, onStarted }: Props) {
+function RunList({ departmentId, onStarted, refreshKey }: Props) {
   const list = usePaged<Run>(`/runs?department=${departmentId}`);
   const [pending, setPending] = useState(false);
   const [started, setStarted] = useState<Run | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
-  // Bumped when the department changes, so a reply for the old one is ignored.
+  // Bumped when the department changes or the list unmounts, so a reply for the old one is ignored.
   const gen = useRef(0);
   const { reload } = list;
   const results = list.data?.results ?? [];
@@ -34,7 +39,18 @@ function RunList({ departmentId, onStarted }: Props) {
     setPending(false);
     setStarted(null);
     setProblem(null);
+    // A reply that arrives after the department changed or the list was closed is ignored.
+    return () => {
+      gen.current += 1;
+    };
   }, [departmentId]);
+
+  const seenKey = useRef(refreshKey);
+  useEffect(() => {
+    if (seenKey.current === refreshKey) return;
+    seenKey.current = refreshKey;
+    reload();
+  }, [refreshKey, reload]);
 
   // A run in progress changes the list, so read it again until none is running.
   useEffect(() => {
@@ -55,7 +71,11 @@ function RunList({ departmentId, onStarted }: Props) {
       reload();
       onStarted?.(next);
     } catch (e) {
-      if (mine === gen.current) setProblem(e instanceof ApiError ? e.message : "Could not re-score the run.");
+      if (mine !== gen.current) return;
+      setProblem(e instanceof ApiError ? e.message : "Could not re-score the run.");
+      // Another run is active: follow that one, if it is this department's.
+      if (e instanceof VersionConflictError && (e.current as Run | undefined)?.department === departmentId)
+        onStarted?.(e.current as Run);
     } finally {
       if (mine === gen.current) setPending(false);
     }

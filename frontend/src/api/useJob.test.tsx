@@ -126,7 +126,7 @@ describe("useJob", () => {
     expect(result.current.error).toBeNull();
   });
 
-  test("a failed GET sets the server message as error and stops polling", async () => {
+  test("a failed GET sets the server message as error and polls again on the normal interval", async () => {
     const mock = stubApi({
       [`GET ${JOB7}`]: () => json({ error: { code: "server_error", message: "Job store is down." } }, 500),
     });
@@ -134,8 +134,46 @@ describe("useJob", () => {
 
     await advance(0);
     expect(result.current.error).toBe("Job store is down.");
-    await advance(5 * POLL_MS);
+    expect(count(mock, JOB7)).toBe(1);
+    await advance(POLL_MS);
 
+    expect(count(mock, JOB7)).toBe(2);
+  });
+
+  test("after one good poll a failed poll keeps the job, keeps polling, and the next success clears the error", async () => {
+    let calls = 0;
+    const mock = stubApi({
+      [`GET ${JOB7}`]: () =>
+        ++calls === 2
+          ? json({ error: { code: "unavailable", message: "Job store is down." } }, 503)
+          : json(job(7, calls < 4 ? "running" : "succeeded")),
+    });
+    const { result } = renderHook(() => useJob(7));
+    await advance(0);
+    expect(result.current.job?.status).toBe("running");
+
+    await advance(POLL_MS);
+    expect(result.current.error).toBe("Job store is down.");
+    expect(result.current.job?.status).toBe("running");
+
+    await advance(POLL_MS);
+    expect(result.current.error).toBeNull();
+    await advance(POLL_MS);
+    expect(result.current.job?.status).toBe("succeeded");
+    await advance(5 * POLL_MS);
+    expect(count(mock, JOB7)).toBe(4);
+  });
+
+  test("a failed poll after unmount neither sets state nor schedules a retry", async () => {
+    let release: (r: Response) => void = () => undefined;
+    const mock = stubApi({
+      [`GET ${JOB7}`]: () => new Promise<Response>((resolve) => (release = resolve)),
+    });
+    const { unmount } = renderHook(() => useJob(7));
+    await advance(0);
+    unmount();
+    await act(async () => release(json({ error: { code: "x", message: "down" } }, 500)));
+    await advance(5 * POLL_MS);
     expect(count(mock, JOB7)).toBe(1);
   });
 

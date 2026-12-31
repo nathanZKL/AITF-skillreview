@@ -1,38 +1,52 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { ApiError, VersionConflictError, apiPatch } from "../../api/client";
 import { ConflictNotice } from "../../components/ConflictNotice";
 import { EmptyState } from "../../components/EmptyState";
 import { Field } from "../../components/Field";
 import { COVERAGE_LABELS, CoverageDetails } from "./CoverageDetails";
-import { allPages } from "./paging";
 import type { Coverage, CoverageStatus } from "./types";
+import { useCoverageList } from "./useCoverageList";
 
 const SETTABLE: CoverageStatus[] = ["covered", "needs verification", "potential gap"];
 const message = (e: unknown, fallback: string) => (e instanceof ApiError ? e.message : fallback);
-const draftOf = (r: Coverage) => ({
+type Draft = { status: CoverageStatus | ""; note: string };
+const draftOf = (r: Coverage): Draft => ({
   status: SETTABLE.includes(r.status) ? r.status : "",
   note: r.note,
 });
 
-/** One row's form. A save sends the version the person saw; a 409 locks it until Reload. */
+/**
+ * One row's form. A save sends the version and syllabus the reviewer saw. While a draft is unsaved
+ * the row it started from is kept; if the server row moves on meanwhile (a 409 or a re-read), the
+ * form shows the notice and stays locked until Reload. Without a draft it follows the server row.
+ */
 function RowForm({ row, onSaved }: { row: Coverage; onSaved: (r: Coverage) => void }) {
-  const [base, setBase] = useState(row);
-  const [draft, setDraft] = useState(draftOf(row));
+  const [edit, setEdit] = useState<{ base: Coverage; draft: Draft } | null>(null);
   const [pending, setPending] = useState(false);
   const [theirs, setTheirs] = useState<{ row: Coverage; text: string } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
 
-  const dirty = draft.status !== draftOf(base).status || draft.note !== base.note;
-  const lock = pending || theirs !== null;
+  const dirty = edit !== null && (edit.draft.status !== draftOf(edit.base).status || edit.draft.note !== edit.base.note);
+  const base = dirty ? edit.base : row;
+  const draft = dirty ? edit.draft : draftOf(row);
+  const moved = dirty && (row.version !== base.version || row.current_syllabus_id !== base.current_syllabus_id);
+  const incoming = theirs ? theirs : moved ? { row, text: "This course was updated while you were editing." } : null;
+  const lock = pending || incoming !== null;
+  const reconfirm = row.check_again || row.out_of_date;
+
+  const change = (patch: Partial<Draft>) => setEdit({ base, draft: { ...draft, ...patch } });
 
   const save = async () => {
-    if (lock || !draft.status || !dirty) return;
+    if (lock || !draft.status) return;
     setProblem(null);
     setPending(true);
     try {
-      const saved = await apiPatch<Coverage>(`/coverage/${base.id}`, { ...draft, version: base.version });
-      setBase(saved);
-      setDraft(draftOf(saved));
+      const saved = await apiPatch<Coverage>(`/coverage/${base.id}`, {
+        ...draft,
+        version: base.version,
+        syllabus: base.current_syllabus_id,
+      });
+      setEdit(null);
       onSaved(saved);
     } catch (e) {
       if (e instanceof VersionConflictError) setTheirs({ row: e.current as Coverage, text: e.message });
@@ -43,23 +57,22 @@ function RowForm({ row, onSaved }: { row: Coverage; onSaved: (r: Coverage) => vo
   };
 
   const reload = () => {
-    if (!theirs) return;
-    setBase(theirs.row);
-    setDraft(draftOf(theirs.row));
+    if (!incoming) return;
+    setEdit(null);
     setTheirs(null);
-    onSaved(theirs.row);
+    onSaved(incoming.row);
   };
 
   return (
     <>
-      {theirs && <ConflictNotice message={`${theirs.text} Your draft is kept but cannot be saved.`} onReload={reload} />}
+      {incoming && <ConflictNotice message={`${incoming.text} Your draft is kept but cannot be saved.`} onReload={reload} />}
       {problem && <p role="alert">{problem}</p>}
       <fieldset className="form-lock stack" disabled={lock}>
         <div className="field-row">
           <Field label="Status">
             <select
               value={draft.status}
-              onChange={(e) => setDraft((d) => ({ ...d, status: e.target.value as CoverageStatus }))}
+              onChange={(e) => change({ status: e.target.value as CoverageStatus })}
             >
               <option value="">Choose a status</option>
               {SETTABLE.map((s) => (
@@ -70,45 +83,39 @@ function RowForm({ row, onSaved }: { row: Coverage; onSaved: (r: Coverage) => vo
             </select>
           </Field>
           <Field label="Note">
-            <input value={draft.note} onChange={(e) => setDraft((d) => ({ ...d, note: e.target.value }))} />
+            <input value={draft.note} onChange={(e) => change({ note: e.target.value })} />
           </Field>
         </div>
         <div>
           <button type="button" disabled={!draft.status || !dirty} onClick={() => void save()}>
             Save status
           </button>
+          {reconfirm && (
+            <button type="button" disabled={!draft.status} onClick={() => void save()}>
+              Confirm against the current syllabus
+            </button>
+          )}
         </div>
       </fieldset>
     </>
   );
 }
 
-type Loaded = { path: string; rows: Coverage[] | null; error: string | null };
+const LOAD_FAILED = "Could not load the courses.";
 
-export function SkillCoverage({ skillId, departmentId }: { skillId: number; departmentId: number }) {
+/** `coverageKey` changes when a coverage job ended: the rows are read again, drafts are kept. */
+export function SkillCoverage({
+  skillId,
+  departmentId,
+  coverageKey = 0,
+}: {
+  skillId: number;
+  departmentId: number;
+  coverageKey?: number;
+}) {
   const path = `/coverage?department=${departmentId}&skill=${skillId}`;
-  const [loaded, setLoaded] = useState<Loaded | null>(null);
+  const { now, replaceRow } = useCoverageList(path, coverageKey, LOAD_FAILED);
 
-  useEffect(() => {
-    let active = true;
-    allPages<Coverage>(path, () => active).then(
-      (rows) => active && setLoaded({ path, rows, error: null }),
-      (e: unknown) => active && setLoaded({ path, rows: null, error: message(e, "Could not load the courses.") }),
-    );
-    return () => {
-      active = false;
-    };
-  }, [path]);
-
-  // A reply for another skill finds a different path here and changes nothing.
-  const replaceRow = (next: Coverage) =>
-    setLoaded((cur) =>
-      cur?.path === path && cur.rows
-        ? { ...cur, rows: cur.rows.map((r) => (r.id === next.id && r.version <= next.version ? next : r)) }
-        : cur,
-    );
-
-  const now = loaded?.path === path ? loaded : null;
   return (
     <section aria-labelledby="coverage-heading" className="panel">
       <h2 id="coverage-heading">Courses</h2>

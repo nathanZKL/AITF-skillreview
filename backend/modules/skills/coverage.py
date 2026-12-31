@@ -21,10 +21,11 @@ from modules.history.services import VersionConflict, changed_fields, record_cha
 from modules.jobs.services import JobLockLost, enqueue_system, job_context
 from modules.syllabi.services import (
     QUERY_PREFIX,
-    current_syllabi,
+    course_passages,
+    courses,
     indexed_courses,
     rank_courses,
-    syllabus_state,
+    syllabus_index,
 )
 
 from .models import Coverage, CoverageState, MatchCache, Skill
@@ -55,7 +56,7 @@ def _skills(department_id):
 def department_state(department_id):
     """Changes with the syllabi, model, prompt or skills a refresh depends on."""
     skills = sorted(f"{s.id}:{skill_sha(s)}" for s in _skills(department_id))
-    parts = [syllabus_state(department_id), *_matcher(), skills]
+    parts = [syllabus_index(department_id)["state"], *_matcher(), skills]
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
@@ -64,13 +65,16 @@ def _matcher():
     return ai.stage_model("skills")["model"], ai.prompt_sha(PURPOSE)
 
 
-def coverage_values(department_id, skill_ids=None):
-    """Coverage for scoring per skill id: 1.0, 0.5, 0.0, or None while unknown."""
+def coverage_values(department_id, skill_ids=None, index=None):
+    """Coverage for scoring per skill id: 1.0, 0.5, 0.0, or None while unknown.
+
+    `index` is a syllabus_index read the caller also uses for its own state.
+    """
     skills = _skills(department_id)
     if skill_ids is not None:
         skills = skills.filter(id__in=list(skill_ids))
     ids = list(skills.values_list("id", flat=True))
-    current = current_syllabi(department_id)
+    current = (index or syllabus_index(department_id))["syllabi"]
     if not current:
         return dict.fromkeys(ids, None)
     pairs = Coverage.objects.filter(skill_id__in=ids, course_id__in=list(current))
@@ -98,16 +102,23 @@ def _value(rows, current):
     return 0.5 if "needs verification" in found else 0.0
 
 
-def row_dict(row, current):
+def course_map(department_id, ids=None):
+    return {c["id"]: c for c in courses(department_id, ids)}
+
+
+def row_dict(row, current, by_course):
+    """`current` is {course_id: syllabus_id}; `by_course` maps ids to code and title."""
+    course = by_course[row.course_id]
     return {
         "id": row.pk,
         "skill": {"id": row.skill_id, "key": row.skill.key, "name": row.skill.name},
         "course": {
-            "id": row.course_id,
-            "code": row.course.code,
-            "title": row.course.title,
+            "id": course["id"],
+            "code": course["code"],
+            "title": course["title"],
         },
         "syllabus_id": row.syllabus_id,
+        "current_syllabus_id": current.get(row.course_id),
         "status": row.status,
         "quote": row.quote,
         "assessment_quote": row.assessment_quote,
@@ -124,21 +135,24 @@ def row_dict(row, current):
 def counting_courses(skill_id):
     """The skill's rows that count for scoring and show some teaching evidence."""
     skill = Skill.objects.get(pk=skill_id)
-    current = current_syllabi(skill.department_id)
+    current = syllabus_index(skill.department_id)["syllabi"]
     rows = Coverage.objects.filter(
         skill=skill, status__in=["covered", "needs verification"]
-    ).select_related("course")
+    )
+    by_course = course_map(skill.department_id)
     return [
         {
             "course_id": r.course_id,
-            "code": r.course.code,
-            "title": r.course.title,
+            "code": by_course[r.course_id]["code"],
+            "title": by_course[r.course_id]["title"],
             "status": r.status,
             "quote": r.quote,
             "assessment_quote": r.assessment_quote,
             "syllabus_id": r.syllabus_id,
         }
-        for r in rows.order_by("course__code", "course_id")
+        for r in sorted(
+            rows, key=lambda r: (by_course[r.course_id]["code"], r.course_id)
+        )
         if current.get(r.course_id) == r.syllabus_id
     ]
 
@@ -150,25 +164,55 @@ def _state(row):
     }
 
 
-def set_by_person(row_id, version, status, note, user):
-    """A faculty answer for one pair; a later refresh leaves it alone."""
+def _norm(text):
+    return " ".join(text.split())
+
+
+def _adopt(row, syllabus_id):
+    """Move the row to the new syllabus, keeping only evidence still in its text.
+
+    Returns False if the course's passages are not those of `syllabus_id` any more.
+    """
+    passages = course_passages(row.course_id)
+    if any(p["syllabus_id"] != syllabus_id for p in passages):
+        return False
+    texts = [_norm(p["text"]) for p in passages]
+    for field in ("quote", "assessment_quote"):
+        value = _norm(getattr(row, field))
+        setattr(row, field, value if value and any(value in t for t in texts) else "")
+    if row.passage_text not in [p["text"] for p in passages]:
+        row.passage_text = ""
+    row.syllabus_id = syllabus_id
+    return True
+
+
+def set_by_person(row_id, version, syllabus, status, note, user):
+    """A faculty answer for one pair; a later refresh leaves it alone.
+
+    `syllabus` is the course's current syllabus id the reviewer saw (or None). A
+    change since then is a conflict; confirming against a newer syllabus than the
+    row's drops the old evidence unless it is still in the new text.
+    """
     with transaction.atomic():
         row = (
-            Coverage.objects.select_for_update()
-            .select_related("skill", "course")
+            Coverage.objects.select_for_update(of=("self",))
+            .select_related("skill")
             .filter(pk=row_id)
             .first()
         )
         if row is None:
             raise Http404
-        current = current_syllabi(row.department_id)
-        if row.version != version:
-            raise VersionConflict(row_dict(row, current))
+        current = syllabus_index(row.department_id)["syllabi"]
+        by_course = course_map(row.department_id, [row.course_id])
+        now = current.get(row.course_id)
+        if row.version != version or syllabus != now:
+            raise VersionConflict(row_dict(row, current, by_course))
         before = _state(row)
+        if now is not None and row.syllabus_id != now and not _adopt(row, now):
+            raise VersionConflict(row_dict(row, current, by_course))
         row.status, row.source, row.check_again = status, "faculty", False
         if note is not None:
             row.note = note
-        row.syllabus_id = current.get(row.course_id, row.syllabus_id)
         row.version += 1
         row.save()
         old, new = changed_fields(before, _state(row))
@@ -182,7 +226,7 @@ def set_by_person(row_id, version, status, note, user):
             new,
             note or "",
         )
-        return row_dict(row, current)
+        return row_dict(row, current, by_course)
 
 
 def _checked(reply, passage):
@@ -253,7 +297,10 @@ def _write(execution, department_id, items):
                 skill_id__in={i[0] for i in items}, course_id__in={i[1] for i in items}
             )
         }
+        current = syllabus_index(department_id)["syllabi"]
         for skill_id, course_id, syllabus_id, values in items:
+            if current.get(course_id) != syllabus_id:
+                continue  # ranked before a replacement; the next refresh redoes it
             row = rows.get((skill_id, course_id))
             new = {"syllabus_id": syllabus_id, **values}
             if row is None:
@@ -292,6 +339,15 @@ def _write(execution, department_id, items):
 
 
 def _ask(execution, skill, skill_hash, matcher, passage):
+    key = {
+        "skill_sha": skill_hash,
+        "passage_sha": passage["sha256"],
+        "model": matcher[0],
+        "prompt_sha": matcher[1],
+    }
+    stored = MatchCache.objects.filter(**key).first()  # another worker may have asked
+    if stored:
+        return {f: getattr(stored, f) for f in ("status", "quote", "assessment_quote")}
     reply = ai.complete(
         "skills",
         PURPOSE,
@@ -304,13 +360,7 @@ def _ask(execution, skill, skill_hash, matcher, passage):
     answer = _checked(reply, passage["text"])
     with transaction.atomic():
         execution.check_lock()
-        cached, _ = MatchCache.objects.get_or_create(
-            skill_sha=skill_hash,
-            passage_sha=passage["sha256"],
-            model=matcher[0],
-            prompt_sha=matcher[1],
-            defaults=answer,
-        )
+        cached, _ = MatchCache.objects.get_or_create(**key, defaults=answer)
     return {f: getattr(cached, f) for f in answer}
 
 
@@ -344,7 +394,9 @@ def _refresh(execution, department_id, start):
         ranked = rank_courses(department_id, vector)
         top = ranked[:TOP_COURSES]
         skill_hash = skill_sha(skill)
-        caches[skill.id] = cache = _cached(skill_hash, matcher, top)
+        # Skills with the same name and description share one cache and its answers.
+        cache = caches.setdefault(skill_hash, {})
+        cache.update(_cached(skill_hash, matcher, top))
         for pair in top:
             result = _walk(pair["passages"], lambda p: cache.get(p["sha256"]))
             if result is None:
@@ -364,7 +416,7 @@ def _refresh(execution, department_id, start):
     for done, (skill, skill_hash, pair) in enumerate(waiting):
         execution.check_cancelled()
         execution.progress(10 + 85 * done // len(waiting), f"Checking {skill.name}")
-        cache = caches[skill.id]
+        cache = caches[skill_hash]
 
         def answer_for(passage, skill=skill, skill_hash=skill_hash, cache=cache):
             if passage["sha256"] not in cache:

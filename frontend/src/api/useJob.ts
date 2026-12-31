@@ -26,6 +26,8 @@ export function useJob(jobId: number | null | undefined) {
         if (!active) return;
         const error = e instanceof ApiError ? e.message : "Could not follow the job.";
         setFollowed((cur) => ({ id: jobId, job: cur?.id === jobId ? cur.job : null, error }));
+        // One failed poll must not strand the job: try again until it reaches a final status.
+        timer = setTimeout(() => void poll(), POLL_MS);
       }
     };
     void poll();

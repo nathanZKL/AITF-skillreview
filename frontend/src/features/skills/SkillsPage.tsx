@@ -16,6 +16,7 @@ import { RunHistory } from "./RunHistory";
 import { SkillDetail } from "./SkillDetail";
 import { allPages } from "./paging";
 import { SkillForm } from "./SkillForm";
+import { useCoverageRefresh } from "./useCoverageRefresh";
 import { STATUSES, type Page, type Run, type Skill } from "./types";
 
 export { POLL_MS } from "../../api/useJob";
@@ -301,6 +302,9 @@ export function SkillsPage() {
     );
   };
 
+  // Kept here, not in the list, so it is still followed while a skill is open.
+  const coverageRefresh = useCoverageRefresh(departmentId, refreshSkills);
+
   // Another skill, another department, a closed dialog or a left page: the reply is no longer wanted.
   useEffect(() => {
     createGen.current += 1;
@@ -368,6 +372,7 @@ export function SkillsPage() {
       <Dialog open={creating} title="New skill" onClose={closeCreate}>
         <SkillForm submitLabel="Create skill" onSubmit={createSkill} />
       </Dialog>
+      {departmentId !== undefined && <CoverageRefresh refresh={coverageRefresh} />}
       {openId !== null ? (
         <SkillDetail
           key={openId}
@@ -376,21 +381,21 @@ export function SkillsPage() {
           onChanged={refreshSkills}
           rescoreKey={rescored}
           departmentId={departmentId}
+          coverageKey={coverageRefresh.finished}
         />
       ) : (
         <>
           {departmentId !== undefined && (
-            <>
-              <ExportMenu kind="skills" formats={["xlsx", "csv", "pdf"]} department={departmentId} />
-              <CoverageRefresh key={departmentId} departmentId={departmentId} onFinished={refreshSkills} />
-            </>
+            <ExportMenu kind="skills" formats={["xlsx", "csv", "pdf"]} department={departmentId} />
           )}
           {run ? <LatestRun run={run} /> : run === null && <p>No run yet.</p>}
           {departmentId !== undefined && (
             <RunHistory
               key={departmentId}
               departmentId={departmentId}
+              refreshKey={`${followed?.id}:${job?.status}`}
               onStarted={(started) => {
+                if (!alive.current || started.department !== shownDepartment.current) return;
                 setRun(started);
                 setFollowed(started);
                 setWatching(true);

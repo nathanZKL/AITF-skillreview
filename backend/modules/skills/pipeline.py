@@ -16,7 +16,7 @@ from modules.ingest.services import (
     run_postings,
 )
 from modules.jobs.services import JobCancelled, JobLockLost, job_context, job_status
-from modules.syllabi.services import syllabus_state
+from modules.syllabi.services import syllabus_index
 
 from . import coverage
 from .models import (
@@ -215,7 +215,10 @@ def _snapshot(execution, run_id, department_id):
         found = Skill.objects.filter(
             department_id=department_id, status__in=["active", "watch"]
         ).order_by("key")
-        values = coverage.coverage_values(department_id, [s.id for s in found])
+        index = syllabus_index(department_id)  # one read: values and state agree
+        values = coverage.coverage_values(
+            department_id, [s.id for s in found], index=index
+        )
         skills = [
             {
                 "id": s.id,
@@ -227,7 +230,7 @@ def _snapshot(execution, run_id, department_id):
             }
             for s in found
         ]
-        state = syllabus_state(department_id)
+        state = index["state"]
         RunSkills.objects.create(run_id=run_id, skills=skills, syllabus_state=state)
         record_change(
             None,

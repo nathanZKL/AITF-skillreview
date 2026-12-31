@@ -29,6 +29,7 @@ export const coverage = (overrides: Record<string, unknown> = {}) => ({
   skill: { id: 88, key: "pytorch", name: "PyTorch" },
   course: { id: 5, code: "CSCI 4350", title: "Machine Learning" },
   syllabus_id: 12,
+  current_syllabus_id: 12,
   status: "covered",
   quote: "Students build networks in PyTorch.",
   assessment_quote: "",
