@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, test, vi } from "vitest";
-import { json, page, run, stubApi } from "./coverageTestKit";
+import { deferred, json, page, run, stubApi } from "./coverageTestKit";
 import { RunHistory } from "./RunHistory";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -49,9 +49,13 @@ describe("RunHistory", () => {
 
   test("re-score posts, shows the new run and calls onStarted", async () => {
     const started = run({ id: 20, status: "running", source_run: 12 });
+    let posted = false;
     const mock = stubApi({
-      [`GET ${RUNS}`]: () => json(page([run({ id: 12 })])),
-      "POST /api/v2/runs/12/rescore": () => json(started, 201),
+      [`GET ${RUNS}`]: () => json(page(posted ? [started, run({ id: 12 })] : [run({ id: 12 })])),
+      "POST /api/v2/runs/12/rescore": () => {
+        posted = true;
+        return json(started, 201);
+      },
     });
     const onStarted = vi.fn();
     render(<RunHistory departmentId={3} onStarted={onStarted} />);
@@ -104,6 +108,125 @@ describe("RunHistory", () => {
     await open();
     expect((await screen.findByRole("alert")).textContent).toContain("Runs are down.");
     expect(screen.queryByText("No runs yet.")).toBeNull();
+  });
+
+  describe("the snapshot after a write", () => {
+    const RESCORE = "Re-score with current settings";
+    const rescoreButton = () => screen.getByRole("button", { name: RESCORE }) as HTMLButtonElement;
+    const start = async () => {
+      await open();
+      await userEvent.setup().click(await screen.findByRole("button", { name: RESCORE }));
+    };
+
+    test("after a successful re-score Re-score stays off until the next read arrives, then onStarted gets the run from that read", async () => {
+      const second = deferred();
+      let n = 0;
+      const refreshed = run({ id: 20, status: "running", source_run: 12, posting_count: 77 });
+      stubApi({
+        [`GET ${RUNS}`]: () => (++n === 1 ? json(page([run({ id: 12 })])) : second.promise),
+        "POST /api/v2/runs/12/rescore": () => json(run({ id: 20, status: "running", source_run: 12, posting_count: 1 }), 201),
+      });
+      const onStarted = vi.fn();
+      render(<RunHistory departmentId={3} onStarted={onStarted} />);
+      await start();
+      await waitFor(() => expect(n).toBe(2));
+      expect(rescoreButton().matches(":disabled")).toBe(true);
+      expect(onStarted).not.toHaveBeenCalled();
+      second.resolve(json(page([refreshed, run({ id: 12 })])));
+      await waitFor(() => expect(onStarted).toHaveBeenCalledWith(refreshed));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(onStarted).toHaveBeenCalledTimes(1);
+      await waitFor(() => expect(rescoreButton().matches(":disabled")).toBe(false));
+    });
+
+    test("a failed read after a re-score keeps the rows, shows one error with Retry and keeps Re-score off", async () => {
+      let n = 0;
+      stubApi({
+        [`GET ${RUNS}`]: () =>
+          ++n === 2 ? json({ error: { code: "x", message: "Runs are down." } }, 500) : json(page([run({ id: 12 })])),
+        "POST /api/v2/runs/12/rescore": () => json(run({ id: 20, status: "running", source_run: 12 }), 201),
+      });
+      const onStarted = vi.fn();
+      render(<RunHistory departmentId={3} onStarted={onStarted} />);
+      await start();
+      expect(await screen.findByText("Runs are down.")).toBeTruthy();
+      expect(screen.getAllByText("Runs are down.")).toHaveLength(1);
+      expect(rowOf(12)).toBeTruthy();
+      expect(rescoreButton().matches(":disabled")).toBe(true);
+      await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+      await waitFor(() => expect(screen.queryByText("Runs are down.")).toBeNull());
+      await waitFor(() => expect(rescoreButton().matches(":disabled")).toBe(false));
+    });
+
+    test("a 409 refreshes the page and follows the active run that the refreshed list shows, never the 409 body", async () => {
+      let n = 0;
+      const active = run({ id: 21, status: "running", job: 55, posting_count: 5 });
+      stubApi({
+        [`GET ${RUNS}`]: () => json(page(++n === 1 ? [run({ id: 12 })] : [active, run({ id: 12 })])),
+        "POST /api/v2/runs/12/rescore": () =>
+          json(
+            { error: { code: "run_in_progress", message: "Another run is already active." }, current: { ...active, posting_count: 999 } },
+            409,
+          ),
+      });
+      const onStarted = vi.fn();
+      render(<RunHistory departmentId={3} onStarted={onStarted} />);
+      await start();
+      expect((await screen.findByRole("alert")).textContent).toContain("Another run is already active.");
+      await waitFor(() => expect(onStarted).toHaveBeenCalledWith(active));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(onStarted).toHaveBeenCalledTimes(1);
+    });
+
+    test("a started run that the refreshed page does not list is read with GET /runs/{id}", async () => {
+      const fresh = run({ id: 20, status: "running", source_run: 12, posting_count: 42 });
+      stubApi({
+        [`GET ${RUNS}`]: () => json({ count: 2, next: "http://x/api/v2/runs?department=3&page=2", previous: null, results: [run({ id: 12 })] }),
+        "POST /api/v2/runs/12/rescore": () => json(run({ id: 20, status: "running", source_run: 12, posting_count: 1 }), 201),
+        "GET /api/v2/runs/20": () => json(fresh),
+      });
+      const onStarted = vi.fn();
+      render(<RunHistory departmentId={3} onStarted={onStarted} />);
+      await start();
+      await waitFor(() => expect(onStarted).toHaveBeenCalledWith(fresh));
+    });
+  });
+
+  describe("pages", () => {
+    const twoPages = (extra: Record<string, () => Response | Promise<Response>> = {}) =>
+      stubApi({
+        [`GET ${RUNS}`]: () => json({ count: 2, next: "http://x/api/v2/runs?department=3&page=2", previous: null, results: [run({ id: 12 })] }),
+        [`GET ${RUNS}&page=2`]: () =>
+          json({ count: 2, next: null, previous: "http://x/api/v2/runs?department=3", results: [run({ id: 5 })] }),
+        ...extra,
+      });
+    const next = () => screen.getByRole("button", { name: "Next page" }) as HTMLButtonElement;
+
+    test("paging is off while a re-score is pending, so its error cannot land beside another page", async () => {
+      let finish: (r: Response) => void = () => {};
+      twoPages({ "POST /api/v2/runs/12/rescore": () => new Promise<Response>((r) => (finish = r)) });
+      render(<RunHistory departmentId={3} />);
+      await open();
+      await userEvent.setup().click(await screen.findByRole("button", { name: "Re-score with current settings" }));
+      expect(next().matches(":disabled")).toBe(true);
+      finish(json({ error: { code: "bad_request", message: "That run has no postings." } }, 400));
+      expect((await screen.findByRole("alert")).textContent).toContain("That run has no postings.");
+      expect(rowOf(12)).toBeTruthy();
+      await waitFor(() => expect(next().matches(":disabled")).toBe(false));
+    });
+
+    test("a message about one page is gone once another page is opened", async () => {
+      twoPages({
+        "POST /api/v2/runs/12/rescore": () => json({ error: { code: "bad_request", message: "That run has no postings." } }, 400),
+      });
+      render(<RunHistory departmentId={3} />);
+      await open();
+      await userEvent.setup().click(await screen.findByRole("button", { name: "Re-score with current settings" }));
+      await screen.findByRole("alert");
+      await userEvent.setup().click(next());
+      await screen.findByText("#5", { selector: "td" });
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
   });
 
   describe("while a re-score is pending", () => {
@@ -185,6 +308,7 @@ describe("RunHistory", () => {
       stubApi({
         [`GET ${RUNS}`]: () => json(page([run({ id: 12 })])),
         "POST /api/v2/runs/12/rescore": () => conflict(active),
+        "GET /api/v2/runs/21": () => json(active),
       });
       const onStarted = vi.fn();
       render(<RunHistory departmentId={3} onStarted={onStarted} />);

@@ -63,12 +63,13 @@ export function useCoverageRefresh(departmentId: number | undefined, onFinished?
     const id = state.jobId;
     if (id === null || state.cancelling === id) return;
     patch({ cancelling: id, cancelProblem: null });
+    // A result counts only while its department and its job are still the ones shown.
     const done = (text: string | null) =>
       setState((cur) =>
-        cur.token === token
+        cur.token === token && cur.jobId === id
           ? {
               ...cur,
-              cancelling: cur.cancelling === id ? null : cur.cancelling,
+              cancelling: null,
               cancelProblem: text === null ? cur.cancelProblem : { job: id, text },
             }
           : cur,

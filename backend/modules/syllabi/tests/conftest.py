@@ -21,6 +21,21 @@ def axis(i, weight=1.0):
     return vector
 
 
+FIXED_DATE = (2020, 1, 1, 0, 0, 0)  # zip entries otherwise carry the current time
+
+
+def _with_fixed_dates(content):
+    """The archive with every entry dated FIXED_DATE: equal text gives equal bytes."""
+    output = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(content)) as source:
+        with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as target:
+            for name in source.namelist():
+                target.writestr(
+                    zipfile.ZipInfo(name, date_time=FIXED_DATE), source.read(name)
+                )
+    return output.getvalue()
+
+
 def docx_bytes(text):
     """A real DOCX, unique per text."""
     from docx import Document
@@ -30,14 +45,14 @@ def docx_bytes(text):
     for line in text.split("\n"):
         document.add_paragraph(line)
     document.save(output)
-    return output.getvalue()
+    return _with_fixed_dates(output.getvalue())
 
 
 def docx_like(text="Course Description"):
     """Bytes that pass the zip magic check (content is never parsed in API tests)."""
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w") as archive:
-        archive.writestr("note.txt", text)
+        archive.writestr(zipfile.ZipInfo("note.txt", date_time=FIXED_DATE), text)
     return output.getvalue()
 
 

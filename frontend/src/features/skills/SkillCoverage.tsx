@@ -26,14 +26,24 @@ const put = <T,>(set: Dispatch<SetStateAction<Record<number, T | undefined>>>, i
 const LOAD_FAILED = "Could not load the courses.";
 
 function Panel({ path, coverageKey }: { path: string; coverageKey: number }) {
-  const { snapshot, error, loading, refresh } = useCoverageSnapshot(path, coverageKey, LOAD_FAILED);
+  const { data, status, locked, error, refresh } = useCoverageSnapshot<{ results: Coverage[]; truncated: boolean }>(
+    path,
+    coverageKey,
+    LOAD_FAILED,
+  );
   // Drafts sit beside the snapshot by row id: a refresh, or a row that is gone for a while, never
   // destroys one. Each remembers the version it started from and locks when the snapshot moves on.
   const [drafts, setDrafts] = useState<Record<number, Draft | undefined>>({});
   const [pending, setPending] = useState<Record<number, boolean | undefined>>({});
   const [problems, setProblems] = useState<Record<number, string | undefined>>({});
-  // While a refresh is out or has failed, nothing is written.
-  const blocked = loading || error !== null;
+  // One rule for every write control of a row: the snapshot is not ready, the row is being saved,
+  // its draft started from an older snapshot, or its course has no current syllabus to save against.
+  const isMoved = (row: Coverage) => {
+    const have = drafts[row.id];
+    return have !== undefined && (row.version !== have.base.version || row.current_syllabus_id !== have.base.current);
+  };
+  const isOff = (row: Coverage) =>
+    locked || pending[row.id] === true || isMoved(row) || row.current_syllabus_id === null;
 
   const change = (row: Coverage, patch: Partial<Pick<Draft, "status" | "note">>) => {
     const have = drafts[row.id];
@@ -47,7 +57,7 @@ function Panel({ path, coverageKey }: { path: string; coverageKey: number }) {
     const have = drafts[row.id];
     const base = have?.base ?? baseOf(row);
     const status = have?.status ?? base.status;
-    if (!status || blocked || pending[row.id]) return;
+    if (!status || isOff(row) || base.current === null) return;
     put(setProblems, row.id, undefined);
     put<boolean>(setPending, row.id, true);
     try {
@@ -68,7 +78,7 @@ function Panel({ path, coverageKey }: { path: string; coverageKey: number }) {
     refresh();
   };
 
-  const rows = snapshot?.rows;
+  const rows = data?.results;
   return (
     <section aria-labelledby="coverage-heading" className="panel">
       <h2 id="coverage-heading">Courses</h2>
@@ -77,10 +87,10 @@ function Panel({ path, coverageKey }: { path: string; coverageKey: number }) {
       </p>
       <SnapshotNotices
         noun="courses"
-        loaded={!!snapshot}
-        loading={loading}
+        loaded={!!data}
+        loading={status === "loading"}
         error={error}
-        truncatedCount={snapshot?.truncated ? (rows?.length ?? 0) : null}
+        truncatedCount={data?.truncated ? (rows?.length ?? 0) : null}
         onRetry={refresh}
       />
       {rows && rows.length === 0 && <EmptyState title="No course has been matched to this skill yet." />}
@@ -90,8 +100,10 @@ function Panel({ path, coverageKey }: { path: string; coverageKey: number }) {
           const base = have?.base ?? baseOf(row);
           const status = have?.status ?? base.status;
           const note = have?.note ?? base.note;
-          const moved = have !== undefined && (row.version !== base.version || row.current_syllabus_id !== base.current);
+          const moved = isMoved(row);
           const writing = pending[row.id] === true;
+          const noSyllabus = row.current_syllabus_id === null;
+          const off = isOff(row);
           const offConfirm = (row.check_again || row.out_of_date) && row.current_syllabus_id !== null;
           return (
             <li key={row.id}>
@@ -102,12 +114,13 @@ function Panel({ path, coverageKey }: { path: string; coverageKey: number }) {
               {moved && (
                 <ConflictNotice
                   message="This course was updated while you were editing. Your draft is kept but cannot be saved."
-                  disabled={blocked || writing}
+                  disabled={locked || writing}
                   onReload={() => reload(row)}
                 />
               )}
               {problems[row.id] && <p role="alert">{problems[row.id]}</p>}
-              <fieldset className="form-lock stack" disabled={writing || moved}>
+              {noSyllabus && <p>This course has no current syllabus, so its status cannot be set.</p>}
+              <fieldset className="form-lock stack" disabled={off}>
                 <div className="field-row">
                   <Field label="Status">
                     <select value={status} onChange={(e) => change(row, { status: e.target.value as CoverageStatus })}>
@@ -124,11 +137,11 @@ function Panel({ path, coverageKey }: { path: string; coverageKey: number }) {
                   </Field>
                 </div>
                 <div>
-                  <button type="button" disabled={!status || !have || blocked} onClick={() => void save(row)}>
+                  <button type="button" disabled={off || !status || !have} onClick={() => void save(row)}>
                     Save status
                   </button>
                   {offConfirm && (
-                    <button type="button" disabled={!status || blocked} onClick={() => void save(row)}>
+                    <button type="button" disabled={off || !status} onClick={() => void save(row)}>
                       Confirm against the current syllabus
                     </button>
                   )}

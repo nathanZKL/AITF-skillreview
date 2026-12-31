@@ -70,7 +70,7 @@ describe("the page keeps the coverage refresh while a skill is open", () => {
     await advance(POLL_MS);
     expect(await screen.findByText("Covered", { selector: "span" })).toBeTruthy();
     expect(screen.queryByText("Waiting for the model")).toBeNull();
-    expect(reads).toBe(2);
+    await waitFor(() => expect(reads).toBe(2));
   });
 
   test("an unsaved note in the open panel survives the end of the refresh", async () => {

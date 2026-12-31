@@ -127,9 +127,12 @@ class FakeComplete:
 class FakeEmbed:
     def __init__(self):
         self.calls = []
+        self.before = None
 
     def __call__(self, texts, purpose="embed_text"):
         self.calls.append(list(texts))
+        if self.before:
+            self.before(len(self.calls))
         return [axis(0) for _ in texts]
 
 

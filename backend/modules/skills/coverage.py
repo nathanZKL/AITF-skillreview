@@ -55,8 +55,13 @@ def _skills(department_id):
 
 def department_state(department_id):
     """Changes with the syllabi, model, prompt or skills a refresh depends on."""
-    skills = sorted(f"{s.id}:{skill_sha(s)}" for s in _skills(department_id))
-    parts = [syllabus_index(department_id)["state"], *_matcher(), skills]
+    return _state_of(
+        syllabus_index(department_id)["state"], _matcher(), list(_skills(department_id))
+    )
+
+
+def _state_of(syllabus_state, matcher, skills):
+    parts = [syllabus_state, *matcher, sorted(f"{s.id}:{skill_sha(s)}" for s in skills)]
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
 
@@ -211,15 +216,11 @@ def _adopt(row, syllabus_id):
     return True
 
 
-class NoCurrentSyllabus(Exception):
-    """The course has no current syllabus, so there is nothing to confirm against."""
-
-
 def set_by_person(row_id, version, syllabus, status, note, user):
     """A faculty answer for one pair; a later refresh leaves it alone.
 
-    `syllabus` is the course's current syllabus id the reviewer saw. A course with
-    none cannot be confirmed; a change since then is a conflict; confirming against
+    `syllabus` is the course's current syllabus id the reviewer saw. Any change since
+    then, including the loss of the current syllabus, is a conflict; confirming against
     a newer syllabus than the row's drops the old evidence unless it is still in the
     new text.
     """
@@ -235,9 +236,7 @@ def set_by_person(row_id, version, syllabus, status, note, user):
         current = syllabus_index(row.department_id)["syllabi"]
         by_course = course_map(row.department_id, [row.course_id])
         now = current.get(row.course_id)
-        if now is None:
-            raise NoCurrentSyllabus
-        if row.version != version or syllabus != now:
+        if row.version != version or syllabus != now:  # `now` None never matches
             raise VersionConflict(row_dict(row, current, by_course))
         before = _state(row)
         if row.syllabus_id != now and not _adopt(row, now):
@@ -322,10 +321,12 @@ def _walk(passages, answer_for):
 def _write(execution, department_id, items, unmatch=False):
     """Write pair rows in one transaction from (skill, course, syllabus, values).
 
-    Returns how many pairs were skipped. `unmatch` also clears the matched state in
+    Returns the skill ids with a skipped pair: that pair was ranked against a syllabus
+    since replaced, so its row is not what that ranking says, even if the syllabus is
+    restored later. `unmatch` also clears the matched state in
     that transaction, so it never claims rows that are about to wait.
     """
-    skipped = 0
+    skipped = set()
     with transaction.atomic():
         execution.check_lock()
         if unmatch:
@@ -341,7 +342,7 @@ def _write(execution, department_id, items, unmatch=False):
         current = syllabus_index(department_id)["syllabi"]
         for skill_id, course_id, syllabus_id, values in items:
             if current.get(course_id) != syllabus_id:
-                skipped += 1  # ranked before a replacement; the next refresh redoes it
+                skipped.add(skill_id)  # ranked before a replacement
                 continue
             row = rows.get((skill_id, course_id))
             new = {"syllabus_id": syllabus_id, **values}
@@ -425,16 +426,25 @@ def _cached(skill_hash, matcher, ranked):
     }
 
 
-def _refresh(execution, department_id, start):
-    skills = list(_skills(department_id))
+def _refresh(execution, department_id, skills, matcher):
+    """Refresh every pair; returns {skill id: the syllabus state its rows come from}.
+
+    `skills` and `matcher` are those the start state was made of. A skill's state is
+    None when one of its pairs was skipped at the write.
+    """
     if not skills or not indexed_courses(department_id):
-        return 0
-    matcher = _matcher()
+        return {}
     execution.progress(5, "Embedding the skills")
     vectors = ai.embed([f"{QUERY_PREFIX}{s.name}: {s.description}" for s in skills])
-    items, waiting, caches = [], [], {}
+    items, waiting, caches, states = [], [], {}, {}
     for skill, vector in zip(skills, vectors, strict=True):
-        ranked = rank_courses(department_id, vector)
+        # The ranking and the state it came from are one read.
+        ranked, states[skill.id] = consistent(
+            lambda vector=vector: (
+                rank_courses(department_id, vector),
+                syllabus_index(department_id)["state"],
+            )
+        )
         top = ranked[:TOP_COURSES]
         skill_hash = skill_sha(skill)
         # Skills with the same name and description share one cache and its answers.
@@ -469,12 +479,12 @@ def _refresh(execution, department_id, start):
             return cache[passage["sha256"]]
 
         result = _walk(pair["passages"], answer_for)
-        skipped += _write(
+        skipped |= _write(
             execution,
             department_id,
             [(skill.id, pair["course_id"], pair["syllabus_id"], result)],
         )
-    return skipped
+    return {k: None if k in skipped else v for k, v in states.items()}
 
 
 def _waiting(department_id):
@@ -496,14 +506,19 @@ def execute(job_id, department_id):
         if execution is None:
             return
         # The state the refresh starts from; a change during it queues another one.
-        start = department_state(department_id)
+        index = syllabus_index(department_id)["state"]
+        skills, matcher = list(_skills(department_id)), _matcher()
+        start = _state_of(index, matcher, skills)
         try:
-            skipped = _refresh(execution, department_id, start)
+            states = _refresh(execution, department_id, skills, matcher)
             with transaction.atomic():
                 execution.check_lock()
-                # A skipped pair or a waiting row means the rows are not those of
-                # `start`, even if the state has come back to it: leave it unmatched.
-                clean = not skipped and not _waiting(department_id)
+                # Rows count as those of `start` only if every skill was ranked (and
+                # written) against its syllabi and none waits, even if the state has
+                # come back to `start` since: leave it unmatched otherwise.
+                clean = all(v == index for v in states.values()) and not _waiting(
+                    department_id
+                )
                 CoverageState.objects.update_or_create(
                     department_id=department_id,
                     defaults={

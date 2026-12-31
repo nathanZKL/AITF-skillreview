@@ -540,7 +540,7 @@ describe("an open view", () => {
     await screen.findByRole("progressbar", { name: /new.pdf/ });
     await user.click(within(row("old.pdf")).getByRole("button", { name: /View/ }));
     await screen.findByText("No skill has been matched to this course yet.");
-    expect(calls(mock, "GET", "/api/v2/coverage?department=3&course=1")).toHaveLength(1);
+    await waitFor(() => expect(calls(mock, "GET", "/api/v2/coverage?department=3&course=1")).toHaveLength(1));
 
     // The old file keeps its version; only the course's current syllabus moves to the new one.
     jobStatus = "succeeded";

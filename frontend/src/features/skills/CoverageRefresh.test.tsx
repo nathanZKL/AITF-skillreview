@@ -196,6 +196,35 @@ describe("CoverageRefresh", () => {
       await waitFor(() => expect(cancelled).toEqual(["52"]));
     });
 
+    test("A's cancel is still out when B's cancel fails: A's later failure does not replace B's error", async () => {
+      let failA: (r: Response) => void = () => {};
+      let a = job({ id: 51 });
+      let startedJob = 51;
+      stubApi({
+        "POST /api/v2/coverage/refresh": () => json({ job: startedJob }, 202),
+        "GET /api/v2/jobs/51": () => json(a),
+        "GET /api/v2/jobs/52": () => json(job({ id: 52 })),
+        "POST /api/v2/jobs/51/cancel": () => new Promise<Response>((r) => (failA = r)),
+        "POST /api/v2/jobs/52/cancel": () => json({ error: { code: "x", message: "Cannot cancel B." } }, 400),
+      });
+      render(<Harness />);
+      await click();
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      await user.click(await screen.findByRole("button", { name: "Cancel" }));
+      a = { ...done(), id: 51 };
+      await advance(POLL_MS);
+      await screen.findByText(/Job: succeeded/);
+      startedJob = 52;
+      await click();
+      await screen.findByText(/Job: running/);
+      await user.click(screen.getByRole("button", { name: "Cancel" }));
+      expect((await screen.findByRole("alert")).textContent).toContain("Cannot cancel B.");
+      failA(json({ error: { code: "x", message: "Cannot cancel A." } }, 400));
+      await settle();
+      expect(screen.getByRole("alert").textContent).toContain("Cannot cancel B.");
+      expect(screen.queryByText("Cannot cancel A.")).toBeNull();
+    });
+
     test("a cancel of the job that is shown fails: its error shows, and Cancel is back", async () => {
       stubApi({
         "POST /api/v2/coverage/refresh": () => json({ job: 51 }, 202),

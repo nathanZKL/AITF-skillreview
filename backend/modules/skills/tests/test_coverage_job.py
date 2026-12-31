@@ -478,6 +478,112 @@ def test_a_pair_skipped_for_a_replaced_syllabus_does_not_count_as_matched(
     assert _queued(desk) == 1
 
 
+def _swap_current(desk, course, syllabus_ids):
+    """Make one of the course's syllabi the current one."""
+    syllabus_model = support.model("Syllabus")
+    syllabus_model.objects.filter(course=course).update(is_current=False)
+    syllabus_model.objects.filter(pk=syllabus_ids).update(is_current=True)
+
+
+def test_a_syllabus_ranked_and_written_then_restored_does_not_count_as_matched(
+    desk, python_skill, complete, embed
+):
+    first = three_courses(desk.cs)[0]
+    syllabus_model = support.model("Syllabus")
+    original = syllabus_model.objects.get(course=first, is_current=True)
+    replacement = add_syllabus(desk.cs, first, ["New text."], [0])
+    _swap_current(desk, first, original.pk)
+    # B is current before the skill is ranked, A is back before the last answer.
+    embed.before = lambda n: _swap_current(desk, first, replacement.pk)
+    complete.before = lambda n: (
+        _swap_current(desk, first, original.pk) if n == 3 else None
+    )
+
+    desk.run()
+
+    row = desk.rows(python_skill)["CSCI 1000"]
+    assert row.syllabus_id == replacement.pk
+    assert "waiting" not in desk.statuses(python_skill).values()
+    assert _matched(desk) == ""
+    assert _queued(desk) == 1
+
+
+def test_a_skipped_pair_with_no_waiting_row_does_not_count_as_matched(
+    desk, python_skill, complete, embed, monkeypatch
+):
+    first = three_courses(desk.cs)[0]
+    desk.run()
+    Coverage.objects.update(status="potential gap")  # stale rows the cache would fix
+    syllabus_model = support.model("Syllabus")
+    original = syllabus_model.objects.get(course=first, is_current=True)
+    replacement = add_syllabus(desk.cs, first, ["New text."], [0])
+    _swap_current(desk, first, original.pk)
+    real_rank = coverage.rank_courses
+
+    def rank_then_replace(*args):
+        ranked = real_rank(*args)
+        _swap_current(desk, first, replacement.pk)  # replaced before the write
+        return ranked
+
+    real_write = coverage._write
+
+    def write_then_restore(*args, **kwargs):
+        result = real_write(*args, **kwargs)
+        _swap_current(desk, first, original.pk)  # and back before the end
+        return result
+
+    monkeypatch.setattr(coverage, "rank_courses", rank_then_replace)
+    monkeypatch.setattr(coverage, "_write", write_then_restore)
+
+    desk.run()
+
+    assert "waiting" not in desk.statuses(python_skill).values()
+    assert _matched(desk) == ""
+
+
+def test_a_skill_edited_after_the_state_was_read_is_not_the_one_asked_about(
+    desk, python_skill, complete, embed, monkeypatch
+):
+    three_courses(desk.cs)
+    old = python_skill.description
+    job = desk.refresh().json()["job"]
+    real = coverage._matcher
+    calls = []
+
+    def matcher_then_edit():
+        result = real()
+        if not calls:  # the first read belongs to the start state
+            calls.append(True)
+            type(python_skill).objects.filter(pk=python_skill.pk).update(
+                description="Writing programs."
+            )
+        return result
+
+    monkeypatch.setattr(coverage, "_matcher", matcher_then_edit)
+    embed.before = lambda n: (
+        type(python_skill).objects.filter(pk=python_skill.pk).update(description=old)
+    )
+
+    coverage.execute(job, desk.cs.pk)
+
+    assert {c["skill_description"] for c in complete.calls} == {old}
+    assert _matched(desk) == coverage.department_state(desk.cs.pk)
+
+
+def test_a_prompt_changed_after_the_state_was_read_is_not_the_one_cached(
+    desk, python_skill, complete, embed, monkeypatch
+):
+    three_courses(desk.cs)
+    job = desk.refresh().json()["job"]
+    versions = iter(["a" * 64, "b" * 64, "b" * 64, "b" * 64])
+    monkeypatch.setattr(coverage, "_matcher", lambda: ("model", next(versions)))
+    monkeypatch.setattr(coverage.ai, "stage_model", lambda stage: {"model": "model"})
+
+    coverage.execute(job, desk.cs.pk)
+
+    assert set(MatchCache.objects.values_list("prompt_sha", flat=True)) == {"a" * 64}
+
+
 def test_a_redelivered_running_job_changes_nothing_and_leaves_the_state_unmatched(
     desk, python_skill, complete, embed
 ):

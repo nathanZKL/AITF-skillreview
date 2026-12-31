@@ -413,8 +413,9 @@ def test_the_current_syllabus_is_null_when_the_course_has_none(
     assert rows[0]["current_syllabus_id"] is None
 
 
-def test_confirming_a_course_without_a_current_syllabus_is_refused(
-    desk, python_skill, done
+@pytest.mark.parametrize("stale", [False, True])
+def test_confirming_after_the_current_syllabus_was_removed_is_a_conflict(
+    desk, python_skill, done, stale
 ):
     course, row = done
     support.model("Syllabus").objects.filter(course=course).update(is_current=False)
@@ -424,13 +425,15 @@ def test_confirming_a_course_without_a_current_syllabus_is_refused(
         f"/api/v2/coverage/{row.pk}",
         {
             "status": "potential gap",
-            "version": row.version,
+            "version": row.version + 4 if stale else row.version,
             "syllabus": row.syllabus_id,
         },
     )
 
-    assert response.status_code == 400
-    assert response.json()["error"]["code"] == "no_current_syllabus"
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "version_conflict"
+    current = response.json()["current"]
+    assert (current["id"], current["current_syllabus_id"]) == (row.pk, None)
     after = Coverage.objects.get(pk=row.pk)
     assert (after.version, after.source, after.status) == (row.version, "ai", "covered")
 

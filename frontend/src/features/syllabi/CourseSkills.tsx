@@ -1,20 +1,25 @@
 import { EmptyState } from "../../components/EmptyState";
+import type { Coverage } from "../skills/types";
 import { CoverageDetails } from "../skills/CoverageDetails";
 import { SnapshotNotices } from "../skills/SnapshotNotices";
 import { useCoverageSnapshot } from "../skills/useCoverageSnapshot";
 
 function Skills({ path, refreshKey }: { path: string; refreshKey: number | string }) {
-  const { snapshot, error, loading, refresh } = useCoverageSnapshot(path, refreshKey, "Could not load the skills.");
-  const rows = snapshot?.rows;
+  const { data, status, error, refresh } = useCoverageSnapshot<{ results: Coverage[]; truncated: boolean }>(
+    path,
+    refreshKey,
+    "Could not load the skills.",
+  );
+  const rows = data?.results;
   return (
     <section aria-labelledby="course-skills-heading">
       <h3 id="course-skills-heading">Skills</h3>
       <SnapshotNotices
         noun="skills"
-        loaded={!!snapshot}
-        loading={loading}
+        loaded={!!data}
+        loading={status === "loading"}
         error={error}
-        truncatedCount={snapshot?.truncated ? (rows?.length ?? 0) : null}
+        truncatedCount={data?.truncated ? (rows?.length ?? 0) : null}
         onRetry={refresh}
       />
       {rows && rows.length === 0 && <EmptyState title="No skill has been matched to this course yet." />}

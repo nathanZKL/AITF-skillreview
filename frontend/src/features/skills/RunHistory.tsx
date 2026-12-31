@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { ApiError, VersionConflictError, apiPost } from "../../api/client";
+import { ApiError, VersionConflictError, apiGet, apiPost, type Paged } from "../../api/client";
 import { POLL_MS } from "../../api/useJob";
-import { usePaged } from "../../api/usePaged";
 import { EmptyState } from "../../components/EmptyState";
 import { StatusBadge } from "../../components/StatusBadge";
 import { Table } from "../../components/Table";
 import type { Run } from "./types";
+import { useCoverageSnapshot } from "./useCoverageSnapshot";
 
 const COLUMNS = [
   { label: "Run" },
@@ -24,18 +24,31 @@ type Props = {
 };
 
 function RunList({ departmentId, onStarted, refreshKey }: Props) {
-  const list = usePaged<Run>(`/runs?department=${departmentId}`);
+  // The snapshot is one page of runs, keyed by department and page.
+  const [chosen, setChosen] = useState({ department: departmentId, n: 1 });
+  const page = chosen.department === departmentId ? chosen.n : 1;
+  const path = `/runs?department=${departmentId}${page > 1 ? `&page=${page}` : ""}`;
+  const { data, status, locked, error, refresh } = useCoverageSnapshot<Paged<Run>>(
+    path,
+    refreshKey ?? "",
+    "Could not load the runs.",
+  );
   const [pending, setPending] = useState(false);
-  const [started, setStarted] = useState<Run | null>(null);
+  const [started, setStarted] = useState<{ id: number; source: number } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
+  // The run to hand to the page once the refreshed snapshot is in: followed by what that read shows.
+  const follow = useRef<number | null>(null);
   // Bumped when the department changes or the list unmounts, so a reply for the old one is ignored.
   const gen = useRef(0);
-  const { reload } = list;
-  const results = list.data?.results ?? [];
+  const results = data?.results ?? [];
   const running = results.some((r) => r.status === "running");
+  // One rule for every write control: the snapshot is not ready, or a write is out. Paging waits
+  // for a write too, so a reply never lands beside another page.
+  const off = locked || pending;
 
   useEffect(() => {
     gen.current += 1;
+    follow.current = null;
     setPending(false);
     setStarted(null);
     setProblem(null);
@@ -45,19 +58,31 @@ function RunList({ departmentId, onStarted, refreshKey }: Props) {
     };
   }, [departmentId]);
 
-  const seenKey = useRef(refreshKey);
-  useEffect(() => {
-    if (seenKey.current === refreshKey) return;
-    seenKey.current = refreshKey;
-    reload();
-  }, [refreshKey, reload]);
-
   // A run in progress changes the list, so read it again until none is running.
   useEffect(() => {
     if (!running) return;
-    const timer = setTimeout(reload, POLL_MS);
+    const timer = setTimeout(refresh, POLL_MS);
     return () => clearTimeout(timer);
-  }, [running, results, reload]);
+  }, [running, data, refresh]);
+
+  useEffect(() => {
+    const id = follow.current;
+    if (id === null || status !== "ready" || !data) return;
+    follow.current = null;
+    const listed = data.results.find((r) => r.id === id);
+    if (listed) return onStarted?.(listed);
+    const mine = gen.current;
+    apiGet<Run>(`/runs/${id}`).then(
+      (fresh) => mine === gen.current && onStarted?.(fresh),
+      (e: unknown) => mine === gen.current && setProblem(e instanceof ApiError ? e.message : "Could not read the run."),
+    );
+  }, [status, data, onStarted]);
+
+  const goTo = (n: number) => {
+    setProblem(null);
+    setStarted(null);
+    setChosen({ department: departmentId, n });
+  };
 
   const rescore = async (source: Run) => {
     const mine = gen.current;
@@ -67,15 +92,18 @@ function RunList({ departmentId, onStarted, refreshKey }: Props) {
     try {
       const next = await apiPost<Run>(`/runs/${source.id}/rescore`);
       if (mine !== gen.current) return;
-      setStarted(next);
-      reload();
-      onStarted?.(next);
+      setStarted({ id: next.id, source: source.id });
+      follow.current = next.id;
+      refresh();
     } catch (e) {
       if (mine !== gen.current) return;
       setProblem(e instanceof ApiError ? e.message : "Could not re-score the run.");
-      // Another run is active: follow that one, if it is this department's.
-      if (e instanceof VersionConflictError && (e.current as Run | undefined)?.department === departmentId)
-        onStarted?.(e.current as Run);
+      if (e instanceof VersionConflictError) {
+        // Another run is active. The reply only says which one: the page is read again and shows it.
+        const active = e.current as Run | undefined;
+        if (active?.department === departmentId) follow.current = active.id;
+        refresh();
+      }
     } finally {
       if (mine === gen.current) setPending(false);
     }
@@ -83,16 +111,22 @@ function RunList({ departmentId, onStarted, refreshKey }: Props) {
 
   return (
     <>
-      {list.error && <p role="alert">{list.error}</p>}
+      {error && (
+        <div role="alert">
+          <p>{error}</p>
+          <button type="button" onClick={refresh}>
+            Retry
+          </button>
+        </div>
+      )}
       {problem && <p role="alert">{problem}</p>}
       {started && (
         <p role="status">
-          Started run #{started.id}
-          {started.source_run != null && `, a re-score of run #${started.source_run}`}.
+          Started run #{started.id}, a re-score of run #{started.source}.
         </p>
       )}
-      {list.loading && <p className="loading">Loading runs…</p>}
-      {list.data && results.length === 0 && <EmptyState title="No runs yet." />}
+      {!data && status === "loading" && <p className="loading">Loading runs…</p>}
+      {data && results.length === 0 && <EmptyState title="No runs yet." />}
       {results.length > 0 && (
         <Table caption="Runs" columns={COLUMNS}>
           {results.map((r) => (
@@ -109,7 +143,7 @@ function RunList({ departmentId, onStarted, refreshKey }: Props) {
               <td className="num">{r.settings.version}</td>
               <td>
                 {r.status === "succeeded" && (
-                  <button type="button" disabled={pending} onClick={() => void rescore(r)}>
+                  <button type="button" disabled={off} onClick={() => void rescore(r)}>
                     Re-score with current settings
                   </button>
                 )}
@@ -118,12 +152,12 @@ function RunList({ departmentId, onStarted, refreshKey }: Props) {
           ))}
         </Table>
       )}
-      {list.data && (list.data.previous || list.data.next) && (
+      {data && (data.previous || data.next) && (
         <p>
-          <button type="button" disabled={!list.data.previous} onClick={() => list.setPage(list.page - 1)}>
+          <button type="button" disabled={pending || !data.previous} onClick={() => goTo(page - 1)}>
             Previous page
           </button>{" "}
-          <button type="button" disabled={!list.data.next} onClick={() => list.setPage(list.page + 1)}>
+          <button type="button" disabled={pending || !data.next} onClick={() => goTo(page + 1)}>
             Next page
           </button>
         </p>

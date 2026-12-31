@@ -103,15 +103,9 @@ class CoverageViewSet(ApiViewMixin, GenericViewSet):
                     {"note": [f"Give at most {NOTE_LIMIT} characters."]}
                 )
             editing.check_text("note", note)
-        try:
-            done = coverage.set_by_person(
-                row.pk, version, syllabus, status, note, request.user
-            )
-        except coverage.NoCurrentSyllabus:
-            raise ValidationError(
-                {"detail": "The course has no current syllabus to confirm against."},
-                code="no_current_syllabus",
-            ) from None
+        done = coverage.set_by_person(
+            row.pk, version, syllabus, status, note, request.user
+        )
         return Response(done)
 
 
