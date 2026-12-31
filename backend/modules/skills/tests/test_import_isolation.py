@@ -11,8 +11,11 @@ import modules.skills.services as services
 
 for name in ("tag", "score", "compare", "SkillDef", "SkillCounts", "load_config"):
     assert hasattr(services, name), name
+for name in ("skills_for", "skill_evidence"):
+    assert hasattr(services, name), name
 assert "django" not in sys.modules, "django was imported"
-for name in ("modules.skills.pipeline", "modules.skills.models"):
+for name in ("pipeline", "models", "queries", "editing"):
+    name = "modules.skills." + name
     assert name not in sys.modules, name + " was imported"
 """
 

@@ -89,11 +89,8 @@ class ExportViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericVie
         return self.get_paginated_response(self.get_serializer(page, many=True).data)
 
     def create(self, request):
-        try:
-            data = request.data
-        except RecursionError:
-            # Python's JSON parser gives up on very deep nesting.
-            raise _invalid("invalid_params", "params are nested too deeply.") from None
+        # The shared parser refuses bodies nested past its limit with parse_error.
+        data = request.data
         data = data if isinstance(data, dict) else {}
         department = department_param(data.get("department"), request.user)
         kind, fmt = data.get("kind"), data.get("format")

@@ -45,10 +45,10 @@ type Mock = ReturnType<typeof stubApi>;
 const calls = (mock: Mock, method: string, url: string) =>
   mock.mock.calls.filter(([u, init]) => String(u) === url && (init?.method ?? "GET") === method);
 
-const renderPage = () =>
+const renderPage = (entry = "/skills") =>
   render(
     <AuthProvider>
-      <MemoryRouter initialEntries={["/skills"]}>
+      <MemoryRouter initialEntries={[entry]}>
         <SkillsPage />
       </MemoryRouter>
     </AuthProvider>,
@@ -192,7 +192,7 @@ const cellTexts = (row: HTMLElement) =>
 const tableRows = () =>
   within(screen.getByRole("table")).getAllByRole("row").slice(1).map(cellTexts);
 
-const PYTORCH_ROW = ["4", "PyTorch", "0.26", "0.03", "0.50 (not enough data)", "0.50", "0.00"];
+const PYTORCH_ROW = ["1", "PyTorch", "0.26", "0.03", "0.50 (not enough data)", "0.50", "0.00"];
 const KUBERNETES_ROW = ["—", "Kubernetes", "—", "—", "—", "—", "—"];
 
 const pickMechanics = (user: ReturnType<typeof userEvent.setup>) =>
@@ -278,7 +278,7 @@ describe("SkillsPage", () => {
       ["—", "PyTorch", "—", "—", "—", "—", "—"],
       KUBERNETES_ROW,
     ]);
-    expect(startButton().disabled).toBe(false);
+    expect(startButton().matches(":disabled")).toBe(false);
   });
 
   test("follows next to load every skills page, in order", async () => {
@@ -306,10 +306,10 @@ describe("SkillsPage", () => {
     renderPage();
     await waitFor(() => expect(calls(mock, "GET", RUNS_3)).toHaveLength(1));
 
-    expect(startButton().disabled).toBe(true);
+    expect(startButton().matches(":disabled")).toBe(true);
     await act(async () => finishRuns(json(page([]))));
     await screen.findByText("No run yet.");
-    expect(startButton().disabled).toBe(false);
+    expect(startButton().matches(":disabled")).toBe(false);
 
     await user.click(startButton());
 
@@ -382,7 +382,7 @@ describe("SkillsPage", () => {
     expect(screen.getByRole("table", { name: "Skills by priority" })).toBeTruthy();
     expect(screen.getAllByRole("columnheader")).toHaveLength(7);
     expect(startButton().type).toBe("button");
-    expect(startButton().disabled).toBe(false);
+    expect(startButton().matches(":disabled")).toBe(false);
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   });
 
@@ -405,7 +405,7 @@ describe("SkillsPage", () => {
     const link = within(alert).getByRole("link", { name: "Edit job sources in Settings" });
     expect(link.getAttribute("href")).toBe("/settings");
     expect(calls(mock, "POST", "/api/v2/runs")).toHaveLength(1);
-    expect(startButton().disabled).toBe(false);
+    expect(startButton().matches(":disabled")).toBe(false);
   });
 });
 
@@ -431,7 +431,7 @@ describe("SkillsPage Start run and polling", () => {
       renderPage();
       await screen.findByRole("region", { name: "Latest run" });
       expect(region().textContent).toContain("Status: succeeded");
-      expect(startButton().disabled).toBe(false);
+      expect(startButton().matches(":disabled")).toBe(false);
 
       await user.click(startButton());
 
@@ -440,7 +440,7 @@ describe("SkillsPage Start run and polling", () => {
       expect(screen.getByText(/Job: running/)).toBeTruthy();
       expect(screen.getByText(/Collected 2 of 5 sources/)).toBeTruthy();
       expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
-      expect(startButton().disabled).toBe(true);
+      expect(startButton().matches(":disabled")).toBe(true);
       expect(region().textContent).toContain("Status: running");
 
       const posts = calls(mock, "POST", "/api/v2/runs");
@@ -473,7 +473,7 @@ describe("SkillsPage Start run and polling", () => {
     expect(await screen.findByText(/Job: running/)).toBeTruthy();
     expect(calls(mock, "GET", JOB_41)).toHaveLength(1);
     expect(screen.getByRole("progressbar", { name: "Run progress" })).toBeTruthy();
-    expect(startButton().disabled).toBe(true);
+    expect(startButton().matches(":disabled")).toBe(true);
     expect(calls(mock, "POST", "/api/v2/runs")).toHaveLength(0);
   });
 
@@ -540,7 +540,7 @@ describe("SkillsPage Start run and polling", () => {
       );
       expect(screen.queryByRole("progressbar")).toBeNull();
       expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
-      expect(startButton().disabled).toBe(false);
+      expect(startButton().matches(":disabled")).toBe(false);
 
       const jobCalls = calls(mock, "GET", JOB_41).length;
       await tick(5 * POLL_MS);
@@ -588,7 +588,7 @@ describe("SkillsPage Start run and polling", () => {
     expect(tableRows().map((r) => r[1])).toEqual(["PyTorch", "Kubernetes"]);
   });
 
-  test("a run detail that arrives after unmount fetches no skills", async () => {
+  test("a run detail that arrives after unmount fetches nothing more", async () => {
     let finishRun: (res: Response) => void = () => {};
     const { mock } = runningScene(
       { job: job({ status: "succeeded", progress: 100 }) },
@@ -601,12 +601,15 @@ describe("SkillsPage Start run and polling", () => {
     );
     const { unmount } = renderPage();
     await waitFor(() => expect(calls(mock, "GET", RUN_12)).toHaveLength(1));
+    // The succeeded job refreshes the list at once, without waiting for the run detail.
+    await waitFor(() => expect(calls(mock, "GET", SKILLS_3)).toHaveLength(2));
 
     unmount();
+    const before = mock.mock.calls.length;
     await act(async () => finishRun(json(run())));
     await tick(100);
 
-    expect(calls(mock, "GET", SKILLS_3)).toHaveLength(1);
+    expect(mock.mock.calls.length).toBe(before);
   });
 
   test("a skills refresh stops following next after unmount", async () => {
@@ -650,7 +653,7 @@ describe("SkillsPage Start run and polling", () => {
     expect(calls(mock, "GET", JOB_41).length).toBeGreaterThanOrEqual(1);
     expect(region().textContent).toContain("Status: running");
     expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
-    expect(startButton().disabled).toBe(true);
+    expect(startButton().matches(":disabled")).toBe(true);
   });
 
   test("a late first skills load does not replace the scores from a finished run's refresh", async () => {
@@ -695,14 +698,14 @@ describe("SkillsPage Start run and polling", () => {
     await waitFor(() => expect(skillCalls).toBe(2));
     await waitFor(() => expect(region().textContent).toContain("Status: succeeded"));
 
-    expect(startButton().disabled).toBe(true);
+    expect(startButton().matches(":disabled")).toBe(true);
     await user.click(startButton());
     expect(calls(mock, "POST", "/api/v2/runs")).toHaveLength(0);
 
     await act(async () => finishRefresh(json(page([PYTORCH, KUBERNETES]))));
 
     await waitFor(() => expect(tableRows()).toEqual([PYTORCH_ROW, KUBERNETES_ROW]));
-    expect(startButton().disabled).toBe(false);
+    expect(startButton().matches(":disabled")).toBe(false);
   });
 
   test("Start run is disabled while its POST is pending, so a double click sends one POST", async () => {
@@ -722,7 +725,7 @@ describe("SkillsPage Start run and polling", () => {
     await user.click(startButton());
 
     expect(calls(mock, "POST", "/api/v2/runs")).toHaveLength(1);
-    expect(startButton().disabled).toBe(true);
+    expect(startButton().matches(":disabled")).toBe(true);
     await act(async () => finishPost(json(RUNNING, 201)));
     expect(await screen.findByText(/Job: running/)).toBeTruthy();
     expect(calls(mock, "POST", "/api/v2/runs")).toHaveLength(1);
@@ -794,7 +797,7 @@ describe("SkillsPage Start run and polling", () => {
     expect((await screen.findByRole("alert")).textContent).toContain("Skills are down.");
     expect(region().textContent).toContain("Status: succeeded");
     expect(screen.getByText(/Job: succeeded/)).toBeTruthy();
-    expect(startButton().disabled).toBe(false);
+    expect(startButton().matches(":disabled")).toBe(false);
   });
 
   test("a lost worker stops polling, shows the failed job and its message, and re-enables Start run", async () => {
@@ -806,7 +809,7 @@ describe("SkillsPage Start run and polling", () => {
     expect(screen.getByText(/The worker stopped\./)).toBeTruthy();
     await waitFor(() => expect(calls(mock, "GET", RUN_12)).toHaveLength(1));
     expect(region().textContent).toContain("Status: running");
-    expect(startButton().disabled).toBe(false);
+    expect(startButton().matches(":disabled")).toBe(false);
     expect(screen.queryByRole("progressbar")).toBeNull();
 
     const jobCalls = calls(mock, "GET", JOB_41).length;
@@ -828,7 +831,7 @@ describe("SkillsPage Start run and polling", () => {
     );
     renderPage();
     expect((await screen.findByRole("alert")).textContent).toContain("Jobs are down.");
-    await waitFor(() => expect(startButton().disabled).toBe(false));
+    await waitFor(() => expect(startButton().matches(":disabled")).toBe(false));
 
     await user.click(startButton());
 
@@ -836,7 +839,7 @@ describe("SkillsPage Start run and polling", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("progressbar", { name: "Run progress" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeTruthy();
-    expect(startButton().disabled).toBe(true);
+    expect(startButton().matches(":disabled")).toBe(true);
 
     s.run = run({ posting_count: 2300 });
     s.skills = [skill({ score: score({ rank: 1, total: 0.9 }) }), KUBERNETES];
@@ -846,7 +849,7 @@ describe("SkillsPage Start run and polling", () => {
     await waitFor(() => expect(region().textContent).toContain("Postings: 2300"));
     await waitFor(() => expect(tableRows()[0][0]).toBe("1"));
     expect(calls(mock, "GET", SKILLS_3)).toHaveLength(2);
-    expect(startButton().disabled).toBe(false);
+    expect(startButton().matches(":disabled")).toBe(false);
   });
 
   test("unmounting stops polling", async () => {
@@ -1062,5 +1065,97 @@ describe("SkillsPage Start run and polling", () => {
       expect(screen.getByText("No run yet.")).toBeTruthy();
       expect(screen.queryByRole("alert")).toBeNull();
     });
+
+    test("a late skills refresh after a create does not replace the other department's list", async () => {
+      const user = setup();
+      const created = skill({ id: 91, key: "docker", name: "Docker", score: null });
+      let skillCalls = 0;
+      let finishRefresh: (res: Response) => void = () => {};
+      scene(
+        { user: me([CS, ME]), runs: [] },
+        {
+          ...meExtras(),
+          [`GET ${SKILLS_3}`]: () =>
+            skillCalls++ === 0
+              ? json(page([PYTORCH]))
+              : new Promise<Response>((resolve) => {
+                  finishRefresh = resolve;
+                }),
+          "POST /api/v2/skills": () => json(created, 201),
+          "GET /api/v2/skills/91": () => json(created),
+          "GET /api/v2/skills/91/scores": () => json(page([])),
+          "GET /api/v2/skills/91/evidence": () => json({ run: null, count: 0, next: null, previous: null, results: [], courses: [] }),
+          "GET /api/v2/suggestions?item_type=skill&item_id=91&status=pending": () => json(page([])),
+        },
+      );
+      renderPage();
+      await screen.findByText("PyTorch");
+      await user.click(screen.getByRole("button", { name: "New skill" }));
+      await user.type(within(screen.getByRole("dialog")).getByLabelText("Name"), "Docker");
+      await user.click(screen.getByRole("button", { name: "Create skill" }));
+      await waitFor(() => expect(skillCalls).toBe(2));
+
+      await pickMechanics(user);
+      await screen.findByText("CAD");
+      await act(async () => finishRefresh(json(page([PYTORCH, created]))));
+      await flush();
+
+      expect(tableRows()).toHaveLength(1);
+      expect(screen.getByText("CAD")).toBeTruthy();
+    });
+
+    test("a create that finishes after the department changed opens nothing and refreshes nothing", async () => {
+      const user = setup();
+      let finishPost: (res: Response) => void = () => {};
+      const { mock } = scene(
+        { user: me([CS, ME]), runs: [] },
+        {
+          ...meExtras(),
+          "POST /api/v2/skills": () =>
+            new Promise<Response>((resolve) => {
+              finishPost = resolve;
+            }),
+        },
+      );
+      renderPage();
+      await screen.findByText("PyTorch");
+      await user.click(screen.getByRole("button", { name: "New skill" }));
+      await user.type(within(screen.getByRole("dialog")).getByLabelText("Name"), "Docker");
+      await user.click(screen.getByRole("button", { name: "Create skill" }));
+      await waitFor(() => expect(calls(mock, "POST", "/api/v2/skills")).toHaveLength(1));
+
+      await pickMechanics(user);
+      await screen.findByText("CAD");
+      await act(async () => finishPost(json(skill({ id: 91, key: "docker", name: "Docker", score: null }), 201)));
+      await flush();
+
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(screen.queryByRole("heading", { name: "Docker", level: 2 })).toBeNull();
+      expect(calls(mock, "GET", SKILLS_3)).toHaveLength(1);
+      expect(tableRows()).toHaveLength(1);
+    });
+  });
+
+  test("a run that finishes while a skill is open reloads that skill, its history and evidence", async () => {
+    const { s, mock } = runningScene(
+      {},
+      {
+        "GET /api/v2/skills/88": () => json(PYTORCH),
+        "GET /api/v2/skills/88/scores": () => json(page([PYTORCH.score])),
+        "GET /api/v2/skills/88/evidence": () => json({ run: 12, count: 0, next: null, previous: null, results: [], courses: [] }),
+        "GET /api/v2/suggestions?item_type=skill&item_id=88&status=pending": () => json(page([])),
+      },
+    );
+    renderPage("/skills?department=3&skill=88");
+    await screen.findByRole("heading", { name: "PyTorch", level: 2 });
+    expect(calls(mock, "GET", "/api/v2/skills/88")).toHaveLength(1);
+
+    s.run = run({ posting_count: 2300 });
+    s.job = job({ status: "succeeded", progress: 100 });
+    await tick(POLL_MS + 100);
+
+    await waitFor(() => expect(calls(mock, "GET", "/api/v2/skills/88")).toHaveLength(2));
+    expect(calls(mock, "GET", "/api/v2/skills/88/scores")).toHaveLength(2);
+    expect(calls(mock, "GET", "/api/v2/skills/88/evidence")).toHaveLength(2);
   });
 });

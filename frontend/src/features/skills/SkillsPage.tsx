@@ -1,14 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { apiGet, apiPost } from "../../api/client";
 import { isActive, useJob } from "../../api/useJob";
 import { useDepartment } from "../../app/department";
 import { DepartmentSelect } from "../../components/DepartmentSelect";
+import { Dialog } from "../../components/Dialog";
+import { Field } from "../../components/Field";
 import { JobProgress } from "../../components/JobProgress";
 import { Page as PageLayout } from "../../components/Page";
 import { StatusBadge } from "../../components/StatusBadge";
 import { Table } from "../../components/Table";
-import type { Page, Run, Skill } from "./types";
+import { SkillDetail } from "./SkillDetail";
+import { allPages } from "./paging";
+import { SkillForm } from "./SkillForm";
+import { STATUSES, type Page, type Run, type Skill } from "./types";
 
 export { POLL_MS } from "../../api/useJob";
 
@@ -25,26 +30,30 @@ const COLUMNS = [
 const message = (e: unknown, fallback: string) => (e instanceof Error ? e.message : fallback);
 
 // The table is one ranked list, so follow `next` to the last page, unless the caller is gone.
-async function allSkills(departmentId: number, isActive: () => boolean): Promise<Skill[]> {
-  const skills: Skill[] = [];
-  let path: string | null = `/skills?department=${departmentId}`;
-  while (path && isActive()) {
-    const page: Page<Skill> = await apiGet<Page<Skill>>(path);
-    skills.push(...page.results);
-    // `next` is an absolute URL; apiGet takes the path under /api/v2.
-    const next = page.next ? new URL(page.next, window.location.origin) : null;
-    path = next && next.pathname.replace(/^\/api\/v2/, "") + next.search;
-  }
-  return skills;
-}
+const allSkills = (departmentId: number, isActive: () => boolean) =>
+  allPages<Skill>(`/skills?department=${departmentId}`, isActive);
 
-function SkillRow({ skill }: { skill: Skill }) {
+// The override sits next to the computed total, so both numbers stay visible.
+const totalText = (s: Skill["score"]) =>
+  !s
+    ? DASH
+    : s.override_total == null
+      ? s.total.toFixed(2)
+      : `${s.override_total.toFixed(2)} (computed ${s.total.toFixed(2)})`;
+
+const matches = (skill: Skill, status: string, text: string) =>
+  (status === "" || skill.status === status) &&
+  [skill.name, skill.key, ...skill.aliases].some((v) => v.toLowerCase().includes(text.toLowerCase()));
+
+function SkillRow({ skill, rank, to }: { skill: Skill; rank: number | undefined; to: string }) {
   const s = skill.score;
   return (
     <tr>
-      <td className="num">{s ? s.rank : DASH}</td>
-      <td>{skill.name}</td>
-      <td className="num">{s ? s.total.toFixed(2) : DASH}</td>
+      <td className="num">{rank ?? DASH}</td>
+      <td>
+        <Link to={to}>{skill.name}</Link>
+      </td>
+      <td className="num">{totalText(s)}</td>
       <td className="num">{s ? s.demand.toFixed(2) : DASH}</td>
       <td className="num">{s ? `${s.growth.toFixed(2)} (${s.growth_label})` : DASH}</td>
       <td className="num">{s ? s.gap.toFixed(2) : DASH}</td>
@@ -87,6 +96,11 @@ function LatestRun({ run }: { run: Run }) {
 
 export function SkillsPage() {
   const { departmentId, withDepartment } = useDepartment();
+  const [params, setParams] = useSearchParams();
+  const { pathname } = useLocation();
+  const [statusFilter, setStatusFilter] = useState("");
+  const [textFilter, setTextFilter] = useState("");
+  const [creating, setCreating] = useState(false);
   const [skills, setSkills] = useState<Skill[] | null>(null);
   // undefined until the runs list arrives; null when the department has no run.
   const [run, setRun] = useState<Run | null | undefined>(undefined);
@@ -99,16 +113,49 @@ export function SkillsPage() {
   // Kept apart from `error` so a successful refresh can clear it without hiding other errors.
   const [skillsError, setSkillsError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   // Start run waits for the first load, so a late runs list cannot replace a started run.
   const [loading, setLoading] = useState(true);
   // Bumped on every department load, so a Start run or Cancel that finishes after a switch is ignored.
   const loadCount = useRef(0);
+  // Bumped by every skills read that may replace the list; only the newest one is applied.
+  const skillsRead = useRef(0);
+  // Told to the open skill when a run ends, so its score, history and evidence are read again.
+  const [rescored, setRescored] = useState(0);
+  const shownDepartment = useRef<number | undefined>(undefined);
+  // Bumped when the New skill dialog closes, another skill is opened, the department changes or the
+  // page is left; a create that was started before any of these must not navigate or refresh.
+  const createGen = useRef(0);
+  // False once the page is left, so a late write reply cannot start a list read.
+  const alive = useRef(true);
+
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      createGen.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (departmentId === undefined) return;
+    // An open skill belongs to the department it was opened in.
+    if (shownDepartment.current !== undefined && shownDepartment.current !== departmentId)
+      setParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("skill");
+          return next;
+        },
+        { replace: true },
+      );
+    shownDepartment.current = departmentId;
     let active = true;
     loadCount.current += 1;
+    skillsRead.current += 1;
+    createGen.current += 1;
+    setCreating(false);
     setSkills(null);
     setRun(undefined);
     setFollowed(null);
@@ -150,29 +197,37 @@ export function SkillsPage() {
     };
   }, [departmentId]);
 
-  // On a final job: fetch the run, refresh the scores of a succeeded one, then stop watching.
+  // On a final job the run detail reads again; on a succeeded one, the open skill and the list too,
+  // each on its own, so a failing run read cannot leave old scores on screen. Watching (which blocks
+  // Start run) stops once every read has settled.
   useEffect(() => {
     // After a switch this effect runs once more with the old run before it is cleared.
     if (!watching || !followed || followed.department !== departmentId) return;
     if (!job || isActive(job)) return;
     let active = true;
-    void (async () => {
-      try {
-        const finished = await apiGet<Run>(`/runs/${followed.id}`);
-        if (!active) return;
-        setRun(finished);
-        if (finished.status === "succeeded") {
-          const rescored = await allSkills(followed.department, () => active);
-          if (!active) return;
-          setSkills(rescored);
-          setSkillsError(null);
-        }
-      } catch (e) {
-        if (!active) return;
-        setError(message(e, "Could not follow the run."));
-      }
-      setWatching(false);
-    })();
+    const reads: Promise<unknown>[] = [
+      apiGet<Run>(`/runs/${followed.id}`).then(
+        (finished) => active && setRun(finished),
+        (e: unknown) => active && setError(message(e, "Could not follow the run.")),
+      ),
+    ];
+    if (job.status === "succeeded") {
+      setRescored((n) => n + 1);
+      const read = ++skillsRead.current;
+      // A department switch or a newer refresh bumps the counter, and a left page clears `alive`.
+      const fresh = () => alive.current && read === skillsRead.current;
+      reads.push(
+        allSkills(followed.department, fresh).then(
+          (latest) => {
+            if (!fresh()) return;
+            setSkills(latest);
+            setSkillsError(null);
+          },
+          (e: unknown) => fresh() && setSkillsError(message(e, "Could not load skills.")),
+        ),
+      );
+    }
+    void Promise.all(reads).then(() => active && setWatching(false));
     return () => {
       active = false;
     };
@@ -199,16 +254,81 @@ export function SkillsPage() {
   };
 
   const cancel = async () => {
+    if (cancelling) return;
     const load = loadCount.current;
+    setCancelling(true);
     try {
       await cancelJob();
     } catch (e) {
       if (load === loadCount.current) setError(message(e, "Could not cancel the run."));
+    } finally {
+      if (alive.current) setCancelling(false);
     }
   };
 
   // A watched run blocks Start until it is finished, so a new start cannot drop the run detail or
   // the skills refresh of a succeeded job. A failed or cancelled job can be restarted at once.
+  const skillParam = Number(params.get("skill"));
+  const openId = Number.isInteger(skillParam) && skillParam > 0 ? skillParam : null;
+  // Links keep every query parameter (the department) and only add or drop `skill`.
+  const linkWith = (id: number | null) => {
+    const next = new URLSearchParams(params);
+    if (id === null) next.delete("skill");
+    else next.set("skill", String(id));
+    const query = next.toString();
+    return query ? `${pathname}?${query}` : pathname;
+  };
+
+  // Ignored when the department has changed since the caller was built, or a newer read started.
+  const refreshSkills = () => {
+    if (!alive.current || departmentId === undefined || departmentId !== shownDepartment.current) return;
+    const load = loadCount.current;
+    const read = ++skillsRead.current;
+    const fresh = () => alive.current && load === loadCount.current && read === skillsRead.current;
+    allSkills(departmentId, fresh).then(
+      (latest) => {
+        if (fresh()) {
+          setSkills(latest);
+          setSkillsError(null);
+        }
+      },
+      (e: unknown) => {
+        if (fresh()) setSkillsError(message(e, "Could not load skills."));
+      },
+    );
+  };
+
+  // Another skill, another department, a closed dialog or a left page: the reply is no longer wanted.
+  useEffect(() => {
+    createGen.current += 1;
+  }, [openId]);
+
+  const closeCreate = () => {
+    createGen.current += 1;
+    setCreating(false);
+  };
+
+  const createSkill = async (payload: Record<string, unknown>) => {
+    const gen = createGen.current;
+    const created = await apiPost<Skill>("/skills", { department: departmentId, ...payload });
+    if (gen !== createGen.current) return;
+    setCreating(false);
+    refreshSkills();
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set("skill", String(created.id));
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
+  // The rank is the position among scored skills in the whole server-ordered list, before filtering.
+  const ranks = new Map<number, number>();
+  skills?.forEach((s) => s.score && ranks.set(s.id, ranks.size + 1));
+  const shown = skills?.filter((s) => matches(s, statusFilter, textFilter)) ?? [];
+
   const restartable = job?.status === "failed" || job?.status === "cancelled";
   const busy = starting || (watching && !jobError && !restartable);
 
@@ -219,6 +339,9 @@ export function SkillsPage() {
       actions={
         <>
           <DepartmentSelect />
+          <button type="button" disabled={departmentId === undefined} onClick={() => setCreating(true)}>
+            New skill
+          </button>
           <button
             type="button"
             className="button-primary"
@@ -238,14 +361,47 @@ export function SkillsPage() {
           {startError} <Link to={withDepartment("/settings")}>Edit job sources in Settings</Link>
         </div>
       )}
-      {job && <JobProgress job={job} label="Run progress" onCancel={() => void cancel()} />}
-      {run ? <LatestRun run={run} /> : run === null && <p>No run yet.</p>}
-      {skills && (
-        <Table caption="Skills by priority" columns={COLUMNS}>
-          {skills.map((s) => (
-            <SkillRow key={s.id} skill={s} />
-          ))}
-        </Table>
+      {job && <JobProgress job={job} label="Run progress" onCancel={() => void cancel()} cancelling={cancelling} />}
+      <Dialog open={creating} title="New skill" onClose={closeCreate}>
+        <SkillForm submitLabel="Create skill" onSubmit={createSkill} />
+      </Dialog>
+      {openId !== null ? (
+        <SkillDetail
+          key={openId}
+          skillId={openId}
+          backTo={linkWith(null)}
+          onChanged={refreshSkills}
+          rescoreKey={rescored}
+        />
+      ) : (
+        <>
+          {run ? <LatestRun run={run} /> : run === null && <p>No run yet.</p>}
+          {skills && (
+            <>
+              <div className="field-row">
+                <Field label="Status">
+                  <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+                    <option value="">All</option>
+                    {STATUSES.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                <Field label="Search skills" hint="Name, key or alias.">
+                  <input type="search" value={textFilter} onChange={(e) => setTextFilter(e.target.value)} />
+                </Field>
+              </div>
+              {skills.length > 0 && shown.length === 0 && <p>No skills match.</p>}
+              <Table caption="Skills by priority" columns={COLUMNS}>
+                {shown.map((s) => (
+                  <SkillRow key={s.id} skill={s} rank={ranks.get(s.id)} to={linkWith(s.id)} />
+                ))}
+              </Table>
+            </>
+          )}
+        </>
       )}
     </PageLayout>
   );

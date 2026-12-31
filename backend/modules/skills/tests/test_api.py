@@ -21,8 +21,15 @@ SKILL_SHAPE = {
     "status",
     "version",
     "score",
+    "expert",
+    "edited",
+    "dimension",
+    "target_level",
+    "target_depth",
+    "actions",
 }
 SCORE_SHAPE = {
+    "id",
     "run",
     "scored_at",
     "demand",
@@ -32,6 +39,11 @@ SCORE_SHAPE = {
     "total",
     "rank",
     "growth_label",
+    "override_total",
+    "override_reason",
+    "override_by",
+    "override_at",
+    "version",
 }
 
 

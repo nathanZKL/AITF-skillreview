@@ -114,3 +114,67 @@ def test_other_errors_use_the_envelope(access):
     assert response.data["error"]["code"] == "department_required"
     assert response.data["error"]["message"] == "A department is required."
     assert "current" not in response.data
+
+
+class _Echo(ApiViewMixin, APIView):
+    def post(self, request):
+        return Response({"ok": request.data is not None})
+
+
+def _post(access, body, content_type="application/json"):
+    request = APIRequestFactory().post("/probe", body, content_type=content_type)
+    force_authenticate(request, user=access["faculty"])
+    return _Echo.as_view()(request)
+
+
+def _nested(depth):
+    return "[" * depth + "]" * depth
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _nested(12000),
+        _nested(33),
+        '{"a": ' + _nested(32) + "}",
+        '{"a": NaN}',
+        '{"a": -Infinity}',
+        '{"a": ' + "9" * 5000 + "}",
+        '{"a": "' + "x" * 1_048_577 + '"}',
+        "{not json",
+    ],
+    ids=[
+        "12000-nested",
+        "depth-33",
+        "depth-33-in-object",
+        "nan",
+        "infinity",
+        "huge-int",
+        "over-1mb",
+        "malformed",
+    ],
+)
+def test_json_breaking_a_limit_is_a_400_in_the_envelope(access, body):
+    response = _post(access, body)
+    assert response.status_code == 400
+    assert set(response.data["error"]) >= {"code", "message"}
+
+
+def test_json_at_the_depth_limit_is_accepted(access):
+    assert _post(access, _nested(32)).status_code == 200
+    assert _post(access, '{"a": ' + _nested(31) + "}").status_code == 200
+
+
+def test_json_size_limit_does_not_read_the_whole_stream(access):
+    parsed = []
+
+    class Stream:
+        def read(self, size=-1):
+            parsed.append(size)
+            return b"[" * (size if size > 0 else 10**7)
+
+    from aitf.api import LimitedJSONParser
+
+    with pytest.raises(Exception):
+        LimitedJSONParser().parse(Stream(), "application/json", {})
+    assert parsed == [1_048_577]

@@ -24,6 +24,7 @@ export type Run = {
 };
 export type GrowthLabel = "rising" | "flat" | "falling" | "not enough data";
 export type Score = {
+  id?: number;
   run: number;
   scored_at: string;
   demand: number;
@@ -33,7 +34,13 @@ export type Score = {
   total: number;
   rank: number;
   growth_label: GrowthLabel;
+  override_total?: number | null;
+  override_reason?: string;
+  override_by?: string | null;
+  override_at?: string | null;
+  version?: number;
 };
+export type SkillStatus = "candidate" | "active" | "watch" | "retired";
 export type Skill = {
   id: number;
   key: string;
@@ -41,7 +48,51 @@ export type Skill = {
   aliases: string[];
   description: string;
   core: boolean;
-  status: "candidate" | "active" | "watch" | "retired";
+  status: SkillStatus;
   version: number;
   score: Score | null;
+  expert?: number | null;
+  edited?: boolean;
+  dimension?: string | null;
+  target_level?: string | null;
+  target_depth?: string | null;
+  actions?: string[];
 };
+export type Posting = {
+  id: number;
+  title: string;
+  company: string;
+  url: string;
+  source: string;
+  posted_at: string | null;
+};
+
+type Choice = { value: string; label: string };
+export const STATUSES: SkillStatus[] = ["candidate", "active", "watch", "retired"];
+export const DIMENSIONS: Choice[] = [
+  { value: "application", label: "Application in the discipline" },
+  { value: "technical_depth", label: "Technical depth" },
+  { value: "judgment_validation", label: "Judgment and validation" },
+];
+export const LEVELS: Choice[] = [
+  { value: "aware", label: "Aware" },
+  { value: "applied", label: "Applied" },
+  { value: "integrated", label: "Integrated" },
+  { value: "specialist", label: "Specialist" },
+];
+export const DEPTHS: Choice[] = [
+  { value: "encounter", label: "Encounter" },
+  { value: "replicate", label: "Replicate" },
+  { value: "compose", label: "Compose" },
+  { value: "originate", label: "Originate" },
+];
+export const ACTIONS: Choice[] = [
+  { value: "formulate", label: "Formulate" },
+  { value: "validate", label: "Validate" },
+  { value: "interrogate", label: "Interrogate" },
+  { value: "recognize_failure_modes", label: "Recognize failure modes" },
+];
+
+export const NOT_SET = "not set";
+export const labelOf = (choices: Choice[], value: string | null | undefined) =>
+  choices.find((c) => c.value === value)?.label ?? NOT_SET;

@@ -331,17 +331,21 @@ def test_post_with_params_jsonb_cannot_store_is_invalid_params(
     assert not models.Export.objects.exists()
 
 
-@pytest.mark.parametrize("depth", [11, 600, 200_000])
-def test_post_with_deeply_nested_params_is_invalid_params(
-    access, fake, published, body, client_for, error_code, depth
+@pytest.mark.parametrize(
+    "depth, code",
+    [(11, "invalid_params"), (600, "parse_error"), (200_000, "parse_error")],
+)
+def test_post_with_deeply_nested_params_is_refused(
+    access, fake, published, body, client_for, error_code, depth, code
 ):
+    # Past the shared parser's nesting limit the body is not JSON the API accepts.
     nested = "[" * depth + "]" * depth
     raw = json.dumps({**body, "params": {}})[:-3] + '{"a": ' + nested + "}}"
     response = client_for(access[2]).post(
         "/api/v2/exports", raw, content_type="application/json"
     )
     assert response.status_code == 400
-    assert error_code(response) == "invalid_params"
+    assert error_code(response) == code
     assert not models.Export.objects.exists()
 
 

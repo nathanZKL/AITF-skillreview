@@ -406,3 +406,75 @@ def test_the_shipped_pytorch_entry_matches_the_text_pytorch():
         department=departments.department_by_code("CS"), key="pytorch"
     )
     assert tagged("We train models in PyTorch.", skill) == {"pytorch"}
+
+
+# A person's edit made while the loader runs is never overwritten
+
+
+def test_the_loader_locks_the_skills_before_it_decides_what_was_edited(
+    access, skill_files, entry
+):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    skill_files.write("CS", [entry("python")])
+    skill_files.load()
+    skill_files.write("CS", [entry("python", name="Python 3")])
+    with CaptureQueriesContext(connection) as queries:
+        skill_files.load()
+    selects = [
+        q["sql"]
+        for q in queries
+        if q["sql"].startswith("SELECT") and 'FROM "skills_skill"' in q["sql"]
+    ]
+    assert selects
+    assert all("FOR UPDATE" in sql for sql in selects)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_save_committed_during_the_load_is_not_overwritten(
+    access, skill_files, entry
+):
+    from threading import Event, Thread
+
+    from django.db import connections, transaction
+
+    skill_files.write("CS", [entry("python")])
+    skill_files.load()
+    skill_files.write("CS", [entry("python", name="From file")])
+    holding, release, failures = Event(), Event(), []
+
+    def person_edits():
+        try:
+            with transaction.atomic():
+                skill = Skill.objects.select_for_update().get(key="python")
+                skill.name, skill.edited, skill.version = "By hand", True, 2
+                skill.save()
+                holding.set()
+                release.wait(10)
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            holding.set()
+            connections.close_all()
+
+    def loader():
+        try:
+            skill_files.load()
+        except BaseException as exc:
+            failures.append(exc)
+        finally:
+            connections.close_all()
+
+    person = Thread(target=person_edits, daemon=True)
+    person.start()
+    assert holding.wait(10)
+    load = Thread(target=loader, daemon=True)
+    load.start()
+    load.join(0.5)
+    release.set()
+    person.join(10)
+    load.join(10)
+    assert failures == []
+    skill = Skill.objects.get(key="python")
+    assert (skill.name, skill.version, skill.edited) == ("By hand", 2, True)

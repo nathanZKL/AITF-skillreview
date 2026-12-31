@@ -165,7 +165,7 @@ def test_retired_and_candidate_skills_are_untagged_and_unscored(
     assert set(runs.scores(started)) == {"python", "sql", "lua"}
     snapshot = RunSkills.objects.get(run_id=started.run).skills
     assert [item["key"] for item in snapshot] == ["lua", "python", "sql"]
-    assert set(snapshot[0]) == {"id", "key", "name", "aliases"}
+    assert set(snapshot[0]) == {"id", "key", "name", "aliases", "expert"}
 
 
 def test_scores_equal_score_called_on_hand_built_counts(runs, web, cs_skills):
@@ -690,3 +690,23 @@ def test_a_collection_error_fails_run_and_job(runs, web, cs_skills):
     assert_ended(runs, started, "failed")
     assert runs.run(started)["message"] == "Every job source failed."
     assert runs.job(started)["message"] == "Every job source failed."
+
+
+def test_a_delivery_that_lost_the_lock_does_not_write_the_skills_snapshot(
+    runs, web, cs_skills, monkeypatch
+):
+    web.greenhouse("acme", ("1", "Python and SQL."))
+    started = runs.start()
+    original = pipeline._thresholds
+    with other_connection() as redelivery:
+
+        def take_over(settings):
+            connection.close()
+            take_lock(redelivery, started.job)
+            return original(settings)
+
+        monkeypatch.setattr(pipeline, "_thresholds", take_over)
+        with pytest.raises(jobs.JobLockLost):
+            runs.execute(started)
+    assert not RunSkills.objects.filter(run_id=started.run).exists()
+    assert finish_events(runs, started) == []
