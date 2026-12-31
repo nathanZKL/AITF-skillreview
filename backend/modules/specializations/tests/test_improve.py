@@ -1,0 +1,383 @@
+import json
+from datetime import datetime
+
+import pytest
+
+from modules.ai import services as ai
+from modules.specializations.models import Specialization
+
+pytestmark = pytest.mark.django_db(transaction=True)
+
+REPLY = {
+    "name": "Data skills",
+    "summary": "Better summary.",
+    "reason": "Better reason.",
+}
+
+
+@pytest.fixture
+def spec(api):
+    return api.make(
+        "Data pathway",
+        ("Basics", ["k01", "k02"]),
+        ("Advanced", ["k03"]),
+        summary="Old summary.",
+        reason="Old reason.",
+    )
+
+
+@pytest.fixture
+def improve(api, jobs, model, spec):
+    model.reply = dict(REPLY)
+
+    def start(spec_=None, user=None, status=202, **body):
+        spec_ = spec_ or spec
+        body = {"version": spec_["version"], "instruction": "Make it clearer", **body}
+        return jobs.start(f"/{spec_['id']}/improve", body, user, status)
+
+    return start
+
+
+def suggestions(api, spec):
+    response = api.client().get(
+        "/api/v2/suggestions", {"item_type": "specialization", "item_id": spec["id"]}
+    )
+    return response.json()["results"]
+
+
+def test_improve_queues_the_job_with_the_version_and_instruction(
+    api, spec, improve, queued, jobs
+):
+    response = improve()
+    [call] = queued
+    assert response.json() == {"job": call["args"][0]}
+    assert call["task"] == "specializations.improve"
+    assert call["kwargs"] == {
+        "specialization_id": spec["id"],
+        "version": spec["version"],
+        "instruction": "Make it clearer",
+    }
+    job = jobs.job()
+    assert (job["kind"], job["department"], job["status"]) == (
+        "specializations.improve",
+        spec["department_id"],
+        "queued",
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"instruction": ""},
+        {"instruction": "   "},
+        {"instruction": "x" * 2001},
+        {"instruction": 4},
+        {"instruction": "a\x00b"},
+        {"instruction": "a\ud800b"},
+        {"version": "1"},
+        {"version": 10**30},
+        {"surprise": 1},
+    ],
+)
+def test_improve_refuses_a_bad_body(improve, queued, body):
+    assert improve(status=400, **body).status_code == 400
+    assert queued == []
+
+
+def test_improve_with_a_stale_version_is_a_409(improve, spec, queued):
+    response = improve(status=409, version=spec["version"] + 3)
+    assert response.json()["current"]["version"] == spec["version"]
+    assert queued == []
+
+
+def test_improve_of_a_rejected_row_is_refused(api, spec, improve, queued):
+    rejected = api.ok(
+        api.post(f"/{spec['id']}/reject", {"version": spec["version"]}), 200
+    )
+    response = improve(rejected, status=400)
+    assert "status" in response.json()["error"]["details"]
+    assert queued == []
+
+
+def test_improve_in_another_department_is_not_found(api, world, improve, queued):
+    other = api.ok(
+        api.post(
+            "",
+            {"department": world.me.pk, "type": "pathway", "name": "Gears"},
+            user=world.multi,
+        ),
+        201,
+    )
+    improve(other, status=404)
+    improve(other, user=world.multi)
+    assert len(queued) == 1
+
+
+def test_the_job_sends_only_the_allowlisted_fields_and_stores_one_suggestion(
+    api, spec, improve, jobs, model, changes
+):
+    improve()
+    jobs.run()
+    [(stage, purpose, fields)] = model.calls
+    assert (stage, purpose) == ("specializations", "improve_specialization")
+    assert set(fields) == {"name", "summary", "reason", "skills", "instruction"}
+    assert (fields["name"], fields["summary"], fields["reason"]) == (
+        "Data pathway",
+        "Old summary.",
+        "Old reason.",
+    )
+    assert fields["instruction"] == "Make it clearer"
+    assert fields["skills"].splitlines() == ["Basics: K01, K02", "Advanced: K03"]
+    [suggestion] = suggestions(api, spec)
+    assert suggestion["proposed"] == REPLY
+    assert (suggestion["status"], suggestion["item_version"]) == (
+        "pending",
+        spec["version"],
+    )
+    assert suggestion["instruction"] == "Make it clearer"
+    assert suggestion["created_by"] == "faculty"
+    assert suggestion["department"] == spec["department_id"]
+    job = jobs.job()
+    assert (job["status"], job["progress"]) == ("succeeded", 100)
+    assert len(changes("suggestion", "create")) == 1
+
+
+def test_the_model_is_called_outside_any_transaction(improve, jobs, monkeypatch):
+    from django.db import connection
+
+    seen = []
+
+    def fake(stage, purpose, fields):
+        seen.append(connection.in_atomic_block)
+        return REPLY
+
+    monkeypatch.setattr(ai, "complete", fake)
+    improve()
+    jobs.run()
+    assert seen == [False]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"name": "X", "summary": "s"},
+        {**REPLY, "extra": 1},
+        {**REPLY, "name": ""},
+        {**REPLY, "name": "x" * 256},
+        {**REPLY, "name": 4},
+        {**REPLY, "summary": None},
+        {**REPLY, "reason": ["r"]},
+        {**REPLY, "name": "a\x00b"},
+        {**REPLY, "summary": "a\ud800b"},
+        "just text",
+    ],
+)
+def test_a_malformed_reply_fails_the_job_and_stores_no_suggestion(
+    api, spec, improve, jobs, model, reply
+):
+    model.reply = reply
+    improve()
+    with pytest.raises(Exception):
+        jobs.run()
+    job = jobs.job()
+    assert job["status"] == "failed" and job["message"]
+    assert suggestions(api, spec) == []
+
+
+def test_a_model_error_fails_the_job_with_its_message(api, spec, improve, jobs, model):
+    model.reply = ai.AIError("model is down")
+    improve()
+    with pytest.raises(ai.AIError):
+        jobs.run()
+    assert (jobs.job()["status"], jobs.job()["message"]) == ("failed", "model is down")
+
+
+def test_a_row_edited_after_the_request_fails_the_job_without_calling_the_model(
+    api, spec, improve, jobs, model
+):
+    improve()
+    api.ok(api.patch(spec["id"], {"version": spec["version"], "summary": "Edited"}))
+    with pytest.raises(RuntimeError):
+        jobs.run()
+    job = jobs.job()
+    assert job["status"] == "failed" and job["message"]
+    assert model.calls == []
+    assert suggestions(api, spec) == []
+
+
+def test_a_delivered_job_run_again_adds_no_second_suggestion(
+    api, spec, improve, jobs, model
+):
+    improve()
+    jobs.run()
+    jobs.run()
+    assert len(model.calls) == 1
+    assert len(suggestions(api, spec)) == 1
+
+
+# Accept and reject
+
+
+@pytest.fixture
+def suggested(api, spec, improve, jobs):
+    improve()
+    jobs.run()
+    [suggestion] = suggestions(api, spec)
+    return suggestion
+
+
+def decide(api, spec, suggestion, verb, user=None, **body):
+    if verb == "reject":
+        body.setdefault("version", suggestion["version"])
+    else:
+        body.setdefault("suggestion_version", suggestion["version"])
+    return api.post(f"/{spec['id']}/suggestions/{suggestion['id']}/{verb}", body, user)
+
+
+def test_accept_applies_name_summary_and_reason_through_update(
+    api, spec, suggested, changes
+):
+    response = decide(api, spec, suggested, "accept", version=spec["version"])
+    body = api.ok(response)
+    assert (body["name"], body["summary"], body["reason"]) == (
+        REPLY["name"],
+        REPLY["summary"],
+        REPLY["reason"],
+    )
+    assert body["version"] == spec["version"] + 1
+    assert [m["title"] for m in body["modules"]] == ["Basics", "Advanced"]
+    [event] = changes("specialization", "update")
+    assert str(suggested["id"]) in event["note"]
+    assert event["after"]["version"] == spec["version"] + 1
+    [resolved] = suggestions(api, spec)
+    assert (resolved["status"], resolved["resolved_by"]) == ("accepted", "faculty")
+    assert datetime.fromisoformat(resolved["resolved_at"])
+    assert len(changes("suggestion", "accepted")) == 1
+
+
+def test_accept_with_a_stale_row_version_is_a_409_and_leaves_both_alone(
+    api, spec, suggested
+):
+    Specialization.objects.filter(pk=spec["id"]).update(version=spec["version"] + 1)
+    response = decide(api, spec, suggested, "accept", version=spec["version"])
+    assert response.status_code == 409
+    assert response.json()["current"]["version"] == spec["version"] + 1
+    assert suggestions(api, spec)[0]["status"] == "pending"
+    assert Specialization.objects.get(pk=spec["id"]).name == "Data pathway"
+
+
+def test_accept_of_a_suggestion_made_for_an_older_version_is_a_409(
+    api, spec, suggested
+):
+    Specialization.objects.filter(pk=spec["id"]).update(version=spec["version"] + 1)
+    response = decide(api, spec, suggested, "accept", version=spec["version"] + 1)
+    assert response.status_code == 409
+    assert suggestions(api, spec)[0]["status"] == "pending"
+
+
+def test_accept_with_a_stale_suggestion_version_is_a_409_with_the_suggestion(
+    api, spec, suggested
+):
+    response = decide(
+        api, spec, suggested, "accept", version=spec["version"], suggestion_version=9
+    )
+    assert response.status_code == 409
+    assert response.json()["current"] == suggestions(api, spec)[0]
+    assert Specialization.objects.get(pk=spec["id"]).version == spec["version"]
+
+
+@pytest.mark.parametrize("body", [{}, {"version": None}, {"suggestion_version": None}])
+def test_accept_needs_both_versions(api, spec, suggested, body):
+    response = api.post(f"/{spec['id']}/suggestions/{suggested['id']}/accept", body)
+    assert response.status_code == 400
+    assert suggestions(api, spec)[0]["status"] == "pending"
+
+
+def test_reject_resolves_without_touching_the_row(api, spec, suggested, changes):
+    body = api.ok(decide(api, spec, suggested, "reject"))
+    assert (body["id"], body["status"], body["resolved_by"]) == (
+        suggested["id"],
+        "rejected",
+        "faculty",
+    )
+    row = Specialization.objects.get(pk=spec["id"])
+    assert (row.version, row.name) == (spec["version"], "Data pathway")
+    assert changes("specialization", "update") == []
+
+
+def test_reject_with_a_stale_version_is_a_409(api, spec, suggested):
+    response = decide(api, spec, suggested, "reject", version=9)
+    assert response.status_code == 409
+    assert suggestions(api, spec)[0]["status"] == "pending"
+
+
+def test_a_resolved_suggestion_cannot_be_decided_again(api, spec, suggested):
+    api.ok(decide(api, spec, suggested, "reject"))
+    again = decide(api, spec, suggested, "accept", version=spec["version"])
+    assert again.status_code == 409
+    assert again.json()["current"]["status"] == "rejected"
+    assert decide(api, spec, suggested, "reject").status_code == 409
+
+
+def test_a_suggestion_of_another_row_is_not_found(api, spec, suggested):
+    other = api.make("Other", ("A", ["k05"]))
+    assert (
+        decide(api, other, suggested, "accept", version=other["version"]).status_code
+        == 404
+    )
+    assert decide(api, other, suggested, "reject").status_code == 404
+
+
+def test_a_user_outside_the_department_gets_not_found(api, world, spec, suggested):
+    other = api.ok(
+        api.post(
+            "",
+            {"department": world.me.pk, "type": "pathway", "name": "Gears"},
+            user=world.multi,
+        ),
+        201,
+    )
+    assert decide(api, other, suggested, "accept", version=1).status_code == 404
+    assert decide(api, other, suggested, "reject").status_code == 404
+
+
+@pytest.mark.parametrize("verb", ["accept", "reject"])
+@pytest.mark.parametrize("extra", [{"surprise": 1}, {"\ud800": 1}])
+def test_accept_and_reject_refuse_unknown_keys(api, spec, suggested, verb, extra):
+    body = {"version": spec["version"]}
+    if verb == "accept":
+        body["suggestion_version"] = suggested["version"]
+    response = api.client().post(
+        f"/api/v2/specializations/{spec['id']}/suggestions/{suggested['id']}/{verb}",
+        json.dumps({**body, **extra}),
+        content_type="application/json",
+    )
+    assert response.status_code == 400
+    assert suggestions(api, spec)[0]["status"] == "pending"
+
+
+@pytest.mark.parametrize("digits", [40, 4301])
+def test_a_suggestion_id_too_long_for_the_table_is_not_found(
+    api, spec, suggested, digits
+):
+    response = api.post(
+        f"/{spec['id']}/suggestions/{'9' * digits}/reject", {"version": 1}
+    )
+    assert response.status_code == 404
+
+
+def test_accepting_into_a_confirmed_row_keeps_it_confirmed_and_emits(
+    api, spec, improve, jobs
+):
+    from modules.history import services as history
+
+    confirmed = api.do(spec, "confirm")
+    improve(confirmed)
+    jobs.run()
+    [suggestion] = suggestions(api, confirmed)
+    body = api.ok(
+        decide(api, confirmed, suggestion, "accept", version=confirmed["version"])
+    )
+    assert body["status"] == "confirmed"
+    [event] = history.events_after("specialization.changed", 0)
+    assert event.payload["action"] == "update"

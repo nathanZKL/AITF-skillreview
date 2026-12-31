@@ -44,3 +44,5 @@ allowlist:
   span_extract: [text]
   candidate_name: [phrases, evidence, nearest_entries]
   improve_skill: [name, aliases, description, instruction]
+  recommend_specializations: [skills]
+  improve_specialization: [name, summary, reason, skills, instruction]

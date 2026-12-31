@@ -1,0 +1,358 @@
+import pytest
+from django.apps import apps
+
+from modules.ai import services as ai
+from modules.skills import services as skills_services
+from modules.specializations.models import Specialization
+
+pytestmark = pytest.mark.django_db(transaction=True)
+
+NO_VALID = "The model returned no valid specialization; nothing was replaced."
+TOO_FEW = "Fewer than 2 active skills with a gap; score skills first."
+
+
+def group(*keys, **over):
+    body = {
+        "type": "pathway",
+        "name": "Good",
+        "summary": "A summary.",
+        "reason": "A reason.",
+        "level": "applied",
+        "depth": "compose",
+        "modules": [{"title": "Core", "skills": list(keys)}],
+    }
+    body.update(over)
+    return body
+
+
+GOOD = group("k01", "k02", "k03")
+
+
+def rows(api, world, **filters):
+    body = api.ok(api.get("", department=world.cs.pk, page_size=500, **filters))
+    return body["results"]
+
+
+def start_and_run(jobs, world):
+    response = jobs.start("/recommend", {"department": world.cs.pk})
+    jobs.run()
+    return response
+
+
+def test_recommend_queues_the_job_and_returns_its_id(api, world, jobs, queued):
+    response = jobs.start("/recommend", {"department": world.cs.pk})
+    [call] = queued
+    assert response.json() == {"job": call["args"][0]}
+    assert call["task"] == "specializations.recommend"
+    assert call["kwargs"] == {"department_id": world.cs.pk}
+    job = jobs.job()
+    assert (job["kind"], job["department"], job["status"]) == (
+        "specializations.recommend",
+        world.cs.pk,
+        "queued",
+    )
+
+
+@pytest.mark.parametrize("body", [{}, {"department": "x"}, {"department": 0}])
+def test_recommend_needs_a_department(api, jobs, queued, body):
+    assert api.post("/recommend", body).status_code == 400
+    assert queued == []
+
+
+def test_recommend_for_another_department_is_forbidden(api, world, jobs, queued):
+    assert api.post("/recommend", {"department": world.me.pk}).status_code == 403
+    assert queued == []
+    jobs.start("/recommend", {"department": world.me.pk}, user=world.multi)
+
+
+def test_the_job_sends_only_the_top_25_active_skills_with_a_gap(
+    add_skill, world, jobs, model
+):
+    run = world.run
+    extras = [
+        add_skill(world.cs, run, f"x{n:02d}", total=0.5 - n / 100, rank=11 + n)
+        for n in range(20)
+    ]
+    # Ranked above everything, yet never sent.
+    add_skill(world.cs, run, "nogap", total=0.99, gap=0.0, rank=40)
+    add_skill(world.cs, run, "cand", total=0.98, status="candidate", rank=41)
+    add_skill(world.cs, run, "gone", total=0.97, status="retired", rank=42)
+    add_skill(world.cs, run, "watching", total=0.96, status="watch", rank=43)
+    add_skill(world.cs, run, "unscored")
+    expected = skills_services.skills_for(world.cs.pk)
+    expected = [
+        s["key"]
+        for s in expected
+        if s["status"] == "active" and s["total"] is not None and s["gap"]
+    ][:25]
+    assert len(expected) == 25 and "nogap" not in expected and extras
+    model.reply = {"groups": [GOOD]}
+    start_and_run(jobs, world)
+    [(stage, purpose, fields)] = model.calls
+    assert (stage, purpose) == ("specializations", "recommend_specializations")
+    assert set(fields) == {"skills"}
+    lines = fields["skills"].splitlines()
+    assert [line.split(":")[0] for line in lines] == expected
+    assert lines[0] == "k01: K01. Describes k01."
+    assert expected[:10] == [f"k{n:02d}" for n in range(1, 11)]
+
+
+def test_the_model_is_called_outside_any_transaction(world, jobs, monkeypatch):
+    from django.db import connection
+
+    seen = []
+
+    def fake(stage, purpose, fields):
+        seen.append(connection.in_atomic_block)
+        return {"groups": [GOOD]}
+
+    monkeypatch.setattr(ai, "complete", fake)
+    start_and_run(jobs, world)
+    assert seen == [False]
+
+
+def test_valid_groups_become_proposed_ai_rows_with_the_latest_basis(
+    api, world, jobs, model, changes
+):
+    second = group(
+        "k04",
+        "k05",
+        type="module",
+        name="  Padded  ",
+        level="Specialist",
+        depth="ORIGINATE",
+    )
+    model.reply = {
+        "groups": [
+            group(
+                "k01",
+                "k02",
+                "k03",
+                modules=[
+                    {"title": "  First  ", "skills": ["k02", "k01"]},
+                    {"title": "Second", "skills": ["k03"]},
+                ],
+            ),
+            second,
+        ]
+    }
+    start_and_run(jobs, world)
+    assert jobs.job()["status"] == "succeeded"
+    first, other = rows(api, world)
+    assert (first["name"], first["type"], first["status"], first["source"]) == (
+        "Good",
+        "pathway",
+        "proposed",
+        "ai",
+    )
+    assert first["version"] == 1
+    assert first["basis"] == skills_services.latest_basis(world.cs.pk)
+    assert (first["summary"], first["reason"], first["level"], first["depth"]) == (
+        "A summary.",
+        "A reason.",
+        "applied",
+        "compose",
+    )
+    assert [
+        (m["title"], [s["key"] for s in m["skills"]]) for m in first["modules"]
+    ] == [
+        ("First", ["k02", "k01"]),
+        ("Second", ["k03"]),
+    ]
+    # k01 targets applied/replicate; the others have no target.
+    levels = {
+        s["key"]: (s["level"], s["depth"])
+        for m in first["modules"]
+        for s in m["skills"]
+    }
+    assert levels == {
+        "k01": ("applied", "replicate"),
+        "k02": ("", ""),
+        "k03": ("", ""),
+    }
+    assert (other["name"], other["type"], other["level"], other["depth"]) == (
+        "Padded",
+        "module",
+        "specialist",
+        "originate",
+    )
+    assert len(other["modules"]) == 1
+    created = changes("specialization", "create")
+    assert [e["item_id"] for e in created] == [str(first["id"]), str(other["id"])]
+    assert {e["actor"] for e in created} == {world.faculty.pk}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        group("k01", "k02", "gear"),  # a key never sent
+        group("k01", "k02", "old"),  # unscored and retired, never sent
+        group("k01", "nope"),
+        group("k01"),  # too few
+        group(*[f"k{n:02d}" for n in range(1, 10)]),  # nine
+        group("k01", "k02", modules=[{"title": "A", "skills": ["k01", "k02", "k01"]}]),
+        group(
+            "k01",
+            "k02",
+            modules=[
+                {"title": "A", "skills": ["k01", "k02"]},
+                {"title": "B", "skills": ["k01"]},
+            ],
+        ),
+        group(
+            "k01",
+            "k02",
+            type="module",
+            modules=[
+                {"title": "A", "skills": ["k01"]},
+                {"title": "B", "skills": ["k02"]},
+            ],
+        ),
+        group("k01", "k02", type="course"),
+        group("k01", "k02", name=""),
+        group("k01", "k02", name="x" * 256),
+        group("k01", "k02", name="a\x00b"),
+        group("k01", "k02", summary="a\ud800b"),
+        group("k01", "k02", reason=4),
+        group("k01", "k02", level="expert"),
+        group("k01", "k02", depth="deep"),
+        group("k01", "k02", modules=[]),
+        group("k01", "k02", modules="k01"),
+        group("k01", "k02", modules=[{"title": "", "skills": ["k01", "k02"]}]),
+        group(
+            "k01",
+            "k02",
+            modules=[
+                {"title": "A", "skills": []},
+                {"title": "B", "skills": ["k01", "k02"]},
+            ],
+        ),
+        group("k01", "k02", modules=[{"title": "A", "skills": ["k01", 2]}]),
+        {k: v for k, v in group("k01", "k02").items() if k != "summary"},
+        "not a group",
+        None,
+    ],
+)
+def test_a_bad_group_is_dropped_and_the_good_one_kept(api, world, jobs, model, bad):
+    model.reply = {"groups": [bad, GOOD]}
+    start_and_run(jobs, world)
+    assert jobs.job()["status"] == "succeeded"
+    assert [r["name"] for r in rows(api, world)] == ["Good"]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"groups": []},
+        {"groups": [group("k01")]},
+        {"groups": "x"},
+        {"other": []},
+        {},
+        "just text",
+        [GOOD],
+    ],
+)
+def test_when_no_group_is_valid_the_job_fails_and_nothing_is_replaced(
+    api, world, jobs, model, reply
+):
+    model.reply = {"groups": [GOOD]}
+    start_and_run(jobs, world)
+    [old] = rows(api, world)
+    model.reply = reply
+    with pytest.raises(Exception):
+        start_and_run(jobs, world)
+    job = jobs.job()
+    assert job["status"] == "failed" and job["message"]
+    assert rows(api, world) == [old]
+
+
+def test_the_no_valid_group_message_is_clear(world, jobs, model):
+    model.reply = {"groups": [group("k01")]}
+    with pytest.raises(RuntimeError, match=NO_VALID):
+        start_and_run(jobs, world)
+    assert jobs.job()["message"] == NO_VALID
+
+
+def test_with_fewer_than_two_skills_with_a_gap_the_job_fails_without_asking(
+    world, jobs, model
+):
+    apps.get_model("skills", "Score").objects.exclude(skill=world.skills["k01"]).update(
+        gap=0.0
+    )
+    with pytest.raises(RuntimeError, match=TOO_FEW):
+        start_and_run(jobs, world)
+    job = jobs.job()
+    assert (job["status"], job["message"]) == ("failed", TOO_FEW)
+    assert model.calls == []
+
+
+def test_a_model_error_fails_the_job_and_replaces_nothing(api, world, jobs, model):
+    model.reply = {"groups": [GOOD]}
+    start_and_run(jobs, world)
+    model.reply = ai.AIError("model is down")
+    with pytest.raises(ai.AIError):
+        start_and_run(jobs, world)
+    assert jobs.job()["message"] == "model is down"
+    assert len(rows(api, world)) == 1
+
+
+def test_a_re_run_replaces_only_untouched_ai_rows(api, world, jobs, model, changes):
+    model.reply = {
+        "groups": [group("k01", "k02", name=f"Old {n}") for n in range(1, 6)]
+    }
+    start_and_run(jobs, world)
+    old = {r["name"]: r for r in rows(api, world)}
+    edited = api.ok(api.patch(old["Old 1"]["id"], {"version": 1, "summary": "Mine"}))
+    confirmed = api.do(old["Old 2"], "confirm")
+    rejected = api.do(old["Old 3"], "reject")
+    person = api.make("By hand", ("A", ["k05"]))
+    untouched = [old["Old 4"], old["Old 5"]]
+    model.reply = {"groups": [group("k03", "k04", name="Fresh")]}
+    start_and_run(jobs, world)
+    after = {r["name"]: r for r in rows(api, world)}
+    assert set(after) == {"Old 1", "Old 2", "Old 3", "By hand", "Fresh"}
+    assert after["Old 1"] == edited
+    assert after["Old 2"] == confirmed
+    assert after["Old 3"] == rejected
+    assert after["By hand"] == person
+    assert after["Fresh"]["source"] == "ai" and after["Fresh"]["status"] == "proposed"
+    gone = {str(r["id"]) for r in untouched}
+    deleted = changes("specialization", "delete")
+    assert {e["item_id"] for e in deleted} == gone
+    assert not Specialization.objects.filter(
+        pk__in=[r["id"] for r in untouched]
+    ).exists()
+
+
+def test_a_re_run_that_fails_keeps_every_untouched_row(api, world, jobs, model):
+    model.reply = {"groups": [GOOD]}
+    start_and_run(jobs, world)
+    model.reply = {"groups": [group("k01")]}
+    with pytest.raises(RuntimeError):
+        start_and_run(jobs, world)
+    assert [r["name"] for r in rows(api, world)] == ["Good"]
+
+
+def test_a_re_run_leaves_other_departments_alone(api, world, jobs, model):
+    model.reply = {"groups": [GOOD]}
+    start_and_run(jobs, world)
+    foreign = api.ok(
+        api.post(
+            "",
+            {"department": world.me.pk, "type": "pathway", "name": "Gears"},
+            user=world.multi,
+        ),
+        201,
+    )
+    Specialization.objects.filter(pk=foreign["id"]).update(source="ai")
+    start_and_run(jobs, world)
+    assert Specialization.objects.filter(pk=foreign["id"]).exists()
+
+
+def test_a_cancelled_job_writes_nothing(api, world, jobs, model):
+    model.reply = {"groups": [GOOD]}
+    jobs.start("/recommend", {"department": world.cs.pk})
+    api.client().post(f"/api/v2/jobs/{jobs.job()['id']}/cancel")
+    jobs.run()
+    assert rows(api, world) == []
+    assert jobs.job()["status"] == "cancelled"
