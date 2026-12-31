@@ -1,30 +1,56 @@
 """Reads of other modules' tables go through their services, a fixed number per list."""
 
+import re
+import traceback
+from contextlib import contextmanager
+
 import pytest
-from django.db import connection
+from django.db import connection, transaction
 from django.test.utils import CaptureQueriesContext
 
 from modules.exports import services as exports
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
-OTHER_TABLES = ('"skills_', '"ingest_', '"syllabi_', '"departments_', '"history_')
+OTHER = re.compile(
+    r'"(skills|ingest|syllabi|departments|history|jobs|ai|identity|exports|files)_'
+)
 
 
-def joined(queries):
-    """Queries that read this module's tables and another module's together.
+def _caller(stack):
+    """The module whose code ran the query: the innermost project frame."""
+    for frame in reversed(stack):
+        path = frame.filename.replace("\\", "/")
+        if "/tests/" in path:
+            continue
+        if "/backend/modules/" in path:
+            return path.split("/backend/modules/")[1].split("/")[0]
+        if "/backend/aitf/" in path:
+            return "aitf"
+    return None
 
-    The department filter that identity.services.scope adds is that service's
-    own subquery, the required path for every list, so it is allowed.
+
+@contextmanager
+def direct_reads():
+    """Queries this module ran itself on another module's tables.
+
+    A query run inside another module's functions is that module's own read.
+    The department filter identity.services.scope adds is that service's own
+    subquery, the required path for every list, so it is allowed.
     """
     found = []
-    for query in queries:
-        sql = query["sql"]
-        if '"identity_userdepartment"' in sql:
-            sql = sql.replace('"departments_', "")
-        if '"specializations_' in sql and any(t in sql for t in OTHER_TABLES):
-            found.append(query["sql"])
-    return found
+
+    def watch(execute, sql, params, many, context):
+        if _caller(traceback.extract_stack()) == "specializations":
+            text = sql
+            if '"identity_userdepartment"' in text:
+                text = re.sub(r'"(identity|departments)_[a-z_]+"', "", text)
+            for owner in set(OTHER.findall(text)):
+                found.append(f"{owner}: {sql[:300]}")
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(watch):
+        yield found
 
 
 def rows(api, world, count, start=0):
@@ -34,17 +60,44 @@ def rows(api, world, count, start=0):
     ]
 
 
-def test_no_read_joins_another_modules_tables(api, world):
-    one, two = rows(api, world, 2)
+def test_every_read_of_another_modules_tables_goes_through_its_functions(
+    api, world, jobs, model
+):
+    from modules.history import services as history
+    from modules.specializations import flags
+
+    one, two, three = rows(api, world, 3)
     _, provider = exports.registered("specializations")
-    with CaptureQueriesContext(connection) as queries:
-        api.ok(api.get("", department=world.cs.pk))
+    with direct_reads() as found:
+        api.ok(api.get("", department=world.cs.pk, status="proposed"))
         api.one(one["id"])
-        api.lay_out(two, ("A", ["k01"]), ("B", ["k05"]))
-        api.do(one, "confirm")
+        made = api.create("Made", level="applied", depth="compose")
+        made = api.lay_out(made, ("A", ["k06"]))
+        made = api.ok(
+            api.patch(made["id"], {"version": made["version"], "summary": "S"})
+        )
+        confirmed = api.do(one, "confirm")
+        api.do(api.do(confirmed, "reject"), "reopen")
+        halves = api.ok(
+            api.act(two, "split", skills=[world.skills["k01"].pk], name="H"), 201
+        )
+        merged = [halves["results"][0], api.one(three["id"])]
+        items = [{"id": r["id"], "version": r["version"]} for r in merged]
+        merge = {"department": world.cs.pk, "items": items, "name": "M"}
+        api.ok(api.post("/merge", {**merge, "type": "pathway"}), 201)
+        model.reply = {"name": "N", "summary": "S.", "reason": "R."}
+        body = {"version": made["version"], "instruction": "Better"}
+        jobs.start(f"/{made['id']}/improve", body)
+        jobs.run()
+        with transaction.atomic():
+            payload = {"skill_id": world.skills["k06"].pk}
+            history.emit("skill.score_changed", world.cs.pk, payload)
+        flags.raise_flags()
         provider(world.cs.pk, {})
-        provider(world.cs.pk, {"id": one["id"]})
-    assert joined(queries) == []
+        provider(world.cs.pk, {"id": made["id"]})
+        gone = api.create("Gone")
+        api.delete(gone["id"], gone["version"])
+    assert found == []
 
 
 def count(work):

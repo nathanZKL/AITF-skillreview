@@ -299,3 +299,113 @@ def test_no_flag_is_raised_on_a_row_deleted_while_the_event_is_handled(
     monkeypatch.setattr(flags, "skills_for", reopen_and_delete)
     assert flags.raise_flags() == 1
     assert open_flags(api, world) == []
+
+
+# Replies are built inside the write's transaction
+
+
+def colleague_writes_during_the_reply(monkeypatch):
+    """At the first reply read, a colleague changes that row on another connection.
+
+    Inside the write's transaction the colleague waits for the lock (or cannot
+    see a new row yet); after it, the reply would show the colleague's change.
+    """
+    from django.db.models import F
+
+    Specialization = apps.get_model("specializations", "Specialization")
+    original = editing.get_specialization
+    colleague = {}
+
+    def read(pk):
+        if not colleague:
+            colleague.update(
+                in_thread(
+                    lambda: Specialization.objects.filter(pk=pk).update(
+                        summary="Theirs", version=F("version") + 1
+                    )
+                )
+            )
+            colleague["thread"].join(1)
+        return original(pk)
+
+    monkeypatch.setattr(editing, "get_specialization", read)
+    return colleague
+
+
+def replies(body):
+    if "results" in body:
+        return [body["original"], *body["results"]]
+    return [body]
+
+
+WRITES = {
+    "create": lambda api, world, spec, other: api.post(
+        "", {"department": world.cs.pk, "type": "pathway", "name": "New"}
+    ),
+    "update": lambda api, world, spec, other: api.patch(
+        spec["id"], {"version": spec["version"], "name": "Mine"}
+    ),
+    "modules": lambda api, world, spec, other: api.put(
+        spec["id"],
+        {
+            "version": spec["version"],
+            "modules": [{"title": "A", "skills": [{"skill": world.skills["k01"].pk}]}],
+        },
+    ),
+    "confirm": lambda api, world, spec, other: api.act(spec, "confirm"),
+    "reject": lambda api, world, spec, other: api.act(spec, "reject"),
+    "reopen": lambda api, world, spec, other: api.act(spec, "reopen"),
+    "split": lambda api, world, spec, other: api.post(
+        f"/{spec['id']}/split",
+        {"version": spec["version"], "skills": [world.skills["k01"].pk], "name": "H"},
+    ),
+    "merge": lambda api, world, spec, other: api.post(
+        "/merge",
+        merge_body(world, spec, other),
+    ),
+}
+
+
+@pytest.mark.parametrize("write", WRITES)
+def test_a_reply_shows_the_write_not_a_colleagues_later_change(
+    api, world, monkeypatch, write
+):
+    spec = api.make("Path", ("A", ["k01", "k02"]))
+    other = api.make("Other", ("B", ["k05"]))
+    if write == "reopen":
+        spec = api.do(spec, "reject")
+    colleague = colleague_writes_during_the_reply(monkeypatch)
+    response = WRITES[write](api, world, spec, other)
+    colleague["thread"].join(10)
+    assert response.status_code in (200, 201), response.content
+    for row in replies(response.json()):
+        assert row["summary"] != "Theirs"
+        stored = api.one(row["id"])
+        if stored["summary"] == "Theirs":
+            assert stored["version"] == row["version"] + 1
+
+
+# Lists read the page with its filters
+
+
+def test_a_filtered_list_shows_only_rows_that_match_when_read(api, world):
+    spec = api.make("Path", ("A", ["k01"]))
+    Specialization = apps.get_model("specializations", "Specialization")
+    done = []
+
+    def between(execute, sql, params, many, context):
+        result = execute(sql, params, many, context)
+        if not done and sql.startswith('SELECT "specializations_specialization"."id"'):
+            done.append(True)
+            confirming = in_thread(
+                lambda: Specialization.objects.filter(pk=spec["id"]).update(
+                    status="confirmed"
+                )
+            )
+            confirming["thread"].join(10)
+        return result
+
+    with connection.execute_wrapper(between):
+        body = api.ok(api.get("", department=world.cs.pk, status="proposed"))
+    assert done
+    assert all(row["status"] == "proposed" for row in body["results"])

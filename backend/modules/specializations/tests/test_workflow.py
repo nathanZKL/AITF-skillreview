@@ -711,3 +711,51 @@ def test_a_merge_with_more_than_50_modules_is_refused(api, world, add_skill):
     response = api.post("/merge", merge_body(world, one, two))
     assert response.status_code == 400
     assert api.one(one["id"])["status"] == "proposed"
+
+
+# Modules that were already empty
+
+
+def test_merge_keeps_modules_that_were_already_empty_in_order(api, world):
+    one = api.make("One", ("A", ["k01"]), ("Lab", []))
+    two = api.make("Two", ("Empty", []), ("Dup", ["k01"]), ("B", ["k02"]))
+    result = api.ok(api.post("/merge", merge_body(world, one, two)), 201)
+    # Dup was emptied by removing a duplicate, so it goes; the others stay.
+    assert layout(result) == [
+        ("A", ["k01"]),
+        ("Lab", []),
+        ("Empty", []),
+        ("B", ["k02"]),
+    ]
+
+
+@pytest.mark.parametrize(
+    "chosen, first, rest",
+    [
+        (
+            ["k03"],
+            [("M2", ["k03"]), ("End", [])],
+            [("Intro", []), ("M1", ["k01", "k02"]), ("Lab", [])],
+        ),
+        (
+            ["k01", "k03"],
+            [("Intro", []), ("M1", ["k01"]), ("Lab", []), ("M2", ["k03"]), ("End", [])],
+            [("Intro", []), ("M1", ["k02"]), ("Lab", [])],
+        ),
+    ],
+)
+def test_split_puts_an_empty_module_where_its_neighbour_goes(
+    api, world, chosen, first, rest
+):
+    spec = api.make(
+        "Path",
+        ("Intro", []),
+        ("M1", ["k01", "k02"]),
+        ("Lab", []),
+        ("M2", ["k03"]),
+        ("End", []),
+    )
+    body = api.ok(
+        api.act(spec, "split", skills=skill_pks(spec, *chosen), name="H"), 201
+    )
+    assert [layout(row) for row in body["results"]] == [first, rest]

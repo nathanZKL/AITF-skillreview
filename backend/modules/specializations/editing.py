@@ -1,10 +1,12 @@
 """Writes made by people: create, edit, structure, confirm, merge and split."""
 
+from contextlib import contextmanager
+
 from django.db import transaction
 from django.http import Http404
 from rest_framework.exceptions import ValidationError
 
-from modules.ai.services import get_suggestion, resolve_suggestion
+from modules.ai.services import get_suggestion, reject_pending, resolve_suggestion
 from modules.history.services import (
     VersionConflict,
     changed_fields,
@@ -25,10 +27,39 @@ from .queries import get_specialization
 
 CHOICES = {"level": LEVELS, "depth": DEPTHS}
 EDITABLE = {"name", "type", "summary", "reason", *CHOICES}
-SNAPSHOT = (*sorted(EDITABLE), "status", "replaced_by")
+# Every stored field but the version, which each entry logs on its own.
+SNAPSHOT = (*sorted(EDITABLE), "status", "replaced_by", "edited", "source", "basis")
 MAX_MODULES = 50
+# No project-wide limit for long text exists; xlsx cells hold 32,767.
+TEXT_LIMIT = 5000
 MAX_ID = 2**63 - 1
 REJECTED = "A rejected specialization can only be reopened."
+
+
+class QueueUnavailable(Exception):
+    """The change committed but its job could not be published; `current` is the row."""
+
+    def __init__(self, current=None):
+        self.current = current
+        super().__init__("The job could not be queued; try again.")
+
+
+@contextmanager
+def published(current=lambda: None):
+    """One transaction whose jobs are published after it commits.
+
+    If publishing fails, the job is already marked failed and the change stays:
+    QueueUnavailable tells the caller the row as it now is.
+    """
+    state = {"committed": False}
+    try:
+        with transaction.atomic():
+            yield
+            state["committed"] = True
+    except Exception as exc:
+        if not state["committed"]:
+            raise
+        raise QueueUnavailable(current()) from exc
 
 
 def _fail(field, message):
@@ -89,6 +120,8 @@ def _clean(changes):
         else:
             if type(value) is not str:
                 _fail(field, "Must be a string.")
+            if len(value) > TEXT_LIMIT:
+                _fail(field, f"Must be at most {TEXT_LIMIT:,} characters.")
             check_text(field, value)
         clean[field] = value
     return clean
@@ -263,7 +296,8 @@ def create(department_id, data, user):
         spec = new_specialization(
             department_id, user, layout, source="person", **fields
         )
-    return get_specialization(spec.pk)
+        # Every reply is read inside the write's transaction: what it committed.
+        return get_specialization(spec.pk)
 
 
 def update(specialization_id, version, changes, user, note=""):
@@ -287,7 +321,7 @@ def update(specialization_id, version, changes, user, note=""):
         for field, value in fields.items():
             setattr(spec, field, value)
         _save(spec, before, "update", user, note)
-    return get_specialization(spec.pk)
+        return get_specialization(spec.pk)
 
 
 def _clean_modules(spec, modules):
@@ -354,7 +388,7 @@ def set_modules(specialization_id, version, modules, user):
             if errors:
                 raise ValidationError(errors)
         _save(spec, before, "modules", user)
-    return get_specialization(spec.pk)
+        return get_specialization(spec.pk)
 
 
 def delete(specialization_id, version, user):
@@ -376,6 +410,8 @@ def delete(specialization_id, version, user):
             {},
         )
         resolve_flags("specialization", spec.pk, user)
+        # Its suggestions could no longer be accepted or rejected.
+        reject_pending("specialization", spec.pk, user)
         spec.delete()
 
 
@@ -407,7 +443,7 @@ def _transition(action, specialization_id, version, user):
             if errors:
                 raise ValidationError(errors)
         _save(spec, before, action, user)
-    return get_specialization(spec.pk)
+        return get_specialization(spec.pk)
 
 
 def confirm(specialization_id, version, user):
@@ -445,6 +481,18 @@ def _newest(bases):
     return max(bases, key=lambda basis: basis.get("run_id") or 0)
 
 
+def _neighbour_goes(layout, index, wanted):
+    """Whether an empty module goes with the half `wanted` picks.
+
+    It follows the nearest earlier module with skills, or the next one when it
+    comes first, into every half that module goes to.
+    """
+    before = [m for m in layout[:index] if m["skills"]]
+    after = [m for m in layout[index + 1 :] if m["skills"]]
+    neighbour = before[-1] if before else after[0]
+    return any(wanted(s) for s in neighbour["skills"])
+
+
 def merge(department_id, items, name, type, user):
     if type not in TYPES:
         _fail("type", f"Must be one of {', '.join(TYPES)}.")
@@ -479,7 +527,8 @@ def merge(department_id, items, name, type, user):
             for module in _layout(by_id[spec_id]):
                 skills = [s for s in module["skills"] if s["skill"] not in placed]
                 placed.update(s["skill"] for s in skills)
-                if skills:
+                # Only a module emptied by removing duplicates goes.
+                if skills or not module["skills"]:
                     layout.append({"title": module["title"], "skills": skills})
         if type == "module":
             layout = [{"title": name, "skills": _flat(layout)}]
@@ -488,6 +537,9 @@ def merge(department_id, items, name, type, user):
         first = by_id[ids[0]]
         bases = {str(spec_id): by_id[spec_id].basis for spec_id in ids}
         names = ", ".join(by_id[spec_id].name for spec_id in ids)
+        reason = f"Merged from {names}."
+        if len(reason) > TEXT_LIMIT:
+            reason = f"Merged from {len(ids)} specializations."
         result = new_specialization(
             department_id,
             user,
@@ -499,7 +551,7 @@ def merge(department_id, items, name, type, user):
             type=type,
             name=name,
             summary=first.summary,
-            reason=f"Merged from {names}.",
+            reason=reason,
             level=first.level,
             depth=first.depth,
         )
@@ -507,7 +559,7 @@ def merge(department_id, items, name, type, user):
             _retire(
                 by_id[spec_id], [result.pk], "merge", user, f"Merged into #{result.pk}"
             )
-    return get_specialization(result.pk)
+        return get_specialization(result.pk)
 
 
 def split(specialization_id, version, skill_ids, name, user):
@@ -531,11 +583,13 @@ def split(specialization_id, version, skill_ids, name, user):
             _fail("skills", "Leave at least one skill in the original.")
 
         def part(title, wanted):
-            modules = [
-                {"title": m["title"], "skills": [s for s in m["skills"] if wanted(s)]}
-                for m in layout
-            ]
-            modules = [m for m in modules if m["skills"]]
+            modules = []
+            for index, m in enumerate(layout):
+                skills = [s for s in m["skills"] if wanted(s)]
+                if skills or (
+                    not m["skills"] and _neighbour_goes(layout, index, wanted)
+                ):
+                    modules.append({"title": m["title"], "skills": skills})
             if spec.type == "module":
                 return [{"title": title, "skills": _flat(modules)}]
             return modules
@@ -574,10 +628,10 @@ def split(specialization_id, version, skill_ids, name, user):
             user,
             f"Split into #{first.pk}, #{rest.pk}",
         )
-    return {
-        "original": get_specialization(spec.pk),
-        "results": [get_specialization(first.pk), get_specialization(rest.pk)],
-    }
+        return {
+            "original": get_specialization(spec.pk),
+            "results": [get_specialization(first.pk), get_specialization(rest.pk)],
+        }
 
 
 def accept_suggestion(
@@ -610,9 +664,10 @@ def accept_suggestion(
 def request_improve(specialization_id, version, instruction, user):
     """Queue an improve job; the row then counts as touched and a re-run keeps it.
 
-    Returns (job, version): the version the job was queued for.
+    Returns (job, version): the version the job was queued for. If the queue
+    refuses the job, QueueUnavailable carries the row as it now is.
     """
-    with transaction.atomic():
+    with published(lambda: get_specialization(specialization_id)):
         spec = _locked(specialization_id, version)
         check_writable(spec)
         before, after = {}, {}
@@ -643,4 +698,4 @@ def request_improve(specialization_id, version, instruction, user):
             },
             user,
         )
-        return job, spec.version
+    return job, spec.version

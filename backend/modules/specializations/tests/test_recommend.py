@@ -214,6 +214,10 @@ def test_valid_groups_become_proposed_ai_rows_with_the_latest_basis(
         group("k01", "k02", name="x" * 256),
         group("k01", "k02", name="a\x00b"),
         group("k01", "k02", summary="a\ud800b"),
+        group("k01", "k02", summary=""),  # the model must explain its group
+        group("k01", "k02", reason="  "),
+        group("k01", "k02", summary="x" * 5001),
+        group("k01", "k02", reason="x" * 5001),
         group("k01", "k02", reason=4),
         group("k01", "k02", level="expert"),
         group("k01", "k02", depth="deep"),
@@ -391,6 +395,10 @@ def test_a_re_run_replaces_only_untouched_ai_rows(api, world, jobs, model, chang
     gone = {str(r["id"]) for r in untouched}
     deleted = changes("specialization", "delete")
     assert {e["item_id"] for e in deleted} == gone
+    # A replaced AI row's run and settings can still be traced.
+    for event in deleted:
+        assert event["before"]["source"] == "ai"
+        assert event["before"]["basis"] == untouched[0]["basis"]
     assert not Specialization.objects.filter(
         pk__in=[r["id"] for r in untouched]
     ).exists()

@@ -565,3 +565,85 @@ def test_accepting_into_a_confirmed_row_with_a_skill_retired_since_is_allowed(
     )
     body = api.ok(response)
     assert (body["name"], body["status"]) == (REPLY["name"], "confirmed")
+
+
+# A queue that is down
+
+
+@pytest.fixture
+def queue_down(monkeypatch):
+    from celery import current_app
+
+    def refuse(*args, **kwargs):
+        raise ConnectionError("broker down")
+
+    for name in ("specializations.improve", "specializations.recommend"):
+        monkeypatch.setattr(current_app.tasks[name], "apply_async", refuse)
+
+
+def test_an_improve_request_the_queue_refuses_is_a_503_with_the_new_version(
+    api, world, proposal, queue_down, changes
+):
+    response = api.post(
+        f"/{proposal['id']}/improve",
+        {"version": proposal["version"], "instruction": "Make it clearer"},
+    )
+    assert response.status_code == 503, response.content
+    body = response.json()
+    assert body["error"]["code"] == "queue_unavailable"
+    stored = api.one(proposal["id"])
+    assert body["current"] == stored
+    assert stored["version"] == proposal["version"] + 1
+    job = api.client().get("/api/v2/jobs", {"department": world.cs.pk}).json()
+    improve_jobs = [j for j in job["results"] if j["kind"] == "specializations.improve"]
+    assert [j["status"] for j in improve_jobs] == ["failed"]
+    # The next write with the version the caller learnt works.
+    edited = api.patch(proposal["id"], {"version": stored["version"], "summary": "M"})
+    assert edited.status_code == 200
+
+
+def test_a_recommend_the_queue_refuses_is_a_503(api, world, queue_down):
+    response = api.post("/recommend", {"department": world.cs.pk})
+    assert response.status_code == 503, response.content
+    assert response.json()["error"]["code"] == "queue_unavailable"
+
+
+# Deleting a row settles its suggestions
+
+
+def test_deleting_a_row_rejects_its_pending_suggestions(
+    api, world, improve, jobs, changes
+):
+    plain = api.create("Plain")
+    response = improve(plain)
+    jobs.run()
+    [suggestion] = suggestions(api, plain)
+    assert suggestion["status"] == "pending"
+    version = response.json()["version"]
+    assert api.delete(plain["id"], version).status_code == 204
+    [after] = suggestions(api, plain)
+    assert (after["status"], after["resolved_by"]) == ("rejected", "faculty")
+    assert len(changes("suggestion", "rejected")) == 1
+
+
+# The model's text is checked like a person's
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {**REPLY, "summary": "x" * 5001},
+        {**REPLY, "reason": "x" * 5001},
+        {**REPLY, "summary": "  "},
+        {**REPLY, "reason": ""},
+    ],
+)
+def test_a_reply_with_too_long_or_empty_text_stores_no_suggestion(
+    api, spec, improve, jobs, model, reply
+):
+    improve()
+    model.reply = reply
+    with pytest.raises(ValueError):
+        jobs.run()
+    assert jobs.job()["status"] == "failed"
+    assert suggestions(api, spec) == []

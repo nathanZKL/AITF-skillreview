@@ -7,7 +7,7 @@ from modules.history.services import record_change
 from modules.jobs.services import job_context
 from modules.skills.services import latest_basis, lock_skills, skills_for
 
-from .editing import _state, new_specialization, plain_text
+from .editing import TEXT_LIMIT, _state, new_specialization, plain_text
 from .models import DEPTHS, LEVELS, TYPES, Specialization
 
 MAX_SKILLS = 25
@@ -68,8 +68,9 @@ def _group(group, keys):
     return {
         "type": kind,
         "name": _text(group.get("name"), 255),
-        "summary": _text(group.get("summary")),
-        "reason": _text(group.get("reason")),
+        # The model must explain its group, within a person's limit.
+        "summary": _text(group.get("summary"), TEXT_LIMIT),
+        "reason": _text(group.get("reason"), TEXT_LIMIT),
         "level": _choice(group.get("level"), LEVELS),
         "depth": _choice(group.get("depth"), DEPTHS),
         "modules": layout,

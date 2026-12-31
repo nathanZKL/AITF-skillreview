@@ -49,6 +49,21 @@ class SpecializationViewSet(ApiViewMixin, GenericViewSet):
     pagination_class = Pagination
     lookup_value_regex = r"\d{1,18}"
 
+    def handle_exception(self, exc):
+        if isinstance(exc, editing.QueueUnavailable):
+            # Like the exports' 503, plus the row as it now is when one changed.
+            body = {
+                "error": {
+                    "code": "queue_unavailable",
+                    "message": str(exc),
+                    "details": {},
+                }
+            }
+            if exc.current is not None:
+                body["current"] = exc.current
+            return Response(body, status=503)
+        return super().handle_exception(exc)
+
     def get_queryset(self):
         return scope(Specialization.objects.all(), self.request.user)
 
@@ -68,7 +83,8 @@ class SpecializationViewSet(ApiViewMixin, GenericViewSet):
             if value is not None:
                 rows = rows.filter(**{field: value})
         page = self.paginate_queryset(rows.order_by("id").values_list("id", flat=True))
-        page = specialization_dicts(Specialization.objects.filter(pk__in=list(page)))
+        # The filters again: a row that stopped matching since is left out.
+        page = specialization_dicts(rows.filter(pk__in=list(page)))
         return self.get_paginated_response(page)
 
     def create(self, request):
@@ -151,13 +167,14 @@ class SpecializationViewSet(ApiViewMixin, GenericViewSet):
         body = _body(request)
         department = department_param(body.pop("department", None), request.user)
         editing.refuse_unknown(body)
-        job = enqueue(
-            "specializations.recommend",
-            department,
-            {"department_id": department},
-            request.user,
-            idempotency_key="recommend",
-        )
+        with editing.published():
+            job = enqueue(
+                "specializations.recommend",
+                department,
+                {"department_id": department},
+                request.user,
+                idempotency_key="recommend",
+            )
         return Response({"job": job.pk}, status=202)
 
     @action(detail=True, methods=["post"])

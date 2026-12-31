@@ -1,3 +1,5 @@
+from django.db import transaction
+
 from modules.exports.services import Document, Heading, Paragraph, Table, register
 
 from .models import Specialization
@@ -47,8 +49,15 @@ def specializations_document(department_id, params):
         rows = rows.filter(pk=params["id"])
     else:
         rows = rows.exclude(status="rejected")
-    # One statement for rows, modules and skills: the file shows one real state.
-    specs = specialization_dicts(rows)
+    # The rows stay locked (id order, no_key) until their skill labels are read,
+    # so no write lands between the two reads; released before rendering.
+    with transaction.atomic():
+        ids = list(
+            rows.select_for_update(no_key=True)
+            .order_by("id")
+            .values_list("id", flat=True)
+        )
+        specs = specialization_dicts(Specialization.objects.filter(pk__in=ids))
     if "id" in params and not specs:
         raise ValueError("That specialization is not in this department.")
     blocks = [Paragraph("No specializations yet.")] if not specs else []

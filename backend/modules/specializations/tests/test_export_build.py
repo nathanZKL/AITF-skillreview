@@ -172,10 +172,26 @@ def test_an_empty_module_is_a_row_in_its_place(api, world, eager, position):
     assert ["Lab"] in body
 
 
+def write_between(world, marker, work):
+    """Run `work` on another connection right after the first query with `marker`.
+
+    It gets a second; a write the export holds off then finishes afterwards.
+    """
+    holder = {}
+
+    def between(execute, sql, params, many, context):
+        result = execute(sql, params, many, context)
+        if not holder and marker in sql:
+            holder["writer"] = in_thread(work)
+            holder["writer"]["thread"].join(1)
+        return result
+
+    return holder, between
+
+
 def test_a_write_between_the_exports_reads_shows_one_real_state(api, world, eager):
     spec = api.do(api.make("Path", ("A", ["k01"])), "confirm")
     before = api.one(spec["id"])
-    done = []
 
     def replace_module():
         body = {
@@ -184,16 +200,40 @@ def test_a_write_between_the_exports_reads_shows_one_real_state(api, world, eage
         }
         return api.put(spec["id"], body).status_code
 
-    def between(execute, sql, params, many, context):
-        result = execute(sql, params, many, context)
-        if not done and '"specializations_module"' in sql:
-            writing = in_thread(replace_module)
-            writing["thread"].join(10)
-            done.append(writing.get("result"))
-        return result
-
+    started, between = write_between(world, '"specializations_module"', replace_module)
     with connection.execute_wrapper(between):
         _, _, body = finished(api, world, {})
-    assert done == [200]
+    writer = started["writer"]
+    writer["thread"].join(10)
+    assert writer["result"] == 200
+    after = api.one(spec["id"])
+    assert body in (expected([before]), expected([after]))
+
+
+def test_a_skill_removed_then_renamed_between_the_reads_shows_one_real_state(
+    api, world, eager
+):
+    spec = api.do(api.make("Path", ("A", ["k01", "k02"])), "confirm")
+    before = api.one(spec["id"])
+    Skill = apps.get_model("skills", "Skill")
+
+    def remove_then_rename():
+        body = {
+            "version": spec["version"],
+            "modules": [{"title": "A", "skills": [{"skill": world.skills["k02"].pk}]}],
+        }
+        status = api.put(spec["id"], body).status_code
+        Skill.objects.filter(pk=world.skills["k01"].pk).update(name="Renamed")
+        return status
+
+    # Right after the statement that reads the rows, modules and placements.
+    started, between = write_between(
+        world, '"specializations_module"', remove_then_rename
+    )
+    with connection.execute_wrapper(between):
+        _, _, body = finished(api, world, {})
+    writer = started["writer"]
+    writer["thread"].join(10)
+    assert writer["result"] == 200
     after = api.one(spec["id"])
     assert body in (expected([before]), expected([after]))

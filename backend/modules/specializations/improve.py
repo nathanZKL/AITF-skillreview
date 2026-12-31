@@ -5,7 +5,7 @@ from django.db import transaction
 from modules.ai import services as ai
 from modules.jobs.services import job_context
 
-from .editing import plain_text
+from .editing import TEXT_LIMIT, plain_text
 from .models import Specialization
 from .queries import get_specialization
 
@@ -21,8 +21,10 @@ def _proposed(reply):
     if (
         type(name) is not str
         or not 0 < len(name.strip()) <= 255
-        or type(summary) is not str
-        or type(reason) is not str
+        or not all(
+            type(text) is str and 0 < len(text.strip()) <= TEXT_LIMIT
+            for text in (summary, reason)
+        )
         or not all(plain_text(text) for text in (name, summary, reason))
     ):
         raise ValueError("The model's reply had invalid values.")

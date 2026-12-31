@@ -163,8 +163,19 @@ def test_patch_changes_fields_bumps_the_version_and_logs_before_and_after(api, c
         2,
     )
     [event] = changes("specialization", "update")
-    assert event["before"] == {"name": "Old", "level": "", "version": 1}
-    assert event["after"] == {"name": "New", "level": "specialist", "version": 2}
+    # The first edit also turns `edited` on, and the log says so.
+    assert event["before"] == {
+        "name": "Old",
+        "level": "",
+        "edited": False,
+        "version": 1,
+    }
+    assert event["after"] == {
+        "name": "New",
+        "level": "specialist",
+        "edited": True,
+        "version": 2,
+    }
 
 
 def test_patch_accepts_null_for_level_and_depth_and_stores_empty(api):
@@ -678,3 +689,44 @@ def test_deleting_a_row_resolves_its_open_flags(api, world):
     assert len(open_flags()) == 1  # reopen leaves it open
     assert api.delete(spec["id"], spec["version"]).status_code == 204
     assert open_flags() == []
+
+
+def test_create_and_delete_log_the_basis_the_source_and_edited(api, changes):
+    spec = api.create("Plain")
+    traced = {"basis": spec["basis"], "source": "person", "edited": False}
+    [created] = changes("specialization", "create")
+    assert {key: created["after"][key] for key in traced} == traced
+    assert api.delete(spec["id"], spec["version"]).status_code == 204
+    [deleted] = changes("specialization", "delete")
+    assert {key: deleted["before"][key] for key in traced} == traced
+
+
+def test_every_action_that_turns_edited_on_logs_it(api, world, changes):
+    spec = api.create("Plain", level="applied", depth="compose")
+    body = api.lay_out(spec, ("A", ["k01"]))
+    [event] = changes("specialization", "modules")
+    assert (event["before"]["edited"], event["after"]["edited"]) == (False, True)
+    api.do(body, "confirm")
+    [event] = changes("specialization", "confirm")
+    assert "edited" not in event["before"] and "edited" not in event["after"]
+
+
+@pytest.mark.parametrize("field", ["summary", "reason"])
+def test_summary_and_reason_hold_at_most_5000_characters(api, field):
+    response = api.post(
+        "",
+        {
+            "department": api.world.cs.pk,
+            "type": "pathway",
+            "name": "N",
+            field: "x" * 5001,
+        },
+    )
+    assert response.status_code == 400
+    assert field in response.json()["error"]["details"]
+    spec = api.create("N", **{field: "x" * 5000})
+    assert spec[field] == "x" * 5000
+    response = api.patch(spec["id"], {"version": spec["version"], field: "y" * 5001})
+    assert response.status_code == 400
+    assert field in response.json()["error"]["details"]
+    assert api.one(spec["id"])[field] == "x" * 5000
