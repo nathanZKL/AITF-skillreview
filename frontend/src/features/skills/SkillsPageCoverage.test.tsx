@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { AuthProvider } from "../../app/auth";
-import { coverage, json, list, page, run, stubApi } from "./coverageTestKit";
+import { coverage, deferred, json, list, page, run, stubApi } from "./coverageTestKit";
 import { POLL_MS, SkillsPage } from "./SkillsPage";
 
 const CS = { id: 3, code: "CS", name: "Computer Science" };
@@ -155,5 +155,56 @@ describe("run history after the page starts or ends a run", () => {
     await screen.findByText("#12", { selector: "td" });
     await user().click(screen.getByRole("button", { name: "Start run" }));
     expect(await screen.findByText("#20", { selector: "td" })).toBeTruthy();
+  });
+});
+
+describe("Start run and re-score exclude each other", () => {
+  const RESCORE = "Re-score with current settings";
+  const openHistory = async () => user().click(await screen.findByRole("button", { name: "Show run history" }));
+
+  test("Re-score is off, and sends nothing, until the page's first runs read has settled", async () => {
+    const first = deferred();
+    let reads = 0;
+    const mock = stubApi({
+      ...base,
+      "GET /api/v2/runs?department=3": () => (++reads === 1 ? first.promise : json(page([run()]))),
+    });
+    renderPage();
+    await openHistory();
+    const button = (await screen.findByRole("button", { name: RESCORE })) as HTMLButtonElement;
+    expect(button.matches(":disabled")).toBe(true);
+    await user().click(button);
+    expect(mock.mock.calls.some(([, i]) => i?.method === "POST")).toBe(false);
+    // The late answer is a running run: the page follows it, and Re-score stays off while it runs.
+    first.resolve(json(page([run({ status: "running", job: 41 })])));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start run" }).matches(":disabled")).toBe(true));
+    expect(mock.mock.calls.some(([, i]) => i?.method === "POST")).toBe(false);
+  });
+
+  test("Start run is off while a re-score is out", async () => {
+    let finish: (r: Response) => void = () => {};
+    stubApi({
+      ...base,
+      "POST /api/v2/runs/12/rescore": () => new Promise<Response>((r) => (finish = r)),
+    });
+    renderPage();
+    await openHistory();
+    await user().click(await screen.findByRole("button", { name: RESCORE }));
+    expect(screen.getByRole("button", { name: "Start run" }).matches(":disabled")).toBe(true);
+    finish(json(run({ id: 20, status: "failed", source_run: 12 }), 400));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start run" }).matches(":disabled")).toBe(false));
+  });
+
+  test("Re-score is off while Start run is out", async () => {
+    stubApi({
+      ...base,
+      "POST /api/v2/runs": () => new Promise<Response>(() => {}),
+    });
+    renderPage();
+    await openHistory();
+    const button = (await screen.findByRole("button", { name: RESCORE })) as HTMLButtonElement;
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start run" }).matches(":disabled")).toBe(false));
+    await user().click(screen.getByRole("button", { name: "Start run" }));
+    expect(button.matches(":disabled")).toBe(true);
   });
 });

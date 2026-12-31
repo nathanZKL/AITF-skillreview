@@ -116,6 +116,8 @@ export function SkillsPage() {
   const [error, setError] = useState<string | null>(null);
   // Kept apart from `error` so a successful refresh can clear it without hiding other errors.
   const [skillsError, setSkillsError] = useState<string | null>(null);
+  // A re-score from the run history is out or waiting for its run; Start run waits for it.
+  const [rescoring, setRescoring] = useState(false);
   const [starting, setStarting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
@@ -352,7 +354,7 @@ export function SkillsPage() {
           <button
             type="button"
             className="button-primary"
-            disabled={busy || loading || departmentId === undefined}
+            disabled={busy || loading || rescoring || departmentId === undefined}
             onClick={() => void start()}
           >
             Start run
@@ -394,6 +396,8 @@ export function SkillsPage() {
               key={departmentId}
               departmentId={departmentId}
               refreshKey={`${followed?.id}:${job?.status}`}
+              disabled={busy || loading}
+              onBusy={setRescoring}
               onStarted={(started) => {
                 if (!alive.current || started.department !== shownDepartment.current) return;
                 setRun(started);
