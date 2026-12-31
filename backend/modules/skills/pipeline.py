@@ -129,7 +129,9 @@ def load_config(config_dir: Path) -> None:
             # Locked first: a save in flight is seen as edited, not overwritten.
             existing = {
                 s.key: s
-                for s in Skill.objects.select_for_update().filter(department=unit)
+                for s in Skill.objects.select_for_update(no_key=True)
+                .filter(department=unit)
+                .order_by("id")
             }
             for key, fields in {**core, **files.get(code, {})}.items():
                 skill = existing.get(key)

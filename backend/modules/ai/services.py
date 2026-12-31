@@ -590,3 +590,14 @@ def resolve_suggestion(suggestion_id, status, user, version) -> dict:
     from . import suggestions
 
     return suggestions.resolve(suggestion_id, status, user, version)
+
+
+def reject_pending(item_type, item_id, user) -> int:
+    """Resolve the item's pending suggestions as rejected, logged like a person's.
+
+    For an item that is being deleted. Joins the caller's transaction; returns
+    how many were rejected.
+    """
+    from . import suggestions
+
+    return suggestions.reject_pending(item_type, item_id, user)

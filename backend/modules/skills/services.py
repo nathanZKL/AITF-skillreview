@@ -476,3 +476,25 @@ def latest_basis(department_id: int) -> dict:
     from . import basis
 
     return basis.latest_basis(department_id)
+
+
+def skill_labels(department_id: int, ids) -> dict[int, dict]:
+    """{id: {id, key, name, status}} of the department's skills in `ids`; one query."""
+    from .models import Skill
+
+    rows = Skill.objects.filter(department_id=department_id, pk__in=list(ids))
+    return {row["id"]: row for row in rows.values("id", "key", "name", "status")}
+
+
+def lock_skills(ids: list[int]) -> dict[int, str]:
+    """Lock the skills in id order inside the caller's transaction; {id: status}.
+
+    Callers that also lock their own rows take those first, then these. Every
+    writer locks skills by id with no_key: a full lock would wait on, and can
+    deadlock with, the key share a new row referencing a skill takes.
+    """
+    from .models import Skill
+
+    rows = Skill.objects.select_for_update(no_key=True).filter(pk__in=list(ids))
+    rows = rows.order_by("id")
+    return dict(rows.values_list("id", "status"))

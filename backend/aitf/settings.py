@@ -89,6 +89,7 @@ CELERY_RESULT_BACKEND = REDIS_URL
 CELERY_BEAT_SCHEDULE = {
     "sweep-stale-jobs": {"task": "jobs.sweep_stale", "schedule": 300.0},
     "skills-coverage-check": {"task": "skills.coverage_check", "schedule": 60.0},
+    "specializations-flags": {"task": "specializations.flags", "schedule": 60.0},
 }
 # Cache (login throttle) on DB 1, apart from the Celery broker's DB.
 cache_redis = urlsplit(REDIS_URL)

@@ -428,7 +428,9 @@ def test_the_loader_locks_the_skills_before_it_decides_what_was_edited(
         if q["sql"].startswith("SELECT") and 'FROM "skills_skill"' in q["sql"]
     ]
     assert selects
-    assert all("FOR UPDATE" in sql for sql in selects)
+    # Skills are locked by id and never with the key, like every other writer.
+    for sql in selects:
+        assert sql.endswith('ORDER BY "skills_skill"."id" ASC FOR NO KEY UPDATE')
 
 
 @pytest.mark.django_db(transaction=True)

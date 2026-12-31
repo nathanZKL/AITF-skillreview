@@ -136,3 +136,20 @@ def resolve(suggestion_id, status, user, version):
             {"status": status, "version": version + 1},
         )
     return as_dict(suggestion)
+
+
+def reject_pending(item_type, item_id, user):
+    with transaction.atomic():
+        pending = (
+            Suggestion.objects.select_for_update()
+            .filter(
+                item_type=item_type,
+                item_id=str(item_id),
+                status=Suggestion.Status.PENDING,
+            )
+            .order_by("id")
+        )
+        rows = list(pending.values_list("id", "version"))
+        for suggestion_id, version in rows:
+            resolve(suggestion_id, Suggestion.Status.REJECTED, user, version)
+    return len(rows)
