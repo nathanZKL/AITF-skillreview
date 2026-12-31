@@ -153,3 +153,149 @@ def test_a_retirement_waits_for_a_confirm_in_progress(api, world, monkeypatch):
     retiring["thread"].join(10)
     assert confirming["result"].status_code == 200
     assert Skill.objects.get(pk=world.skills["k02"].pk).status == "retired"
+
+
+# Skills are locked by id with FOR NO KEY UPDATE, so the key share that a
+# new row referencing a skill takes until its commit never blocks a confirm.
+
+
+def held_open(work):
+    """Run `work` in a transaction on its own connection and keep it open."""
+    ready, release = threading.Event(), threading.Event()
+
+    def run():
+        with transaction.atomic():
+            work()
+            # Foreign keys are checked at commit; check now and keep the lock
+            # those checks take, as a commit in progress holds it.
+            with connection.cursor() as cursor:
+                cursor.execute("SET CONSTRAINTS ALL IMMEDIATE")
+            ready.set()
+            release.wait(10)
+
+    out = in_thread(run)
+    assert ready.wait(10)
+    out["release"] = release
+    return out
+
+
+def confirm_beside(api, spec, holder):
+    confirming = in_thread(lambda: api.act(spec, "confirm"))
+    confirming["thread"].join(3)
+    waited = confirming["thread"].is_alive()
+    holder["release"].set()
+    holder["thread"].join(10)
+    confirming["thread"].join(10)
+    assert not waited, "the confirm waited for a transaction that only adds rows"
+    assert confirming["result"].status_code == 200, confirming["result"].content
+
+
+def test_a_confirm_does_not_wait_for_a_scoring_run_that_tags_its_skills(api, world):
+    spec = api.make("Path", ("A", ["k01", "k02"]))
+    Run = apps.get_model("ingest", "Run")
+    Posting = apps.get_model("ingest", "Posting")
+    Tag = apps.get_model("skills", "PostingTag")
+
+    def tag():
+        run = Run.objects.create(department=world.cs, status="running", settings={})
+        posting = Posting.objects.create(
+            run=run,
+            source="s",
+            external_id="1",
+            company="c",
+            title="t",
+            location="l",
+            url="u",
+            text="x",
+        )
+        Tag.objects.create(run=run, posting=posting, skill=world.skills["k02"])
+
+    confirm_beside(api, spec, held_open(tag))
+
+
+def test_a_confirm_does_not_wait_for_modules_written_on_another_row(api, world):
+    spec = api.make("Path", ("A", ["k01", "k02"]))
+    other = api.create("Other")
+
+    def lay_out():
+        editing.set_modules(
+            other["id"],
+            other["version"],
+            [{"title": "B", "skills": [{"skill": world.skills["k02"].pk}]}],
+            world.faculty,
+        )
+
+    confirm_beside(api, spec, held_open(lay_out))
+
+
+# Flags read the status under the row lock
+
+
+def score_event(world, key="k01"):
+    from modules.history import services as history
+
+    with transaction.atomic():
+        history.emit(
+            "skill.score_changed",
+            world.cs.pk,
+            {"skill_id": world.skills[key].pk, "total": 0.1, "previous_total": 0.9},
+        )
+
+
+def open_flags(api, world):
+    response = api.client().get(
+        "/api/v2/flags", {"department": world.cs.pk, "open": "true"}
+    )
+    return response.json()["results"]
+
+
+def test_an_event_handled_during_a_confirm_flags_the_confirmed_row(
+    api, world, monkeypatch
+):
+    from modules.specializations import flags
+
+    spec = api.make("Path", ("A", ["k01"]))
+    inside, release = threading.Event(), threading.Event()
+    original = editing._save
+
+    def held(*args, **kwargs):
+        original(*args, **kwargs)
+        inside.set()
+        release.wait(10)
+
+    monkeypatch.setattr(editing, "_save", held)
+    confirming = in_thread(lambda: api.act(spec, "confirm"))
+    assert inside.wait(10)
+    score_event(world)
+    handling = in_thread(flags.raise_flags)
+    time.sleep(0.5)
+    release.set()
+    confirming["thread"].join(10)
+    handling["thread"].join(10)
+    assert confirming["result"].status_code == 200
+    assert handling["result"] == 1
+    assert [f["item_id"] for f in open_flags(api, world)] == [str(spec["id"])]
+
+
+def test_no_flag_is_raised_on_a_row_deleted_while_the_event_is_handled(
+    api, world, monkeypatch
+):
+    from modules.specializations import flags
+
+    spec = api.do(api.make("Path", ("A", ["k01"])), "confirm")
+    score_event(world)
+    original = flags.skills_for
+
+    def reopen_and_delete(*args):
+        def work():
+            reopened = api.do(spec, "reopen")
+            return api.delete(reopened["id"], reopened["version"]).status_code
+
+        deleting = in_thread(work)
+        deleting["thread"].join(10)
+        assert deleting["result"] == 204
+        return original(*args)
+
+    monkeypatch.setattr(flags, "skills_for", reopen_and_delete)
+    assert flags.raise_flags() == 1
+    assert open_flags(api, world) == []

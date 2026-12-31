@@ -604,6 +604,16 @@ def request_improve(specialization_id, version, instruction, user):
         if not spec.edited:
             spec.edited = True
             spec.save(update_fields=["edited"])
+        # Logged, not versioned: the text is unchanged until a suggestion is taken.
+        record_change(
+            user,
+            "specialization",
+            str(spec.pk),
+            spec.department_id,
+            "improve_requested",
+            {},
+            {"instruction": instruction},
+        )
         return enqueue(
             "specializations.improve",
             spec.department_id,

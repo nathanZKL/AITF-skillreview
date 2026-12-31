@@ -5,7 +5,7 @@ from django.db import transaction
 from modules.history.services import mark_handled, pending_events, raise_flag
 from modules.skills.services import skills_for
 
-from .models import ModuleSkill
+from .models import ModuleSkill, Specialization
 
 CONSUMER = "specializations"
 EVENT_TYPES = [
@@ -48,24 +48,29 @@ def raise_flags():
                 skill_id = event.payload.get("skill_id") or event.payload.get("skill")
                 if type(skill_id) is not int:
                     continue
-                # An event from just before a confirm may still flag it: one extra
-                # look is safe, a missed change is not.
-                ids = (
+                holders = list(
                     ModuleSkill.objects.filter(
                         skill_id=skill_id,
                         specialization__department_id=event.department_id,
-                        specialization__status="confirmed",
-                    )
-                    .order_by("specialization_id")
-                    .values_list("specialization_id", flat=True)
-                    .distinct()
+                    ).values_list("specialization_id", flat=True)
                 )
-                if not ids:
+                if not holders:
                     continue
                 rows = skills_for(event.department_id, [skill_id])
                 title, message = _text(
                     event, rows[0]["name"] if rows else f"#{skill_id}"
                 )
+                # Every holder whatever its status, locked like every other write:
+                # a confirm in progress is waited for, a deleted row is gone. An
+                # event from just before a confirm may still flag it: one extra
+                # look is safe, a missed change is not.
+                ids = (
+                    Specialization.objects.select_for_update()
+                    .filter(pk__in=holders)
+                    .order_by("id")
+                    .values_list("id", "status")
+                )
+                ids = [spec_id for spec_id, status in ids if status == "confirmed"]
                 for spec_id in ids:
                     raise_flag(
                         event.department_id,

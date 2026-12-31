@@ -190,10 +190,20 @@ def test_valid_groups_become_proposed_ai_rows_with_the_latest_basis(
         group("k01", "nope"),
         group("k01"),  # too few
         group(*[f"k{n:02d}" for n in range(1, 10)]),  # nine
-        group("k01", "k02", modules=[{"title": "A", "skills": ["k01", "k02", "k01"]}]),
+        # A repeated skill is skipped, then the group is checked.
+        group("k01", modules=[{"title": "A", "skills": ["k01", "k01"]}]),
+        group(
+            "k01",
+            modules=[
+                {"title": "A", "skills": ["k01"]},
+                {"title": "B", "skills": ["k01"]},
+            ],
+        ),
+        group(*[f"k{n:02d}" for n in range(1, 10)], "k01"),  # nine distinct
         group(
             "k01",
             "k02",
+            type="module",
             modules=[
                 {"title": "A", "skills": ["k01", "k02"]},
                 {"title": "B", "skills": ["k01"]},
@@ -238,6 +248,52 @@ def test_a_bad_group_is_dropped_and_the_good_one_kept(api, world, jobs, model, b
     start_and_run(jobs, world)
     assert jobs.job()["status"] == "succeeded"
     assert [r["name"] for r in rows(api, world)] == ["Good"]
+
+
+def layout_of(row):
+    return [(m["title"], [s["key"] for s in m["skills"]]) for m in row["modules"]]
+
+
+@pytest.mark.parametrize(
+    "modules, stored",
+    [
+        ([("A", ["k01", "k02", "k01"])], [("A", ["k01", "k02"])]),
+        ([("A", ["k01", "k02"]), ("B", ["k01"])], [("A", ["k01", "k02"])]),
+        (
+            [("A", ["k01", "k02"]), ("B", ["k02", "k03", "k01"])],
+            [("A", ["k01", "k02"]), ("B", ["k03"])],
+        ),
+    ],
+)
+def test_a_repeated_skill_keeps_its_first_place_and_an_emptied_module_goes(
+    api, world, jobs, model, modules, stored
+):
+    raw = [{"title": t, "skills": keys} for t, keys in modules]
+    model.reply = {"groups": [group(modules=raw)]}
+    start_and_run(jobs, world)
+    assert jobs.job()["status"] == "succeeded"
+    [row] = rows(api, world)
+    assert layout_of(row) == stored
+
+
+def test_a_cancel_while_the_model_answers_cancels_and_changes_nothing(
+    api, world, jobs, model, monkeypatch
+):
+    model.reply = {"groups": [GOOD]}
+    start_and_run(jobs, world)
+    before = rows(api, world)
+    jobs.start("/recommend", {"department": world.cs.pk})
+    job_id = jobs.queued[-1]["args"][0]
+
+    def answer(stage, purpose, fields):
+        response = api.client().post(f"/api/v2/jobs/{job_id}/cancel")
+        assert response.status_code == 200, response.content
+        return {"groups": [group("k03", "k04", name="Fresh")]}
+
+    monkeypatch.setattr(ai, "complete", answer)
+    jobs.run()
+    assert jobs.job()["status"] == "cancelled"
+    assert rows(api, world) == before
 
 
 @pytest.mark.parametrize(
@@ -306,11 +362,31 @@ def test_a_re_run_replaces_only_untouched_ai_rows(api, world, jobs, model, chang
     confirmed = api.do(old["Old 2"], "confirm")
     rejected = api.do(old["Old 3"], "reject")
     person = api.make("By hand", ("A", ["k05"]))
+    # Rows nobody edited after they were made, but not made by the model.
+    api.create("Posted")
+    one, two = api.make("One", ("A", ["k06"])), api.make("Two", ("B", ["k07"]))
+    items = [{"id": r["id"], "version": r["version"]} for r in (one, two)]
+    merge = {"department": world.cs.pk, "items": items, "name": "Merged"}
+    api.ok(api.post("/merge", {**merge, "type": "pathway"}), 201)
+    whole = api.make("Whole", ("A", ["k08", "k09"]))
+    halves = {"version": whole["version"], "skills": [world.skills["k08"].pk]}
+    api.ok(api.post(f"/{whole['id']}/split", {**halves, "name": "Half"}), 201)
     untouched = [old["Old 4"], old["Old 5"]]
+    kept = {
+        r["name"]: r
+        for r in rows(api, world)
+        if r["id"] not in {u["id"] for u in untouched}
+    }
+    assert {kept[n]["source"] for n in ("Posted", "Merged", "Half", "Whole")} == {
+        "person",
+        "merge",
+        "split",
+    }
     model.reply = {"groups": [group("k03", "k04", name="Fresh")]}
     start_and_run(jobs, world)
     after = {r["name"]: r for r in rows(api, world)}
-    assert set(after) == {"Old 1", "Old 2", "Old 3", "By hand", "Fresh"}
+    assert {n: r for n, r in after.items() if n != "Fresh"} == kept
+    assert {"Old 1", "Old 2", "Old 3", "By hand", "Posted", "Merged"} <= set(after)
     assert after["Old 1"] == edited
     assert after["Old 2"] == confirmed
     assert after["Old 3"] == rejected

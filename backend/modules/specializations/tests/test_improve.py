@@ -417,3 +417,56 @@ def test_a_delete_while_the_model_works_stores_no_suggestion(
     assert job["status"] == "failed"
     assert job["message"] == "The specialization was deleted; nothing was stored."
     assert suggestions(api, plain) == []
+
+
+def test_a_cancel_while_the_model_answers_stores_no_suggestion(
+    api, spec, improve, jobs, monkeypatch
+):
+    improve()
+    job_id = jobs.queued[-1]["args"][0]
+
+    def answer(stage, purpose, fields):
+        response = api.client().post(f"/api/v2/jobs/{job_id}/cancel")
+        assert response.status_code == 200, response.content
+        return dict(REPLY)
+
+    monkeypatch.setattr(ai, "complete", answer)
+    jobs.run()
+    assert jobs.job()["status"] == "cancelled"
+    assert suggestions(api, spec) == []
+    row = api.one(spec["id"])
+    assert [row[f] for f in ("version", "name", "summary", "reason")] == [
+        spec[f] for f in ("version", "name", "summary", "reason")
+    ]
+
+
+def test_an_improve_request_is_logged_without_a_new_version(
+    api, spec, improve, changes
+):
+    improve()
+    [entry] = changes("specialization", "improve_requested", str(spec["id"]))
+    assert entry["before"] == {} and entry["after"] == {
+        "instruction": "Make it clearer"
+    }
+    assert api.one(spec["id"])["version"] == spec["version"]
+    improve(api.one(spec["id"]))
+    assert len(changes("specialization", "improve_requested")) == 2
+
+
+def test_accepting_into_a_confirmed_row_with_a_skill_retired_since_is_allowed(
+    api, world, spec, improve, jobs
+):
+    from django.apps import apps
+
+    confirmed = api.do(spec, "confirm")
+    apps.get_model("skills", "Skill").objects.filter(pk=world.skills["k02"].pk).update(
+        status="retired"
+    )
+    improve(confirmed)
+    jobs.run()
+    [suggestion] = suggestions(api, confirmed)
+    response = decide(
+        api, confirmed, suggestion, "accept", version=confirmed["version"]
+    )
+    body = api.ok(response)
+    assert (body["name"], body["status"]) == (REPLY["name"], "confirmed")

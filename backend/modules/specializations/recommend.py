@@ -48,11 +48,18 @@ def _group(group, keys):
         skills = module.get("skills")
         if type(skills) is not list or not skills:
             raise ValueError("bad skills")
+        kept = []
         for key in skills:
-            if type(key) is not str or key not in keys or key in seen:
-                raise ValueError("unknown or repeated skill")
-            seen.add(key)
-        layout.append({"title": _text(module.get("title"), 255), "skills": skills})
+            if type(key) is not str or key not in keys:
+                raise ValueError("unknown skill")
+            # The model often repeats a skill: its first use, in teaching order,
+            # stays and later ones are skipped.
+            if key not in seen:
+                seen.add(key)
+                kept.append(key)
+        title = _text(module.get("title"), 255)
+        if kept:  # a module emptied only by that repair is dropped
+            layout.append({"title": title, "skills": kept})
     if not 2 <= len(seen) <= 8:
         raise ValueError("a group needs 2 to 8 skills")
     return {

@@ -481,9 +481,12 @@ def latest_basis(department_id: int) -> dict:
 def lock_skills(ids: list[int]) -> dict[int, str]:
     """Lock the skills in id order inside the caller's transaction; {id: status}.
 
-    Callers that also lock their own rows take those first, then these.
+    Callers that also lock their own rows take those first, then these. Every
+    writer locks skills by id with no_key: a full lock would wait on, and can
+    deadlock with, the key share a new row referencing a skill takes.
     """
     from .models import Skill
 
-    rows = Skill.objects.select_for_update().filter(pk__in=list(ids)).order_by("id")
+    rows = Skill.objects.select_for_update(no_key=True).filter(pk__in=list(ids))
+    rows = rows.order_by("id")
     return dict(rows.values_list("id", "status"))
