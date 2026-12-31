@@ -28,7 +28,8 @@ def _proposed(reply):
         or not all(plain_text(text) for text in (name, summary, reason))
     ):
         raise ValueError("The model's reply had invalid values.")
-    return {"name": name.strip(), "summary": summary, "reason": reason}
+    # Stored as measured: stripped, as recommend stores its groups.
+    return {"name": name.strip(), "summary": summary.strip(), "reason": reason.strip()}
 
 
 def execute(job_id, specialization_id, version, instruction):

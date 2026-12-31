@@ -647,3 +647,19 @@ def test_a_reply_with_too_long_or_empty_text_stores_no_suggestion(
         jobs.run()
     assert jobs.job()["status"] == "failed"
     assert suggestions(api, spec) == []
+
+
+def test_a_reply_is_stored_stripped_so_it_can_be_accepted(
+    api, spec, improve, jobs, model
+):
+    improve()
+    model.reply = {"name": " N ", "summary": "x" * 5000 + "\n", "reason": "\tWhy. "}
+    jobs.run()
+    [suggestion] = suggestions(api, spec)
+    assert suggestion["proposed"] == {
+        "name": "N",
+        "summary": "x" * 5000,
+        "reason": "Why.",
+    }
+    response = decide(api, spec, suggestion, "accept", version=spec["version"])
+    assert response.status_code == 200, response.content

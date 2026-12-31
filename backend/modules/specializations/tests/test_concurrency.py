@@ -409,3 +409,126 @@ def test_a_filtered_list_shows_only_rows_that_match_when_read(api, world):
         body = api.ok(api.get("", department=world.cs.pk, status="proposed"))
     assert done
     assert all(row["status"] == "proposed" for row in body["results"])
+
+
+# The export reads one snapshot and never waits for a write
+
+
+def held_writer(monkeypatch, target, name, work):
+    """Run `work` on its own connection and hold its transaction open after
+    the first call of `target.name` in that thread."""
+    inside, release = threading.Event(), threading.Event()
+    original = getattr(target, name)
+
+    def hold(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if threading.current_thread().name == "held-writer" and not inside.is_set():
+            inside.set()
+            release.wait(10)
+        return result
+
+    monkeypatch.setattr(target, name, hold)
+    out = {}
+
+    def run():
+        try:
+            out["result"] = work()
+        finally:
+            connection.close()
+
+    out["thread"] = threading.Thread(target=run, name="held-writer")
+    out["thread"].start()
+    assert inside.wait(10)
+    out["release"] = release
+    return out
+
+
+def export_now(world):
+    from modules.exports import services as exports
+
+    _, provider = exports.registered("specializations")
+    return provider(world.cs.pk, {})
+
+
+def export_beside(world, writer):
+    """The export taken while `writer` is uncommitted; it must not wait."""
+    exporting = in_thread(lambda: export_now(world))
+    exporting["thread"].join(5)
+    waited = exporting["thread"].is_alive()
+    writer["release"].set()
+    writer["thread"].join(10)
+    exporting["thread"].join(10)
+    assert not waited, "the export waited for an uncommitted write"
+    return exporting["result"]
+
+
+def test_an_export_during_an_uncommitted_merge_shows_the_state_before(
+    api, world, monkeypatch
+):
+    one = api.make("One", ("A", ["k01"]))
+    two = api.make("Two", ("B", ["k02"]))
+    before = export_now(world)
+    writer = held_writer(
+        monkeypatch,
+        editing,
+        "get_specialization",
+        lambda: api.post("/merge", merge_body(world, one, two)).status_code,
+    )
+    during = export_beside(world, writer)
+    assert writer["result"] == 201
+    assert (during.meta, during.blocks) == (before.meta, before.blocks)
+
+
+def test_an_export_during_an_uncommitted_split_shows_the_state_before(
+    api, world, monkeypatch
+):
+    spec = api.make("Path", ("A", ["k01", "k02"]))
+    before = export_now(world)
+    body = {"version": spec["version"], "skills": [world.skills["k01"].pk], "name": "H"}
+    writer = held_writer(
+        monkeypatch,
+        editing,
+        "get_specialization",
+        lambda: api.post(f"/{spec['id']}/split", body).status_code,
+    )
+    during = export_beside(world, writer)
+    assert writer["result"] == 201
+    assert (during.meta, during.blocks) == (before.meta, before.blocks)
+
+
+def test_an_export_during_an_uncommitted_recommend_re_run_shows_the_state_before(
+    api, world, monkeypatch, jobs, model
+):
+    from modules.specializations import recommend
+
+    def group(name, *keys):
+        return {
+            "type": "pathway",
+            "name": name,
+            "summary": "A summary.",
+            "reason": "A reason.",
+            "level": "applied",
+            "depth": "compose",
+            "modules": [{"title": "Core", "skills": list(keys)}],
+        }
+
+    model.reply = {"groups": [group("Old", "k01", "k02")]}
+    jobs.start("/recommend", {"department": world.cs.pk})
+    jobs.run()
+    before = export_now(world)
+    assert before.meta["ids"]
+    model.reply = {"groups": [group("New", "k03", "k04")]}
+    jobs.start("/recommend", {"department": world.cs.pk})
+    writer = held_writer(monkeypatch, recommend, "new_specialization", jobs.run)
+    during = export_beside(world, writer)
+    assert jobs.job()["status"] == "succeeded"
+    assert (during.meta, during.blocks) == (before.meta, before.blocks)
+
+
+def test_the_export_refuses_a_transaction_that_already_ran_a_query(api, world):
+    api.make("One", ("A", ["k01"]))
+    Specialization = apps.get_model("specializations", "Specialization")
+    with transaction.atomic():
+        Specialization.objects.count()
+        with pytest.raises(RuntimeError, match="its own transaction"):
+            export_now(world)

@@ -10,7 +10,8 @@ from modules.exports import renderers, services
 from modules.skills.models import Skill
 from modules.specializations.models import Module, ModuleSkill, Specialization
 
-pytestmark = pytest.mark.django_db
+# The provider opens its own transaction, so the test cannot run inside one.
+pytestmark = pytest.mark.django_db(transaction=True)
 
 
 @pytest.fixture

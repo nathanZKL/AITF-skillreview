@@ -1,4 +1,4 @@
-from django.db import transaction
+from django.db import connection, transaction
 
 from modules.exports.services import Document, Heading, Paragraph, Table, register
 
@@ -49,15 +49,18 @@ def specializations_document(department_id, params):
         rows = rows.filter(pk=params["id"])
     else:
         rows = rows.exclude(status="rejected")
-    # The rows stay locked (id order, no_key) until their skill labels are read,
-    # so no write lands between the two reads; released before rendering.
-    with transaction.atomic():
-        ids = list(
-            rows.select_for_update(no_key=True)
-            .order_by("id")
-            .values_list("id", flat=True)
+    # Rows and skill labels come from one REPEATABLE READ snapshot, so no write
+    # lands between the reads and none is waited for; closed before rendering.
+    # The level can only be set as a transaction's first statement.
+    if connection.in_atomic_block:
+        raise RuntimeError(
+            "The specializations export reads in its own transaction; "
+            "call it outside any open transaction."
         )
-        specs = specialization_dicts(Specialization.objects.filter(pk__in=ids))
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        specs = specialization_dicts(rows)
     if "id" in params and not specs:
         raise ValueError("That specialization is not in this department.")
     blocks = [Paragraph("No specializations yet.")] if not specs else []
