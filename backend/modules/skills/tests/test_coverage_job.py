@@ -1,0 +1,253 @@
+import pytest
+
+from modules.ai.services import AIError
+from modules.skills import coverage
+from modules.skills.models import Coverage, CoverageState, MatchCache
+from modules.skills.tests import coverage_support as support
+from modules.skills.tests.coverage_support import add_course, add_syllabus, job_model
+
+pytestmark = pytest.mark.django_db
+
+# Fixtures live in coverage_support; assigning them registers them here.
+complete = support.complete
+desk = support.desk
+embed = support.embed
+python_skill = support.python_skill
+published = support.published
+
+BASICS = "Week 1: Python basics and loops."
+PROJECT = "Python is used in the project."
+OTHER = "Databases and indexing."
+
+
+def three_courses(cs):
+    return (
+        add_course(cs, "CSCI 1000", [BASICS], [0])[0],
+        add_course(cs, "CSCI 2000", [PROJECT], [1])[0],
+        add_course(cs, "CSCI 3000", [OTHER], [2])[0],
+    )
+
+
+def test_job_writes_covered_needs_verification_and_gap(
+    desk, python_skill, complete, embed
+):
+    three_courses(desk.cs)
+    complete.say(BASICS, "covered", "Python basics   and\nloops")
+    complete.say(PROJECT, "covered", "Python is taught in depth")
+
+    desk.run()
+
+    rows = desk.rows(python_skill)
+    assert {code: r.status for code, r in rows.items()} == {
+        "CSCI 1000": "covered",
+        "CSCI 2000": "needs verification",
+        "CSCI 3000": "potential gap",
+    }
+    assert rows["CSCI 1000"].quote == "Python basics and loops"
+    assert rows["CSCI 1000"].passage_text == BASICS
+    assert rows["CSCI 1000"].source == "ai"
+    assert rows["CSCI 2000"].quote == ""
+    assert rows["CSCI 3000"].passage_text == OTHER
+    assert rows["CSCI 3000"].syllabus_id is not None
+    assert embed.calls == [["search_query: Python: A skill."]]
+
+
+def test_job_stops_at_the_first_covered_passage(desk, python_skill, complete, embed):
+    first, second, third = "Intro to Loops.", "Python basics here.", "Python again."
+    add_course(desk.cs, "CSCI 1000", [first, second, third], [0, 1, 2])
+    complete.say(second, "covered", "Python basics")
+    complete.say(third, "covered", "Python again")
+
+    desk.run()
+
+    assert [c["passage"] for c in complete.calls] == [first, second]
+    row = desk.rows(python_skill)["CSCI 1000"]
+    assert (row.status, row.passage_text) == ("covered", second)
+
+
+def test_courses_beyond_the_top_26_are_not_checked(desk, python_skill, complete, embed):
+    for i in range(28):
+        add_course(desk.cs, f"CSCI {1000 + i}", [f"Topic {i}."], [i])
+
+    desk.run()
+
+    statuses = desk.statuses(python_skill)
+    assert len(complete.calls) == 26
+    assert sum(s == "potential gap" for s in statuses.values()) == 26
+    assert statuses["CSCI 1026"] == statuses["CSCI 1027"] == "not checked"
+    assert desk.rows(python_skill)["CSCI 1027"].passage_text == ""
+
+
+def test_a_second_refresh_sends_nothing_to_the_model(
+    desk, python_skill, complete, embed
+):
+    three_courses(desk.cs)
+    complete.say(BASICS, "covered", "Python basics")
+    desk.run()
+    sent = len(complete.calls)
+    assert sent == 3
+
+    desk.run()
+
+    assert len(complete.calls) == sent
+    assert MatchCache.objects.count() == 3
+    assert sorted(desk.statuses(python_skill).values()) == [
+        "covered",
+        "potential gap",
+        "potential gap",
+    ]
+
+
+def test_assessment_quote_is_kept_when_verbatim_and_dropped_otherwise(
+    desk, python_skill, complete, embed
+):
+    exam = "Final exam: Python programming exam."
+    add_course(desk.cs, "CSCI 1000", [exam], [0])
+    add_course(desk.cs, "CSCI 2000", [PROJECT], [1])
+    complete.say(exam, "covered", "Python programming", "Final exam: Python")
+    complete.say(PROJECT, "covered", "Python is used", "A capstone exam on Python")
+
+    desk.run()
+
+    rows = desk.rows(python_skill)
+    assert rows["CSCI 1000"].assessment_quote == "Final exam: Python"
+    assert rows["CSCI 2000"].assessment_quote == ""
+
+
+def test_an_invalid_answer_fails_the_job_and_is_not_cached(
+    desk, python_skill, complete, embed
+):
+    add_course(desk.cs, "CSCI 1000", [BASICS], [0])
+    complete.answers[BASICS] = {"status": "maybe", "quote": "", "assessment_quote": ""}
+
+    with pytest.raises(ValueError):
+        desk.run()
+
+    assert not MatchCache.objects.exists()
+    state = CoverageState.objects.get(department=desk.cs)
+    assert state.failed_state == coverage.department_state(desk.cs.pk)
+    assert state.failed_at is not None
+    assert state.matched_state == ""
+
+
+def test_cancel_keeps_finished_answers_and_leaves_the_rest_waiting(
+    desk, python_skill, complete, embed
+):
+    three_courses(desk.cs)
+    job = desk.refresh().json()["job"]
+    complete.before = lambda n: desk.cancel(job) if n == 2 else None
+
+    coverage.execute(job, desk.cs.pk)
+
+    assert job_model().objects.get(pk=job).status == "cancelled"
+    assert desk.statuses(python_skill) == {
+        "CSCI 1000": "potential gap",
+        "CSCI 2000": "potential gap",
+        "CSCI 3000": "waiting",
+    }
+    assert MatchCache.objects.count() == 2
+    assert not CoverageState.objects.filter(matched_state__gt="").exists()
+    # A person stopped it: the beat does not start it again right away.
+    jobs = job_model().objects.filter(kind="skills.coverage", department=desk.cs)
+    coverage.check_departments()
+    assert jobs.count() == 1
+
+
+def test_refresh_without_indexed_courses_writes_nothing(
+    desk, python_skill, complete, embed
+):
+    desk.run()
+
+    assert not Coverage.objects.exists()
+    assert embed.calls == []
+    state = CoverageState.objects.get(department=desk.cs)
+    assert state.matched_state == coverage.department_state(desk.cs.pk)
+
+
+def test_a_syllabus_replaced_during_a_refresh_queues_another(
+    desk, python_skill, complete, embed
+):
+    course = three_courses(desk.cs)[0]
+    complete.before = lambda n: (
+        add_syllabus(desk.cs, course, ["New text."], [0]) if n == 1 else None
+    )
+
+    desk.run()
+
+    state = CoverageState.objects.get(department=desk.cs)
+    assert state.matched_state != coverage.department_state(desk.cs.pk)
+    jobs = job_model().objects.filter(kind="skills.coverage", department=desk.cs)
+    before = jobs.count()
+    coverage.check_departments()
+    assert jobs.count() == before + 1
+    assert jobs.filter(status="queued").count() == 1
+
+
+def test_the_beat_queues_one_refresh_and_none_when_the_state_matches(
+    desk, python_skill, complete, embed
+):
+    three_courses(desk.cs)
+    jobs = job_model().objects.filter(kind="skills.coverage", department=desk.cs)
+
+    coverage.check_departments()
+    coverage.check_departments()
+    assert jobs.filter(department=desk.cs, status="queued").count() == 1
+    assert jobs.get().created_by is None
+
+    desk.run()  # the queued job and a user refresh share one idempotency key
+    done = jobs.count()
+    coverage.check_departments()
+
+    assert jobs.count() == done
+    assert complete.calls and len(embed.calls) == 1
+
+
+def test_a_new_skill_description_makes_the_beat_queue_again(
+    desk, python_skill, complete, embed
+):
+    three_courses(desk.cs)
+    desk.run()
+    jobs = job_model().objects.filter(kind="skills.coverage", department=desk.cs)
+    done = jobs.count()
+    python_skill.description = "Writing programs in Python."
+    python_skill.save()
+
+    coverage.check_departments()
+
+    assert jobs.count() == done + 1
+
+
+def test_the_beat_waits_after_a_failure_on_the_same_state(
+    desk, python_skill, complete, embed
+):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    three_courses(desk.cs)
+    state = CoverageState.objects.create(
+        department=desk.cs,
+        matched_state="old",
+        failed_state=coverage.department_state(desk.cs.pk),
+        failed_at=timezone.now() - timedelta(minutes=5),
+    )
+    jobs = job_model().objects.filter(kind="skills.coverage", department=desk.cs)
+
+    coverage.check_departments()
+    assert not jobs.exists()
+
+    state.failed_at = timezone.now() - timedelta(minutes=20)
+    state.save()
+    coverage.check_departments()
+    assert jobs.count() == 1
+
+
+def test_a_failed_model_call_records_the_failure(desk, python_skill, complete, embed):
+    three_courses(desk.cs)
+    complete.before = lambda n: (_ for _ in ()).throw(AIError("down"))
+
+    with pytest.raises(AIError):
+        desk.run()
+
+    state = CoverageState.objects.get(department=desk.cs)
+    assert state.failed_state

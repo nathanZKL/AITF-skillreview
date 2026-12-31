@@ -19,5 +19,6 @@ class RunSerializer(serializers.ModelSerializer):
             "posting_count",
             "source_results",
             "settings",
+            "source_run",
         )
         read_only_fields = fields

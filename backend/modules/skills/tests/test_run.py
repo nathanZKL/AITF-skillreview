@@ -165,7 +165,7 @@ def test_retired_and_candidate_skills_are_untagged_and_unscored(
     assert set(runs.scores(started)) == {"python", "sql", "lua"}
     snapshot = RunSkills.objects.get(run_id=started.run).skills
     assert [item["key"] for item in snapshot] == ["lua", "python", "sql"]
-    assert set(snapshot[0]) == {"id", "key", "name", "aliases", "expert"}
+    assert set(snapshot[0]) == {"id", "key", "name", "aliases", "expert", "coverage"}
 
 
 def test_scores_equal_score_called_on_hand_built_counts(runs, web, cs_skills):
@@ -268,7 +268,8 @@ def test_the_skills_snapshot_event_lists_the_skills_in_key_order(runs, web, cs_s
         Skill.objects.get(department=runs.cs, key=key).pk for key in ("python", "sql")
     ]
     assert event["actor"] is None
-    assert event["after"] == {"count": 2, "skills": ids}
+    assert set(event["after"]) == {"count", "skills", "syllabus_state"}
+    assert (event["after"]["count"], event["after"]["skills"]) == (2, ids)
 
 
 def test_progress_reports_collected_sources(runs, web, cs_skills):

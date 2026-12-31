@@ -503,3 +503,10 @@ def syllabus_state(department_id: int) -> str:
     from . import _queries
 
     return _queries.syllabus_state(department_id)
+
+
+def current_syllabi(department_id: int) -> dict[int, int]:
+    """{course_id: syllabus_id} for the department's current indexed syllabi."""
+    from . import _queries
+
+    return _queries.current_syllabi(department_id)

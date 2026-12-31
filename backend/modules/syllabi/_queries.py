@@ -81,3 +81,10 @@ def syllabus_state(department_id):
     )
     lines = sorted(f"{i}:{c}:{s}" for i, c, s in rows)
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+
+def current_syllabi(department_id):
+    rows = Syllabus.objects.filter(
+        department_id=department_id, course__isnull=False, **CURRENT
+    ).values_list("course_id", "id")
+    return dict(rows)

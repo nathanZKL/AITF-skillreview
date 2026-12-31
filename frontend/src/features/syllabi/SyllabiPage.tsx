@@ -12,6 +12,7 @@ import { JobProgress } from "../../components/JobProgress";
 import { Page } from "../../components/Page";
 import { StatusBadge } from "../../components/StatusBadge";
 import { Table } from "../../components/Table";
+import { CourseSkills } from "./CourseSkills";
 import type { Course, Syllabus, SyllabusDetail } from "./types";
 
 const MAX_BYTES = 25 * 1024 * 1024;
@@ -296,6 +297,7 @@ function ViewDialog({ syllabus, onClose }: { syllabus: Syllabus; onClose: () => 
             {detail.text}
           </pre>
           {!detail.text && <p>No text was extracted from this file.</p>}
+          {detail.course && <CourseSkills courseId={detail.course.id} departmentId={detail.department} />}
         </>
       )}
     </Dialog>

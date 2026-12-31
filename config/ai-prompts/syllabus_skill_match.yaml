@@ -17,6 +17,9 @@ instructions: |
   5. The text may come from a PDF with missing spaces between words; read through it.
   6. The quote must be copied exactly, character for character, from the passage, at
      most 300 characters. Use an empty quote for "potential gap".
+  7. If the passage names an exam, project, lab or graded assignment on this skill,
+     copy that text exactly, character for character, as assessment_quote, at most
+     300 characters. Otherwise use an empty assessment_quote.
 
   Made-up examples:
   - Skill "computer vision"; passage "Week 6: image filtering, edge detection and
@@ -40,5 +43,6 @@ json_schema:
       type: string
       enum: [covered, needs verification, potential gap]
     quote: {type: string, maxLength: 300}
-  required: [status, quote]
+    assessment_quote: {type: string, maxLength: 300}
+  required: [status, quote, assessment_quote]
   additionalProperties: false

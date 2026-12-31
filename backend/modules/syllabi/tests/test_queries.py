@@ -119,3 +119,16 @@ def test_syllabus_state_is_stable_and_follows_the_current_set(access):
     first.save()
     make_syllabus(cs, course, "second", vectors=[axis(0)])
     assert services.syllabus_state(cs.pk) not in {empty, one}
+
+
+def test_current_syllabi_maps_courses_to_their_current_indexed_syllabus(access):
+    cs, me, *_ = access
+    course = Course.objects.create(department=cs, code="CSCI 1000")
+    other = Course.objects.create(department=cs, code="CSCI 2000")
+    foreign = Course.objects.create(department=me, code="MECH 1000")
+    make_syllabus(cs, course, "old", vectors=[axis(1)], current=False)
+    new = make_syllabus(cs, course, "new", vectors=[axis(1)])
+    make_syllabus(cs, other, "failed", status="failed")
+    make_syllabus(me, foreign, "foreign", vectors=[axis(1)])
+
+    assert services.current_syllabi(cs.pk) == {course.pk: new.pk}

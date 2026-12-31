@@ -53,19 +53,53 @@ def parse_sources(sources):
     return parsed + [("hn", "")] * hn
 
 
+class RescoreRefused(ValueError):
+    pass
+
+
+def _current_settings(department_id):
+    snapshot = get_settings(department_id)
+    del snapshot["department"]
+    return snapshot
+
+
 @transaction.atomic
 def start_run(department_id, user):
     if department_id not in department_ids_for(user):
         raise PermissionDenied("You cannot start runs for this department.")
-    snapshot = get_settings(department_id)
-    del snapshot["department"]
+    snapshot = _current_settings(department_id)
     try:
         if not parse_sources(snapshot["sources"]):
             raise ValueError("No job sources are set for this department.")
     except ValueError as exc:
         raise SourcesError(str(exc)) from exc
+    return _launch(department_id, user, snapshot, "start")
+
+
+@transaction.atomic
+def rescore_run(run_id, user):
+    source = Run.objects.select_for_update().get(pk=run_id)
+    if source.department_id not in department_ids_for(user):
+        raise PermissionDenied("You cannot re-score runs for this department.")
+    if source.status != Run.Status.SUCCEEDED:
+        raise RescoreRefused(
+            "A run that is unfinished, failed or cancelled cannot be re-scored."
+        )
+    origin = source.source_run or source
+    return _launch(
+        source.department_id,
+        user,
+        _current_settings(source.department_id),
+        "rescore",
+        source_run=origin,
+        posting_count=origin.posting_count,
+        source_results=origin.source_results,
+    )
+
+
+def _launch(department_id, user, snapshot, action, **fields):
     run = Run.objects.create(
-        department_id=department_id, settings=snapshot, started_by=user
+        department_id=department_id, settings=snapshot, started_by=user, **fields
     )
     job = enqueue(
         "skills.run",
@@ -89,19 +123,14 @@ def start_run(department_id, user):
         status = job_status(other.job_id)
         if status in ("failed", "cancelled"):
             finish_run(other.id, status, STALE)
-    record_change(
-        user,
-        "run",
-        str(run.id),
-        department_id,
-        "start",
-        {},
-        {
-            "department": department_id,
-            "job": job.id,
-            "settings_version": snapshot["version"],
-        },
-    )
+    after = {
+        "department": department_id,
+        "job": job.id,
+        "settings_version": snapshot["version"],
+    }
+    if run.source_run_id:
+        after["source_run"] = run.source_run_id
+    record_change(user, "run", str(run.id), department_id, action, {}, after)
     return run, True
 
 
@@ -203,9 +232,15 @@ def _valid(p):
     )
 
 
+def _collector(run_id):
+    """The run that holds the postings: a re-score reads its source run's."""
+    source = Run.objects.filter(pk=run_id).values_list("source_run_id", flat=True)
+    return source.first() or run_id
+
+
 def run_postings(run_id):
     return (
-        Posting.objects.filter(run_id=run_id)
+        Posting.objects.filter(run_id=_collector(run_id))
         .order_by("id")
         .values_list("id", "title", "text", "posted_at")
         .iterator()
@@ -213,7 +248,7 @@ def run_postings(run_id):
 
 
 def posting_evidence(run_id, posting_ids=None):
-    postings = Posting.objects.filter(run_id=run_id).order_by("id")
+    postings = Posting.objects.filter(run_id=_collector(run_id)).order_by("id")
     if posting_ids is not None:
         postings = postings.filter(id__in=posting_ids)
     return postings.values(
@@ -222,7 +257,7 @@ def posting_evidence(run_id, posting_ids=None):
 
 
 def get_run(run_id):
-    run = Run.objects.get(pk=run_id)
+    run = Run.objects.select_related("source_run").get(pk=run_id)
     return {
         "id": run.id,
         "department_id": run.department_id,
@@ -230,6 +265,8 @@ def get_run(run_id):
         "settings": run.settings,
         "started_at": run.started_at,
         "job_id": run.job_id,
+        "source_run": run.source_run_id,
+        "collected_at": (run.source_run or run).started_at,
     }
 
 

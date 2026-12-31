@@ -15,6 +15,7 @@ from modules.ingest.services import get_run, latest_finished_run, posting_eviden
 from modules.jobs.services import enqueue
 
 from . import editing, queries
+from .coverage import counting_courses
 from .models import Skill
 from .serializers import ScoreSerializer, SkillSerializer
 
@@ -144,7 +145,7 @@ class SkillViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericView
                 response.data[link] = replace_query_param(
                     response.data[link], "run", run
                 )
-        response.data.update({"run": run, "courses": []})
+        response.data.update({"run": run, "courses": counting_courses(skill.pk)})
         return response
 
     @action(detail=True, methods=["post"])

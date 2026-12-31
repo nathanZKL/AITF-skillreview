@@ -10,6 +10,9 @@ import { JobProgress } from "../../components/JobProgress";
 import { Page as PageLayout } from "../../components/Page";
 import { StatusBadge } from "../../components/StatusBadge";
 import { Table } from "../../components/Table";
+import { ExportMenu } from "../exports/ExportMenu";
+import { CoverageRefresh } from "./CoverageRefresh";
+import { RunHistory } from "./RunHistory";
 import { SkillDetail } from "./SkillDetail";
 import { allPages } from "./paging";
 import { SkillForm } from "./SkillForm";
@@ -372,10 +375,29 @@ export function SkillsPage() {
           backTo={linkWith(null)}
           onChanged={refreshSkills}
           rescoreKey={rescored}
+          departmentId={departmentId}
         />
       ) : (
         <>
+          {departmentId !== undefined && (
+            <>
+              <ExportMenu kind="skills" formats={["xlsx", "csv", "pdf"]} department={departmentId} />
+              <CoverageRefresh key={departmentId} departmentId={departmentId} onFinished={refreshSkills} />
+            </>
+          )}
           {run ? <LatestRun run={run} /> : run === null && <p>No run yet.</p>}
+          {departmentId !== undefined && (
+            <RunHistory
+              key={departmentId}
+              departmentId={departmentId}
+              onStarted={(started) => {
+                setRun(started);
+                setFollowed(started);
+                setWatching(true);
+                restartJob();
+              }}
+            />
+          )}
           {skills && (
             <>
               <div className="field-row">

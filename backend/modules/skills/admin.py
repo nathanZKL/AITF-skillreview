@@ -2,7 +2,15 @@ from django.contrib import admin
 
 from modules.identity.services import department_ids_for, is_admin, scope
 
-from .models import PostingTag, RunSkills, Score, Skill
+from .models import (
+    Coverage,
+    CoverageState,
+    MatchCache,
+    PostingTag,
+    RunSkills,
+    Score,
+    Skill,
+)
 
 
 class ReadOnlyAdmin(admin.ModelAdmin):
@@ -84,3 +92,23 @@ class ScoreAdmin(IngestIds, ReadOnlyAdmin):
             .get_queryset(request)
             .filter(skill__department__in=department_ids_for(request.user))
         )
+
+
+@admin.register(Coverage)
+class CoverageAdmin(ReadOnlyAdmin):
+    list_display = ("id", "department", "skill_id", "course_id", "status", "source")
+    list_select_related = ("department",)
+
+    def get_queryset(self, request):
+        return scope(super().get_queryset(request), request.user)
+
+
+@admin.register(CoverageState)
+class CoverageStateAdmin(ReadOnlyAdmin):
+    list_display = ("id", "department", "failed_at")
+    list_select_related = ("department",)
+
+
+@admin.register(MatchCache)
+class MatchCacheAdmin(ReadOnlyAdmin):
+    list_display = ("id", "model", "status", "created_at")

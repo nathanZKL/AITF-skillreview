@@ -11,6 +11,8 @@ export type Run = {
   status: RunStatus;
   message: string;
   job: number;
+  /** Set on a re-score: the run whose postings it reads. */
+  source_run?: number | null;
   started_at: string;
   finished_at: string | null;
   posting_count: number;
@@ -21,6 +23,23 @@ export type Run = {
     sources: Sources;
     version: number;
   };
+};
+export type CoverageStatus = "covered" | "needs verification" | "potential gap" | "waiting" | "not checked";
+export type Coverage = {
+  id: number;
+  skill: { id: number; key: string; name: string };
+  course: { id: number; code: string; title: string };
+  syllabus_id: number | null;
+  status: CoverageStatus;
+  quote: string;
+  assessment_quote: string;
+  passage_text: string;
+  source: "ai" | "faculty";
+  note: string;
+  check_again: boolean;
+  out_of_date: boolean;
+  version: number;
+  updated_at: string;
 };
 export type GrowthLabel = "rising" | "flat" | "falling" | "not enough data";
 export type Score = {

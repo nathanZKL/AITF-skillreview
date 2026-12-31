@@ -19,6 +19,7 @@ SHAPE = {
     "posting_count",
     "source_results",
     "settings",
+    "source_run",
 }
 
 

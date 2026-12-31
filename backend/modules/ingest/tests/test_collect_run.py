@@ -338,6 +338,8 @@ def test_get_run_returns_a_plain_dict(new_run):
         "settings": run.settings,
         "started_at": run.started_at,
         "job_id": run.job_id,
+        "source_run": None,
+        "collected_at": run.started_at,
     }
 
 

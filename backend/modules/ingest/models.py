@@ -24,6 +24,9 @@ class Run(models.Model):
     finished_at = models.DateTimeField(null=True, blank=True)
     posting_count = models.PositiveIntegerField(default=0)
     source_results = models.JSONField(default=dict)
+    source_run = models.ForeignKey(
+        "self", null=True, blank=True, on_delete=models.PROTECT, related_name="+"
+    )
 
     class Meta:
         ordering = ["-id"]

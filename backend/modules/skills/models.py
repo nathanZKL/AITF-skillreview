@@ -45,6 +45,8 @@ class Skill(models.Model):
 class RunSkills(models.Model):
     run = models.OneToOneField("ingest.Run", on_delete=models.PROTECT, related_name="+")
     skills = models.JSONField()
+    # The department's syllabus state when the snapshot was taken.
+    syllabus_state = models.CharField(max_length=64, blank=True, default="")
 
 
 class PostingTag(models.Model):
@@ -57,7 +59,8 @@ class PostingTag(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=["posting", "skill"], name="skills_postingtag_posting_skill"
+                fields=["run", "posting", "skill"],
+                name="skills_postingtag_run_posting_skill",
             )
         ]
 
@@ -93,3 +96,70 @@ class Score(models.Model):
                 fields=["skill", "run"], name="skills_score_skill_run"
             )
         ]
+
+
+class MatchCache(models.Model):
+    """One model answer per skill text, passage and model, so it is asked once."""
+
+    skill_sha = models.CharField(max_length=64)
+    passage_sha = models.CharField(max_length=64)
+    model = models.CharField(max_length=255)
+    status = models.CharField(max_length=32)
+    quote = models.TextField(blank=True)
+    assessment_quote = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["skill_sha", "passage_sha", "model"],
+                name="skills_matchcache_skill_passage_model",
+            )
+        ]
+
+
+class Coverage(models.Model):
+    class Status(models.TextChoices):
+        COVERED = "covered", "Covered"
+        NEEDS_VERIFICATION = "needs verification", "Needs verification"
+        POTENTIAL_GAP = "potential gap", "Potential gap"
+        WAITING = "waiting", "Waiting"
+        NOT_CHECKED = "not checked", "Not checked"
+
+    class Source(models.TextChoices):
+        AI = "ai", "AI"
+        FACULTY = "faculty", "Faculty"
+
+    department = models.ForeignKey("departments.Unit", on_delete=models.PROTECT)
+    skill = models.ForeignKey(Skill, on_delete=models.PROTECT, related_name="coverage")
+    course = models.ForeignKey(
+        "syllabi.Course", on_delete=models.PROTECT, related_name="+"
+    )
+    # The syllabus the answer came from; a plain id so a replaced syllabus is only
+    # compared, never followed.
+    syllabus_id = models.IntegerField(null=True, blank=True)
+    status = models.CharField(
+        max_length=32, choices=Status.choices, default=Status.WAITING
+    )
+    quote = models.TextField(blank=True)
+    assessment_quote = models.TextField(blank=True)
+    passage_text = models.TextField(blank=True)
+    source = models.CharField(max_length=16, choices=Source.choices, default="ai")
+    note = models.TextField(blank=True)
+    check_again = models.BooleanField(default=False)
+    version = models.PositiveIntegerField(default=1)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["skill", "course"], name="skills_coverage_skill_course"
+            )
+        ]
+
+
+class CoverageState(models.Model):
+    department = models.OneToOneField("departments.Unit", on_delete=models.CASCADE)
+    matched_state = models.CharField(max_length=64, blank=True)
+    failed_state = models.CharField(max_length=64, blank=True)
+    failed_at = models.DateTimeField(null=True, blank=True)

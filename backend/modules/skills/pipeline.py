@@ -7,10 +7,18 @@ from django.db import transaction
 from django.utils import timezone
 
 from modules.departments.services import departments
-from modules.history.services import changed_fields, record_change
-from modules.ingest.services import collect_run, finish_run, get_run, run_postings
+from modules.history.services import changed_fields, emit, raise_flag, record_change
+from modules.ingest.services import (
+    collect_run,
+    finish_run,
+    get_run,
+    latest_finished_run,
+    run_postings,
+)
 from modules.jobs.services import JobCancelled, JobLockLost, job_context, job_status
+from modules.syllabi.services import syllabus_state
 
+from . import coverage
 from .models import (
     ACTIONS,
     DIMENSIONS,
@@ -24,6 +32,8 @@ from .models import (
 from .services import SkillCounts, SkillDef, score, tag
 
 CANCEL_CHECK_EVERY = 500
+SCORE_MOVE = 0.05
+RANK_MOVE = 3
 STALE = "The job ended without finishing the run."
 ENTRY_KEYS = {"id", "name", "core", "aliases", "description"}
 OPTIONAL_KEYS = {"dimension", "target_level", "target_depth", "actions"}
@@ -202,6 +212,10 @@ def _snapshot(execution, run_id, department_id):
         row = RunSkills.objects.filter(run_id=run_id).first()
         if row:
             return row.skills
+        found = Skill.objects.filter(
+            department_id=department_id, status__in=["active", "watch"]
+        ).order_by("key")
+        values = coverage.coverage_values(department_id, [s.id for s in found])
         skills = [
             {
                 "id": s.id,
@@ -209,12 +223,12 @@ def _snapshot(execution, run_id, department_id):
                 "name": s.name,
                 "aliases": s.aliases,
                 "expert": s.expert,
+                "coverage": values.get(s.id),
             }
-            for s in Skill.objects.filter(
-                department_id=department_id, status__in=["active", "watch"]
-            ).order_by("key")
+            for s in found
         ]
-        RunSkills.objects.create(run_id=run_id, skills=skills)
+        state = syllabus_state(department_id)
+        RunSkills.objects.create(run_id=run_id, skills=skills, syllabus_state=state)
         record_change(
             None,
             "run",
@@ -222,7 +236,11 @@ def _snapshot(execution, run_id, department_id):
             department_id,
             "skills_snapshot",
             {},
-            {"count": len(skills), "skills": [s["id"] for s in skills]},
+            {
+                "count": len(skills),
+                "skills": [s["id"] for s in skills],
+                "syllabus_state": state,
+            },
         )
         return skills
 
@@ -238,7 +256,10 @@ def _body(execution, run, collect_options):
         execution.check_cancelled()
 
     execution.check_cancelled()
-    collect_run(run_id, on_source=on_source, **collect_options)
+    if run["source_run"]:
+        execution.progress(70, f"Using the postings of run {run['source_run']}")
+    else:
+        collect_run(run_id, on_source=on_source, **collect_options)
 
     defs = [
         SkillDef(id=s["key"], name=s["name"], aliases=(s["name"], *s["aliases"]))
@@ -246,13 +267,14 @@ def _body(execution, run, collect_options):
     ]
     counts = {s["key"]: dict.fromkeys(COUNTS, 0) for s in snapshot}
     experts = {s["key"]: s.get("expert") for s in snapshot}
+    values = {s["key"]: s.get("coverage") for s in snapshot}
     tags = []
     recent, prior = timedelta(days=recent_days), timedelta(days=prior_days)
     done = 0
     for posting_id, title, text, posted_at in run_postings(run_id):
         window = None
         if posted_at is not None:
-            age = run["started_at"] - posted_at
+            age = run["collected_at"] - posted_at
             if timedelta(0) <= age <= recent:
                 window = "recent"
             elif recent < age <= prior:
@@ -275,7 +297,7 @@ def _body(execution, run, collect_options):
 
     rows = score(
         [
-            SkillCounts(skill_id=key, coverage=None, expert=experts[key], **c)
+            SkillCounts(skill_id=key, coverage=values[key], expert=experts[key], **c)
             for key, c in counts.items()
         ],
         weights,
@@ -302,11 +324,84 @@ def _body(execution, run, collect_options):
                 total=row.total,
                 rank=row.rank,
                 growth_label=row.growth_label,
-                counts={**counts[row.skill_id], "coverage": None},
+                counts={**counts[row.skill_id], "coverage": values[row.skill_id]},
             )
             for row in rows
         )
+        _announce_changes(run_id, run["department_id"], snapshot, rows)
         summary = {"tag_count": len(tags), "score_count": len(rows)}
         if not finish_run(run_id, "succeeded", summary=summary):
             raise RuntimeError("The run was finished elsewhere.")
         execution.complete()
+
+
+def _announce_changes(run_id, department_id, snapshot, rows):
+    """Compare with the department's previous run; emit events and flag the skills."""
+    previous_id = latest_finished_run(department_id)
+    if previous_id is None or previous_id >= run_id:
+        return
+    old = {s.skill_id: s for s in Score.objects.filter(run_id=previous_id)}
+    old_coverage = {
+        s["id"]: s.get("coverage")
+        for s in RunSkills.objects.get(run_id=previous_id).skills
+    }
+    ids = {s["key"]: s["id"] for s in snapshot}
+    new_coverage = {s["id"]: s.get("coverage") for s in snapshot}
+    for row in sorted(rows, key=lambda r: r.skill_id):
+        skill_id, before = ids[row.skill_id], old.get(ids[row.skill_id])
+        if before is None:
+            continue
+        if (
+            round(abs(row.total - before.total), 6) >= SCORE_MOVE
+            or abs(row.rank - before.rank) >= RANK_MOVE
+        ):
+            event = emit(
+                "skill.score_changed",
+                department_id,
+                {
+                    "skill_id": skill_id,
+                    "run_id": run_id,
+                    "previous_run_id": previous_id,
+                    "total": row.total,
+                    "previous_total": before.total,
+                    "rank": row.rank,
+                    "previous_rank": before.rank,
+                },
+            )
+            raise_flag(
+                department_id,
+                "skill",
+                skill_id,
+                "Score changed",
+                f"Total {before.total:.2f} to {row.total:.2f}, "
+                f"rank {before.rank} to {row.rank}.",
+                event_id=event.id,
+            )
+        if (
+            skill_id in old_coverage
+            and old_coverage[skill_id] != new_coverage[skill_id]
+        ):
+            event = emit(
+                "skill.coverage_changed",
+                department_id,
+                {
+                    "skill_id": skill_id,
+                    "run_id": run_id,
+                    "previous_run_id": previous_id,
+                    "coverage": new_coverage[skill_id],
+                    "previous_coverage": old_coverage[skill_id],
+                },
+            )
+            raise_flag(
+                department_id,
+                "skill",
+                skill_id,
+                "Coverage changed",
+                f"Coverage {_shown(old_coverage[skill_id])} "
+                f"to {_shown(new_coverage[skill_id])}.",
+                event_id=event.id,
+            )
+
+
+def _shown(value):
+    return "unknown" if value is None else f"{value:.1f}"

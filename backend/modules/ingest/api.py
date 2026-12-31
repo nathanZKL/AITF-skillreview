@@ -1,5 +1,6 @@
 from django.core.exceptions import PermissionDenied
 from rest_framework import status
+from rest_framework.decorators import action
 from rest_framework.exceptions import APIException
 from rest_framework.exceptions import PermissionDenied as APIPermissionDenied
 from rest_framework.mixins import ListModelMixin, RetrieveModelMixin
@@ -10,13 +11,18 @@ from aitf.api import ApiViewMixin, Pagination, department_param
 from modules.identity.services import scope
 
 from .models import Run
-from .runs import SourcesError, start_run
+from .runs import RescoreRefused, SourcesError, rescore_run, start_run
 from .serializers import RunSerializer
 
 
 class InvalidSources(APIException):
     status_code = 400
     default_code = "invalid_sources"
+
+
+class RunNotRescorable(APIException):
+    status_code = 400
+    default_code = "run_not_rescorable"
 
 
 class RunViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericViewSet):
@@ -43,5 +49,19 @@ class RunViewSet(ApiViewMixin, ListModelMixin, RetrieveModelMixin, GenericViewSe
             raise InvalidSources(str(exc)) from exc
         return Response(
             self.get_serializer(run).data,
+            status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=["post"])
+    def rescore(self, request, pk=None):
+        run = self.get_object()
+        try:
+            new, created = rescore_run(run.id, request.user)
+        except PermissionDenied as exc:
+            raise APIPermissionDenied(str(exc)) from exc
+        except RescoreRefused as exc:
+            raise RunNotRescorable(str(exc)) from exc
+        return Response(
+            self.get_serializer(new).data,
             status=status.HTTP_201_CREATED if created else status.HTTP_200_OK,
         )
