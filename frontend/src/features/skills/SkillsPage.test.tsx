@@ -294,8 +294,9 @@ describe("SkillsPage", () => {
   test("Start run stays disabled until the first load settles, so a late runs list cannot replace a started run", async () => {
     const user = userEvent.setup();
     let finishRuns: (res: Response) => void = () => {};
+    // The run is shown as the server reads it, so the server has it running once it is started.
     const { mock } = scene(
-      { job: job(), skills: [UNSCORED_PYTORCH, KUBERNETES] },
+      { job: job(), run: RUNNING, skills: [UNSCORED_PYTORCH, KUBERNETES] },
       {
         [`GET ${RUNS_3}`]: () =>
           new Promise<Response>((resolve) => {
@@ -427,7 +428,7 @@ describe("SkillsPage Start run and polling", () => {
     "Start run posts the department with the CSRF header; a %i response shows the run in progress",
     async (status) => {
       const user = setup();
-      const { mock } = scene({ job: job(), post: () => json(RUNNING, status) });
+      const { mock } = scene({ job: job(), run: RUNNING, post: () => json(RUNNING, status) });
       renderPage();
       await screen.findByRole("region", { name: "Latest run" });
       expect(region().textContent).toContain("Status: succeeded");
@@ -524,7 +525,8 @@ describe("SkillsPage Start run and polling", () => {
       const { s, mock } = runningScene();
       renderPage();
       await screen.findByText(/Job: running/);
-      expect(calls(mock, "GET", RUN_12)).toHaveLength(0);
+      // The followed run is read from the server as soon as it is followed.
+      await waitFor(() => expect(calls(mock, "GET", RUN_12)).toHaveLength(1));
 
       s.run = finalRun;
       s.job = job({ status, progress: 100, message: "Done" });
@@ -534,7 +536,7 @@ describe("SkillsPage Start run and polling", () => {
       expect(region().textContent).toContain("Postings: 2300");
       expect(region().textContent).toContain("Failed sources: 1");
       expect(screen.getByText(/Job: /).textContent).toContain(status);
-      expect(calls(mock, "GET", RUN_12)).toHaveLength(1);
+      expect(calls(mock, "GET", RUN_12)).toHaveLength(2);
       await waitFor(() =>
         expect(calls(mock, "GET", SKILLS_3)).toHaveLength(status === "succeeded" ? 2 : 1),
       );
@@ -545,7 +547,7 @@ describe("SkillsPage Start run and polling", () => {
       const jobCalls = calls(mock, "GET", JOB_41).length;
       await tick(5 * POLL_MS);
       expect(calls(mock, "GET", JOB_41)).toHaveLength(jobCalls);
-      expect(calls(mock, "GET", RUN_12)).toHaveLength(1);
+      expect(calls(mock, "GET", RUN_12)).toHaveLength(2);
     },
   );
 
@@ -807,7 +809,7 @@ describe("SkillsPage Start run and polling", () => {
 
     expect(await screen.findByText(/Job: failed/)).toBeTruthy();
     expect(screen.getByText(/The worker stopped\./)).toBeTruthy();
-    await waitFor(() => expect(calls(mock, "GET", RUN_12)).toHaveLength(1));
+    await waitFor(() => expect(calls(mock, "GET", RUN_12)).toHaveLength(2));
     expect(region().textContent).toContain("Status: running");
     expect(startButton().matches(":disabled")).toBe(false);
     expect(screen.queryByRole("progressbar")).toBeNull();
@@ -894,6 +896,7 @@ describe("SkillsPage Start run and polling", () => {
       await tick(POLL_MS + 100);
       expect(jobCalls).toBe(2);
       const beforeSwitch = calls(mock, "GET", JOB_41).length;
+      const runReads = calls(mock, "GET", RUN_12).length;
 
       await pickMechanics(user);
       await screen.findByText("CAD");
@@ -905,7 +908,7 @@ describe("SkillsPage Start run and polling", () => {
       expect(screen.queryByText(/Job: /)).toBeNull();
       expect(screen.queryByRole("progressbar")).toBeNull();
       expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
-      expect(calls(mock, "GET", RUN_12)).toHaveLength(0);
+      expect(calls(mock, "GET", RUN_12)).toHaveLength(runReads);
       expect(calls(mock, "GET", SKILLS_3)).toHaveLength(1);
       expect(screen.queryByText("PyTorch")).toBeNull();
       expect(tableRows()).toHaveLength(1);

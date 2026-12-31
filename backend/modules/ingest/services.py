@@ -264,6 +264,12 @@ def get_run(run_id):
     return runs.get_run(run_id)
 
 
+def rescore_run(run_id, user):
+    from . import runs
+
+    return runs.rescore_run(run_id, user)
+
+
 def finish_run(run_id, status, message="", summary=None):
     from . import runs
 

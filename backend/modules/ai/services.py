@@ -1,5 +1,6 @@
 """Validate internal AI settings and make audited, allowlisted model calls."""
 
+import hashlib
 import json
 import math
 import os
@@ -187,6 +188,12 @@ def stage_model(stage: str) -> dict:
             "ai.yaml: unknown stage; use skills, specializations, content, video"
         )
     return dict(_get_config()["stages"][stage])
+
+
+def prompt_sha(purpose: str) -> str:
+    """Changes with the prompt or its schema; stored answers are keyed by it."""
+    prompt = _get_config()["prompts"][purpose]
+    return hashlib.sha256(json.dumps(prompt, sort_keys=True).encode()).hexdigest()
 
 
 def _get_config():

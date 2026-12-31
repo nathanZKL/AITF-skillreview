@@ -469,3 +469,10 @@ def skill_evidence(skill_id: int, run_id: int, limit: int | None = None) -> dict
     from . import queries
 
     return queries.skill_evidence(skill_id, run_id, limit)
+
+
+def latest_basis(department_id: int) -> dict:
+    """{run_id, settings_version, syllabus_state} of the latest succeeded run."""
+    from . import basis
+
+    return basis.latest_basis(department_id)

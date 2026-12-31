@@ -273,3 +273,38 @@ class Runs:
 @pytest.fixture
 def runs(access, web, published, django_capture_on_commit_callbacks):
     return Runs(access, web, django_capture_on_commit_callbacks)
+
+
+def _rescore(self, started, user=None, expect=201):
+    """POST /runs/{id}/rescore and run the queued publication hooks."""
+    with self.capture(execute=True):
+        response = self.client(user or self.faculty).post(
+            f"/api/v2/runs/{started.run}/rescore", {}, format="json"
+        )
+    assert response.status_code == expect, response.content
+    if expect >= 400:
+        return response
+    body = response.json()
+    return Started(body["id"], body["job"])
+
+
+Runs.rescore = _rescore
+
+
+@pytest.fixture
+def coverage(monkeypatch):
+    """Set per-skill-key coverage; skills without an entry are unknown (None)."""
+    from modules.skills import coverage as module
+    from modules.skills.models import Skill
+
+    values = {}
+
+    def fake(department_id, skill_ids=None, index=None):
+        keys = dict(
+            Skill.objects.filter(department_id=department_id).values_list("id", "key")
+        )
+        ids = keys if skill_ids is None else skill_ids
+        return {i: values.get(keys[i]) for i in ids}
+
+    monkeypatch.setattr(module, "coverage_values", fake)
+    return values

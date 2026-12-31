@@ -75,9 +75,33 @@ def course_passages(course_id):
     ]
 
 
-def syllabus_state(department_id):
-    rows = Syllabus.objects.filter(department_id=department_id, **CURRENT).values_list(
-        "id", "course_id", "sha256"
+def syllabus_index(department_id):
+    """The state hash and {course_id: syllabus_id}, both from one read."""
+    rows = list(
+        Syllabus.objects.filter(department_id=department_id, **CURRENT).values_list(
+            "id", "course_id", "sha256"
+        )
     )
     lines = sorted(f"{i}:{c}:{s}" for i, c, s in rows)
-    return hashlib.sha256("\n".join(lines).encode()).hexdigest()
+    return {
+        "state": hashlib.sha256("\n".join(lines).encode()).hexdigest(),
+        "syllabi": {c: i for i, c, _ in rows if c is not None},
+    }
+
+
+def syllabus_state(department_id):
+    return syllabus_index(department_id)["state"]
+
+
+def current_syllabi(department_id):
+    return syllabus_index(department_id)["syllabi"]
+
+
+def courses(department_id, ids=None):
+    found = Course.objects.filter(department_id=department_id)
+    if ids is not None:
+        found = found.filter(id__in=list(ids))
+    return [
+        {"id": c.id, "code": c.code, "title": c.title}
+        for c in found.order_by("code", "id")
+    ]

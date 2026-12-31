@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
-import { apiGet, apiPost } from "../../api/client";
+import { ApiError, VersionConflictError, apiGet, apiPost } from "../../api/client";
 import { isActive, useJob } from "../../api/useJob";
 import { useDepartment } from "../../app/department";
 import { DepartmentSelect } from "../../components/DepartmentSelect";
@@ -10,9 +10,14 @@ import { JobProgress } from "../../components/JobProgress";
 import { Page as PageLayout } from "../../components/Page";
 import { StatusBadge } from "../../components/StatusBadge";
 import { Table } from "../../components/Table";
+import { ExportMenu } from "../exports/ExportMenu";
+import { CoverageRefresh } from "./CoverageRefresh";
+import { RunHistory } from "./RunHistory";
 import { SkillDetail } from "./SkillDetail";
 import { allPages } from "./paging";
 import { SkillForm } from "./SkillForm";
+import { useCoverageRefresh } from "./useCoverageRefresh";
+import { useCoverageSnapshot } from "./useCoverageSnapshot";
 import { STATUSES, type Page, type Run, type Skill } from "./types";
 
 export { POLL_MS } from "../../api/useJob";
@@ -62,37 +67,58 @@ function SkillRow({ skill, rank, to }: { skill: Skill; rank: number | undefined;
   );
 }
 
-function LatestRun({ run }: { run: Run }) {
-  const failed = Object.entries(run.source_results).flatMap(([key, r]) =>
+function LatestRun({ run, error, onRetry }: { run: Run | null; error?: string | null; onRetry?: () => void }) {
+  const failed = Object.entries(run?.source_results ?? {}).flatMap(([key, r]) =>
     r.status === "failed" ? [[key, r.error]] : [],
   );
   return (
     <section aria-labelledby="latest-run-heading" className="panel">
       <h2 id="latest-run-heading">Latest run</h2>
-      <p>
-        Status: <StatusBadge status={run.status} />
-      </p>
-      <p>
-        Started: <time dateTime={run.started_at}>{new Date(run.started_at).toLocaleString()}</time>
-      </p>
-      <p>Postings: {run.posting_count}</p>
-      <p>Failed sources: {failed.length}</p>
-      {failed.length > 0 && (
-        <details>
-          <summary>Show failed sources</summary>
-          <ul>
-            {failed.map(([key, error]) => (
-              <li key={key}>
-                {key}: {error}
-              </li>
-            ))}
-          </ul>
-        </details>
+      {error && (
+        <div role="alert">
+          <p>{error}</p>
+          <button type="button" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
       )}
-      {run.message && <p>{run.message}</p>}
+      {!run && !error && <p className="loading">Loading the run…</p>}
+      {run && (
+        <>
+          <p>
+            Status: <StatusBadge status={run.status} />
+          </p>
+          <p>
+            Started: <time dateTime={run.started_at}>{new Date(run.started_at).toLocaleString()}</time>
+          </p>
+          <p>Postings: {run.posting_count}</p>
+          <p>Failed sources: {failed.length}</p>
+          {failed.length > 0 && (
+            <details>
+              <summary>Show failed sources</summary>
+              <ul>
+                {failed.map(([key, error]) => (
+                  <li key={key}>
+                    {key}: {error}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {run.message && <p>{run.message}</p>}
+        </>
+      )}
     </section>
   );
 }
+
+// The followed run is read from the server, one snapshot per run; it is read again when its job ends.
+function FollowedRun({ id, tick }: { id: number; tick: string }) {
+  const { data, error, refresh } = useCoverageSnapshot<Run>(`/runs/${id}`, tick, "Could not load the run.");
+  return <LatestRun run={data} error={error} onRetry={refresh} />;
+}
+
+type Followed = { id: number; job: number; department: number };
 
 export function SkillsPage() {
   const { departmentId, withDepartment } = useDepartment();
@@ -102,22 +128,37 @@ export function SkillsPage() {
   const [textFilter, setTextFilter] = useState("");
   const [creating, setCreating] = useState(false);
   const [skills, setSkills] = useState<Skill[] | null>(null);
-  // undefined until the runs list arrives; null when the department has no run.
+  // The newest run of the first runs read: undefined until it arrives, null when there is none.
+  // Once a run is followed, the panel shows that run's own read instead.
   const [run, setRun] = useState<Run | null | undefined>(undefined);
   // The run whose job is shown; kept after the job ends so its last state stays visible.
-  const [followed, setFollowed] = useState<Run | null>(null);
-  // True from the run starting until its final state and scores have landed.
+  const [followed, setFollowed] = useState<Followed | null>(null);
+  // True from the run being followed until its job has ended and the scores have landed.
   const [watching, setWatching] = useState(false);
+  const watchingNow = useRef(false);
+  // The highest run id known for the shown department; no read or reply can move the page below it.
+  const highest = useRef(0);
+  // True while the followed job cannot be read, so naming the run again starts its polling over.
+  const jobFailing = useRef(false);
   const { job, error: jobError, cancel: cancelJob, restart: restartJob } = useJob(followed?.job);
+  useEffect(() => {
+    jobFailing.current = !!jobError;
+  }, [jobError]);
   const [error, setError] = useState<string | null>(null);
   // Kept apart from `error` so a successful refresh can clear it without hiding other errors.
   const [skillsError, setSkillsError] = useState<string | null>(null);
-  const [starting, setStarting] = useState(false);
+  // Start run and re-score requests that are out, by the department they were sent for.
+  const [outbox, setOutbox] = useState<Record<number, number>>({});
+  // What the run history shows about a re-score: the run it announced, the run that blocked it,
+  // and any other failure.
+  const [announced, setAnnounced] = useState<number | null>(null);
+  const [blocked, setBlocked] = useState<number | null>(null);
+  const [rescoreProblem, setRescoreProblem] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
   // Start run waits for the first load, so a late runs list cannot replace a started run.
   const [loading, setLoading] = useState(true);
-  // Bumped on every department load, so a Start run or Cancel that finishes after a switch is ignored.
+  // Bumped on every department load, so a Cancel that finishes after a switch is ignored.
   const loadCount = useRef(0);
   // Bumped by every skills read that may replace the list; only the newest one is applied.
   const skillsRead = useRef(0);
@@ -129,6 +170,22 @@ export function SkillsPage() {
   const createGen = useRef(0);
   // False once the page is left, so a late write reply cannot start a list read.
   const alive = useRef(true);
+
+  // Follows a run the server named, unless it is not for the shown department or older than one known.
+  // A run that is already watched is left alone, so its job is not polled twice.
+  const follow = useCallback(
+    (r: { id: number; job: number }, department: number) => {
+      if (!alive.current || department !== shownDepartment.current || r.id < highest.current) return;
+      if (r.id === highest.current && watchingNow.current && !jobFailing.current) return;
+      highest.current = r.id;
+      setFollowed({ id: r.id, job: r.job, department });
+      watchingNow.current = true;
+      setWatching(true);
+      // The same job again, after its polling ended, has to start over.
+      restartJob();
+    },
+    [restartJob],
+  );
 
   useEffect(() => {
     alive.current = true;
@@ -158,12 +215,16 @@ export function SkillsPage() {
     setCreating(false);
     setSkills(null);
     setRun(undefined);
+    highest.current = 0;
     setFollowed(null);
+    watchingNow.current = false;
     setWatching(false);
+    setAnnounced(null);
+    setBlocked(null);
+    setRescoreProblem(null);
     setError(null);
     setSkillsError(null);
     setStartError(null);
-    setStarting(false);
     setLoading(true);
     // Skills and runs load independently, so one failing does not hide the other.
     const skillsLoad = allSkills(departmentId, () => active).then(
@@ -179,11 +240,11 @@ export function SkillsPage() {
       (runPage) => {
         if (!active) return;
         const latest = runPage.results[0] ?? null;
+        // A run that was followed meanwhile is newer than this read.
+        if (latest && latest.id < highest.current) return;
         setRun(latest);
-        if (latest?.status === "running") {
-          setFollowed(latest);
-          setWatching(true);
-        }
+        if (latest) highest.current = latest.id;
+        if (latest?.status === "running") follow(latest, departmentId);
       },
       (e: unknown) => {
         if (active) setError(message(e, "Could not load runs."));
@@ -195,62 +256,92 @@ export function SkillsPage() {
     return () => {
       active = false;
     };
-  }, [departmentId]);
+  }, [departmentId, follow]);
 
-  // On a final job the run detail reads again; on a succeeded one, the open skill and the list too,
-  // each on its own, so a failing run read cannot leave old scores on screen. Watching (which blocks
-  // Start run) stops once every read has settled.
+  // On a succeeded job the open skill and the list read again, each on its own, so a failing read
+  // cannot leave old scores on screen. Watching (which blocks Start run and Re-score) stops once the
+  // job has ended and that read has settled. The page does this whatever the run history is doing.
   useEffect(() => {
     // After a switch this effect runs once more with the old run before it is cleared.
     if (!watching || !followed || followed.department !== departmentId) return;
     if (!job || isActive(job)) return;
-    let active = true;
-    const reads: Promise<unknown>[] = [
-      apiGet<Run>(`/runs/${followed.id}`).then(
-        (finished) => active && setRun(finished),
-        (e: unknown) => active && setError(message(e, "Could not follow the run.")),
-      ),
-    ];
-    if (job.status === "succeeded") {
-      setRescored((n) => n + 1);
-      const read = ++skillsRead.current;
-      // A department switch or a newer refresh bumps the counter, and a left page clears `alive`.
-      const fresh = () => alive.current && read === skillsRead.current;
-      reads.push(
-        allSkills(followed.department, fresh).then(
-          (latest) => {
-            if (!fresh()) return;
-            setSkills(latest);
-            setSkillsError(null);
-          },
-          (e: unknown) => fresh() && setSkillsError(message(e, "Could not load skills.")),
-        ),
-      );
+    if (job.status !== "succeeded") {
+      watchingNow.current = false;
+      setWatching(false);
+      return;
     }
-    void Promise.all(reads).then(() => active && setWatching(false));
+    let active = true;
+    setRescored((n) => n + 1);
+    const read = ++skillsRead.current;
+    // A department switch or a newer refresh bumps the counter, and a left page clears `alive`.
+    const fresh = () => alive.current && read === skillsRead.current;
+    void allSkills(followed.department, fresh)
+      .then(
+        (latest) => {
+          if (!fresh()) return;
+          setSkills(latest);
+          setSkillsError(null);
+        },
+        (e: unknown) => fresh() && setSkillsError(message(e, "Could not load skills.")),
+      )
+      .then(() => {
+        if (active) {
+          watchingNow.current = false;
+          setWatching(false);
+        }
+      });
     return () => {
       active = false;
     };
   }, [job, watching, followed, departmentId]);
 
-  const start = async () => {
-    setStartError(null);
-    setStarting(true);
-    const load = loadCount.current;
+  // True while a Start run or re-score request for this department is out.
+  const send = async <T,>(department: number, request: () => Promise<T>) => {
+    setOutbox((o) => ({ ...o, [department]: (o[department] ?? 0) + 1 }));
     try {
-      const started = await apiPost<Run>("/runs", { department: departmentId });
-      if (load !== loadCount.current) return;
-      setRun(started);
-      setFollowed(started);
-      setWatching(true);
-      // The server may hand back the job already followed, whose polling stopped on an error.
-      restartJob();
-    } catch (e) {
-      if (load !== loadCount.current) return;
-      setStartError(message(e, "Could not start the run."));
+      return await request();
     } finally {
-      if (load === loadCount.current) setStarting(false);
+      if (alive.current) setOutbox((o) => ({ ...o, [department]: o[department] - 1 }));
     }
+  };
+  // A reply is for the department it was sent for: dropped if another is shown, followed if it is back.
+  const isShown = (department: number) => alive.current && shownDepartment.current === department;
+
+  const start = async () => {
+    const department = departmentId;
+    if (department === undefined) return;
+    setStartError(null);
+    try {
+      const started = await send(department, () => apiPost<Run>("/runs", { department }));
+      follow(started, department);
+    } catch (e) {
+      if (isShown(department)) setStartError(message(e, "Could not start the run."));
+    }
+  };
+
+  const rescore = async (source: Run) => {
+    const department = departmentId;
+    if (department === undefined) return;
+    clearRescoreNotes();
+    try {
+      const started = await send(department, () => apiPost<Run>(`/runs/${source.id}/rescore`));
+      if (!isShown(department)) return;
+      setAnnounced(started.id);
+      follow(started, department);
+    } catch (e) {
+      if (!isShown(department)) return;
+      // Another run is active: follow it. The history says so while that run is on its list.
+      const active = e instanceof VersionConflictError ? (e.current as Run | undefined) : undefined;
+      if (active?.department === department) {
+        setBlocked(active.id);
+        follow(active, department);
+      } else setRescoreProblem(e instanceof ApiError ? e.message : "Could not re-score the run.");
+    }
+  };
+  const clearRescoreNotes = () => {
+    setAnnounced(null);
+    setBlocked(null);
+    setRescoreProblem(null);
   };
 
   const cancel = async () => {
@@ -298,6 +389,9 @@ export function SkillsPage() {
     );
   };
 
+  // Kept here, not in the list, so it is still followed while a skill is open.
+  const coverageRefresh = useCoverageRefresh(departmentId, refreshSkills);
+
   // Another skill, another department, a closed dialog or a left page: the reply is no longer wanted.
   useEffect(() => {
     createGen.current += 1;
@@ -330,7 +424,9 @@ export function SkillsPage() {
   const shown = skills?.filter((s) => matches(s, statusFilter, textFilter)) ?? [];
 
   const restartable = job?.status === "failed" || job?.status === "cancelled";
-  const busy = starting || (watching && !jobError && !restartable);
+  const posting = departmentId !== undefined && (outbox[departmentId] ?? 0) > 0;
+  // One expression for Start run and Re-score: loading, a request out, or a run being followed.
+  const busy = loading || posting || (watching && !jobError && !restartable);
 
   return (
     <PageLayout
@@ -345,7 +441,7 @@ export function SkillsPage() {
           <button
             type="button"
             className="button-primary"
-            disabled={busy || loading || departmentId === undefined}
+            disabled={busy || departmentId === undefined}
             onClick={() => void start()}
           >
             Start run
@@ -365,6 +461,7 @@ export function SkillsPage() {
       <Dialog open={creating} title="New skill" onClose={closeCreate}>
         <SkillForm submitLabel="Create skill" onSubmit={createSkill} />
       </Dialog>
+      {departmentId !== undefined && <CoverageRefresh refresh={coverageRefresh} />}
       {openId !== null ? (
         <SkillDetail
           key={openId}
@@ -372,10 +469,35 @@ export function SkillsPage() {
           backTo={linkWith(null)}
           onChanged={refreshSkills}
           rescoreKey={rescored}
+          departmentId={departmentId}
+          coverageKey={coverageRefresh.finished}
         />
       ) : (
         <>
-          {run ? <LatestRun run={run} /> : run === null && <p>No run yet.</p>}
+          {departmentId !== undefined && (
+            <ExportMenu kind="skills" formats={["xlsx", "csv", "pdf"]} department={departmentId} />
+          )}
+          {followed ? (
+            <FollowedRun key={followed.id} id={followed.id} tick={job && !isActive(job) ? job.status : ""} />
+          ) : run ? (
+            <LatestRun run={run} />
+          ) : (
+            run === null && <p>No run yet.</p>
+          )}
+          {departmentId !== undefined && (
+            <RunHistory
+              key={departmentId}
+              departmentId={departmentId}
+              followedId={followed?.id ?? null}
+              refreshKey={`${followed?.id}:${job?.status}`}
+              disabled={busy}
+              onRescore={(r) => void rescore(r)}
+              announcedId={announced}
+              blockedId={blocked}
+              problem={rescoreProblem}
+              onPage={clearRescoreNotes}
+            />
+          )}
           {skills && (
             <>
               <div className="field-row">

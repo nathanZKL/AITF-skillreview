@@ -887,12 +887,13 @@ describe("interactions: a finished run and the forms that depend on it", () => {
     renderPage();
     await heading("PyTorch");
     const listReads = () => calls(mock, "GET", SKILLS_3).length;
-    expect(listReads()).toBe(1);
+    await waitFor(() => expect(listReads()).toBe(1));
 
     await finishRun(w);
     await waitFor(() => expect(detailReads).toBe(2));
     await waitFor(() => expect(listReads()).toBe(2));
-    expect((await screen.findAllByRole("alert")).map((a) => a.textContent).join(" ")).toContain("Runs are down.");
+    // The failed run read belongs to the Latest run panel, which is not on screen beside an open skill.
+    expect(screen.queryByRole("heading", { name: "Latest run" })).toBeNull();
     // The score of run 12 is out of date: the override is locked, so nothing can be sent for it.
     expect(field("Override total").matches(":disabled")).toBe(true);
     expect(button("Save override").matches(":disabled")).toBe(true);

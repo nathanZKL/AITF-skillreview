@@ -503,3 +503,24 @@ def syllabus_state(department_id: int) -> str:
     from . import _queries
 
     return _queries.syllabus_state(department_id)
+
+
+def current_syllabi(department_id: int) -> dict[int, int]:
+    """{course_id: syllabus_id} for the department's current indexed syllabi."""
+    from . import _queries
+
+    return _queries.current_syllabi(department_id)
+
+
+def syllabus_index(department_id: int) -> dict:
+    """{"state": hash, "syllabi": {course_id: syllabus_id}} from one consistent read."""
+    from . import _queries
+
+    return _queries.syllabus_index(department_id)
+
+
+def courses(department_id: int, ids=None) -> list[dict]:
+    """{id, code, title} of the department's courses (or only `ids`), by code."""
+    from . import _queries
+
+    return _queries.courses(department_id, ids)
