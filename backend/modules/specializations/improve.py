@@ -6,9 +6,11 @@ from modules.ai import services as ai
 from modules.jobs.services import job_context
 
 from .editing import plain_text
+from .models import Specialization
 from .queries import get_specialization
 
 STALE = "The specialization changed; reload and try again."
+GONE = "The specialization was deleted; nothing was stored."
 REPLY_KEYS = {"name", "summary", "reason"}
 
 
@@ -31,6 +33,8 @@ def execute(job_id, specialization_id, version, instruction):
     with job_context(job_id) as execution:
         if execution is None:
             return
+        if not Specialization.objects.filter(pk=specialization_id).exists():
+            raise RuntimeError(GONE)
         spec = get_specialization(specialization_id)
         if spec["version"] != version:
             raise RuntimeError(STALE)
@@ -55,6 +59,15 @@ def execute(job_id, specialization_id, version, instruction):
         proposed = _proposed(reply)
         with transaction.atomic():
             execution.check_lock()
+            # The row may have changed or gone while the model worked.
+            row = Specialization.objects.select_for_update().filter(
+                pk=specialization_id
+            )
+            row = row.first()
+            if row is None:
+                raise RuntimeError(GONE)
+            if row.version != version:
+                raise RuntimeError(STALE)
             ai.create_suggestion(
                 spec["department_id"],
                 "specialization",

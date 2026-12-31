@@ -68,6 +68,7 @@ class Migration(migrations.Migration):
                 ("basis", models.JSONField(default=dict)),
                 ("replaced_by", models.JSONField(default=list)),
                 ("version", models.PositiveIntegerField(default=1)),
+                ("edited", models.BooleanField(default=False)),
                 ("created_at", models.DateTimeField(auto_now_add=True)),
                 ("updated_at", models.DateTimeField(auto_now=True)),
                 (

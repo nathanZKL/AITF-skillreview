@@ -5,12 +5,13 @@ from django.db import transaction
 from modules.ai import services as ai
 from modules.history.services import record_change
 from modules.jobs.services import job_context
-from modules.skills.services import latest_basis, skills_for
+from modules.skills.services import latest_basis, lock_skills, skills_for
 
 from .editing import _state, new_specialization, plain_text
 from .models import DEPTHS, LEVELS, TYPES, Specialization
 
 MAX_SKILLS = 25
+BASIS_TRIES = 3
 
 
 def _text(value, limit=None):
@@ -65,11 +66,15 @@ def _group(group, keys):
     }
 
 
-def execute(job_id, department_id):
-    with job_context(job_id) as execution:
-        if execution is None:
-            return
-        execution.check_cancelled()
+NO_VALID = "The model returned no valid specialization; nothing was replaced."
+
+
+def _scored_skills(department_id):
+    """The basis and the top skills with a gap, read from one run.
+
+    A run that finishes between the reads changes the basis; read again.
+    """
+    for _ in range(BASIS_TRIES):
         basis = latest_basis(department_id)
         skills = [
             s
@@ -79,6 +84,17 @@ def execute(job_id, department_id):
             and s["gap"] is not None
             and s["gap"] > 0
         ][:MAX_SKILLS]
+        if latest_basis(department_id) == basis:
+            return basis, skills
+    raise RuntimeError("The scores kept changing while they were read; try again.")
+
+
+def execute(job_id, department_id):
+    with job_context(job_id) as execution:
+        if execution is None:
+            return
+        execution.check_cancelled()
+        basis, skills = _scored_skills(department_id)
         if len(skills) < 2:
             raise RuntimeError(
                 "Fewer than 2 active skills with a gap; score skills first."
@@ -95,26 +111,41 @@ def execute(job_id, department_id):
                 )
             },
         )
+        raw_groups = reply.get("groups") if type(reply) is dict else None
         groups = []
-        for raw in reply.get("groups", []) if type(reply) is dict else []:
+        for raw in raw_groups if type(raw_groups) is list else []:
             try:
                 groups.append(_group(raw, by_key.keys()))
             except ValueError:
                 continue
         if not groups:
-            raise RuntimeError(
-                "The model returned no valid specialization; nothing was replaced."
-            )
+            raise RuntimeError(NO_VALID)
         user = execution.job.created_by
         with transaction.atomic():
             execution.check_lock()
-            # Only rows nobody has touched are replaced.
-            old = Specialization.objects.select_for_update().filter(
-                department_id=department_id,
-                source="ai",
-                status="proposed",
-                version=1,
+            # Only rows nobody has touched are replaced: no edit, no improve asked.
+            old = list(
+                Specialization.objects.select_for_update().filter(
+                    department_id=department_id,
+                    source="ai",
+                    status="proposed",
+                    edited=False,
+                )
             )
+            # Skills after the rows, like every other write; a skill that left
+            # "active" while the model answered makes its group a bad group.
+            status = lock_skills([s["id"] for s in skills])
+            groups = [
+                group
+                for group in groups
+                if all(
+                    status.get(by_key[key]["id"]) == "active"
+                    for module in group["modules"]
+                    for key in module["skills"]
+                )
+            ]
+            if not groups:
+                raise RuntimeError(NO_VALID)
             for spec in old:
                 record_change(
                     user,

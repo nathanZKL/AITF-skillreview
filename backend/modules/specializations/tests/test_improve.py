@@ -381,3 +381,39 @@ def test_accepting_into_a_confirmed_row_keeps_it_confirmed_and_emits(
     assert body["status"] == "confirmed"
     [event] = history.events_after("specialization.changed", 0)
     assert event.payload["action"] == "update"
+
+
+def test_an_edit_while_the_model_works_stores_no_suggestion(
+    api, spec, improve, jobs, monkeypatch
+):
+    def answer(stage, purpose, fields):
+        api.ok(api.patch(spec["id"], {"version": spec["version"], "summary": "Mine"}))
+        return dict(REPLY)
+
+    improve()
+    monkeypatch.setattr(ai, "complete", answer)
+    with pytest.raises(RuntimeError):
+        jobs.run()
+    job = jobs.job()
+    assert job["status"] == "failed"
+    assert job["message"] == "The specialization changed; reload and try again."
+    assert suggestions(api, spec) == []
+
+
+def test_a_delete_while_the_model_works_stores_no_suggestion(
+    api, world, improve, jobs, monkeypatch
+):
+    plain = api.create("Plain")
+    improve(plain)
+
+    def answer(stage, purpose, fields):
+        api.delete(plain["id"], api.one(plain["id"])["version"])
+        return dict(REPLY)
+
+    monkeypatch.setattr(ai, "complete", answer)
+    with pytest.raises(RuntimeError):
+        jobs.run()
+    job = jobs.job()
+    assert job["status"] == "failed"
+    assert job["message"] == "The specialization was deleted; nothing was stored."
+    assert suggestions(api, plain) == []

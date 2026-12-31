@@ -552,3 +552,162 @@ def test_split_needs_a_name(api, name):
     response = api.act(spec, "split", skills=skill_pks(spec, "k01"), **extra)
     assert response.status_code == 400
     assert Specialization.objects.count() == 1
+
+
+# Versions are compared before status
+
+
+def test_a_stale_merge_of_a_row_someone_rejected_is_a_409(api, world):
+    one = api.make("One", ("M1", ["k01"]))
+    two = api.make("Two", ("M2", ["k02"]))
+    api.do(one, "reject")
+    response = api.post("/merge", merge_body(world, one, two))
+    assert response.status_code == 409
+    assert response.json()["current"]["status"] == "rejected"
+
+
+def test_a_stale_merge_of_a_row_someone_merged_is_a_409(api, world):
+    one = api.make("One", ("M1", ["k01"]))
+    two = api.make("Two", ("M2", ["k02"]))
+    three = api.make("Three", ("M3", ["k03"]))
+    api.ok(api.post("/merge", merge_body(world, one, two)), 201)
+    response = api.post("/merge", merge_body(world, one, three))
+    assert response.status_code == 409
+    assert response.json()["current"]["id"] == one["id"]
+
+
+@pytest.mark.parametrize("verb", ["split", "confirm", "reopen"])
+def test_a_stale_action_on_a_rejected_row_is_a_409(api, world, verb):
+    spec = api.make("One", ("M1", ["k01", "k02"]))
+    api.do(spec, "reject")
+    body = {"skills": [world.skills["k01"].pk], "name": "H"} if verb == "split" else {}
+    response = api.act(spec, verb, **body)
+    assert response.status_code == 409
+    assert response.json()["current"]["status"] == "rejected"
+
+
+def test_a_stale_edit_of_a_rejected_row_is_a_409(api, world):
+    spec = api.make("One", ("M1", ["k01"]))
+    api.do(spec, "reject")
+    assert (
+        api.patch(spec["id"], {"version": spec["version"], "name": "X"}).status_code
+        == 409
+    )
+    assert (
+        api.put(spec["id"], {"version": spec["version"], "modules": []}).status_code
+        == 409
+    )
+    assert api.delete(spec["id"], spec["version"]).status_code == 409
+
+
+# A confirmed row with a skill retired since
+
+
+def retired_confirmed(api, world):
+    spec = api.do(api.make("Path", ("A", ["k01", "k02"])), "confirm")
+    apps.get_model("skills", "Skill").objects.filter(pk=world.skills["k02"].pk).update(
+        status="retired"
+    )
+    return spec
+
+
+def test_a_text_edit_of_a_confirmed_row_with_a_retired_skill_is_allowed(api, world):
+    spec = retired_confirmed(api, world)
+    body = api.ok(api.patch(spec["id"], {"version": spec["version"], "summary": "New"}))
+    assert (body["summary"], body["status"]) == ("New", "confirmed")
+
+
+@pytest.mark.parametrize("field", ["level", "depth"])
+def test_emptying_level_or_depth_of_a_confirmed_row_is_refused(api, world, field):
+    spec = retired_confirmed(api, world)
+    response = api.patch(spec["id"], {"version": spec["version"], field: None})
+    assert response.status_code == 400
+    assert field in details(response)
+
+
+def test_reordering_a_confirmed_row_that_holds_a_retired_skill_is_allowed(api, world):
+    spec = retired_confirmed(api, world)
+    body = api.lay_out(spec, ("A", ["k02", "k01"]))
+    assert layout(body) == [("A", ["k02", "k01"])]
+
+
+def test_adding_a_retired_skill_to_a_confirmed_row_is_refused(api, world):
+    spec = api.do(api.make("Path", ("A", ["k01"])), "confirm")
+    module = spec["modules"][0]
+    body = {
+        "version": spec["version"],
+        "modules": [
+            {
+                "id": module["id"],
+                "title": "A",
+                "skills": [
+                    {"skill": world.skills["k01"].pk},
+                    {"skill": world.skills["old"].pk},
+                ],
+            }
+        ],
+    }
+    response = api.put(spec["id"], body)
+    assert response.status_code == 400
+    assert "modules" in details(response)
+
+
+def test_confirm_still_refuses_a_retired_skill(api, world):
+    spec = retired_confirmed(api, world)
+    spec = api.do(spec, "reopen")
+    response = api.act(spec, "confirm")
+    assert response.status_code == 400
+    assert "modules" in details(response)
+
+
+# Basis of merge and split results
+
+
+def second_run(world):
+    return apps.get_model("ingest", "Run").objects.create(
+        department=world.cs, status="succeeded", settings={"version": 7}
+    )
+
+
+def test_split_halves_keep_the_original_basis(api, world):
+    spec = api.make("Path", ("A", ["k01", "k02"]))
+    assert spec["basis"]["run_id"] == world.run.pk
+    second_run(world)
+    result = api.ok(
+        api.act(spec, "split", skills=[world.skills["k01"].pk], name="Half"), 201
+    )
+    assert [r["basis"] for r in result["results"]] == [spec["basis"], spec["basis"]]
+
+
+def test_merge_of_rows_with_one_basis_keeps_it(api, world):
+    one = api.make("One", ("M1", ["k01"]))
+    two = api.make("Two", ("M2", ["k02"]))
+    second_run(world)
+    result = api.ok(api.post("/merge", merge_body(world, one, two)), 201)
+    assert result["basis"] == one["basis"]
+
+
+def test_merge_of_rows_with_two_bases_takes_the_newest_run_and_logs_both(
+    api, world, changes
+):
+    one = api.make("One", ("M1", ["k01"]))
+    later = second_run(world)
+    two = api.make("Two", ("M2", ["k02"]))
+    assert two["basis"]["run_id"] == later.pk
+    result = api.ok(api.post("/merge", merge_body(world, one, two)), 201)
+    assert result["basis"] == two["basis"]
+    [created] = changes("specialization", "create", result["id"])
+    assert created["after"]["merged_bases"] == {
+        str(one["id"]): one["basis"],
+        str(two["id"]): two["basis"],
+    }
+
+
+def test_a_merge_with_more_than_50_modules_is_refused(api, world, add_skill):
+    for n in range(52):
+        world.skills[f"m{n}"] = add_skill(world.cs, world.run, f"m{n}")
+    one = api.make("One", *[(f"A{n}", [f"m{n}"]) for n in range(26)])
+    two = api.make("Two", *[(f"B{n}", [f"m{n}"]) for n in range(26, 52)])
+    response = api.post("/merge", merge_body(world, one, two))
+    assert response.status_code == 400
+    assert api.one(one["id"])["status"] == "proposed"

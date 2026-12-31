@@ -606,3 +606,75 @@ def test_every_write_bumps_the_version_and_logs_one_change(api, world, changes):
         "proposed",
     ]
     assert all(e["actor"] == world.faculty.pk for e in log)
+
+
+def same_modules(spec):
+    return {
+        "version": spec["version"],
+        "modules": [
+            {
+                "id": m["id"],
+                "title": m["title"],
+                "skills": [
+                    {"skill": s["id"], "level": s["level"], "depth": s["depth"]}
+                    for s in m["skills"]
+                ],
+            }
+            for m in spec["modules"]
+        ],
+    }
+
+
+def test_a_put_of_modules_that_changes_nothing_keeps_the_version(api, changes):
+    from modules.history import services as history
+
+    spec = api.do(api.make("Path", ("A", ["k01", "k02"]), ("B", ["k03"])), "confirm")
+    logged = len(changes("specialization"))
+    body = api.ok(api.put(spec["id"], same_modules(spec)))
+    assert body == spec
+    assert len(changes("specialization")) == logged
+    assert list(history.events_after("specialization.changed", 0)) == []
+
+
+def test_a_patch_that_changes_nothing_keeps_the_version(api, changes):
+    spec = api.make("Path", ("A", ["k01"]), summary="Same")
+    logged = len(changes("specialization"))
+    body = api.ok(
+        api.patch(spec["id"], {"version": spec["version"], "summary": "Same"})
+    )
+    assert body == spec
+    assert len(changes("specialization")) == logged
+
+
+def test_deleting_a_row_resolves_its_open_flags(api, world):
+    from django.db import transaction
+
+    from modules.history import services as history
+    from modules.specializations import flags
+
+    spec = api.do(api.make("Path", ("A", ["k01"])), "confirm")
+    with transaction.atomic():
+        history.emit(
+            "skill.status_changed",
+            world.cs.pk,
+            {
+                "skill": world.skills["k01"].pk,
+                "key": "k01",
+                "before": "active",
+                "after": "watch",
+            },
+        )
+    flags.raise_flags()
+    spec = api.do(spec, "reopen")
+
+    def open_flags():
+        body = api.ok(
+            api.client().get(
+                "/api/v2/flags", {"department": world.cs.pk, "open": "true"}
+            )
+        )
+        return [f for f in body["results"] if f["item_id"] == str(spec["id"])]
+
+    assert len(open_flags()) == 1  # reopen leaves it open
+    assert api.delete(spec["id"], spec["version"]).status_code == 204
+    assert open_flags() == []

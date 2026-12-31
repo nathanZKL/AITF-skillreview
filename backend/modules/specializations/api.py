@@ -6,7 +6,6 @@ from rest_framework.viewsets import GenericViewSet
 
 from aitf.api import ApiViewMixin, Pagination, department_param
 from modules.ai.services import get_suggestion, resolve_suggestion
-from modules.history.services import VersionConflict
 from modules.identity.services import scope
 from modules.jobs.services import enqueue
 
@@ -174,18 +173,8 @@ class SpecializationViewSet(ApiViewMixin, GenericViewSet):
                 {"instruction": [f"Give 1 to {INSTRUCTION_LIMIT} characters."]}
             )
         editing.check_text("instruction", instruction)
-        if spec.version != version:
-            raise VersionConflict(get_specialization(spec.pk))
-        editing.check_writable(spec)
-        job = enqueue(
-            "specializations.improve",
-            spec.department_id,
-            {
-                "specialization_id": spec.pk,
-                "version": version,
-                "instruction": instruction.strip(),
-            },
-            request.user,
+        job = editing.request_improve(
+            spec.pk, version, instruction.strip(), request.user
         )
         return Response({"job": job.pk}, status=202)
 

@@ -48,6 +48,8 @@ def raise_flags():
                 skill_id = event.payload.get("skill_id") or event.payload.get("skill")
                 if type(skill_id) is not int:
                     continue
+                # An event from just before a confirm may still flag it: one extra
+                # look is safe, a missed change is not.
                 ids = (
                     ModuleSkill.objects.filter(
                         skill_id=skill_id,

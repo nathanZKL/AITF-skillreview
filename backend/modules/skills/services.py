@@ -476,3 +476,14 @@ def latest_basis(department_id: int) -> dict:
     from . import basis
 
     return basis.latest_basis(department_id)
+
+
+def lock_skills(ids: list[int]) -> dict[int, str]:
+    """Lock the skills in id order inside the caller's transaction; {id: status}.
+
+    Callers that also lock their own rows take those first, then these.
+    """
+    from .models import Skill
+
+    rows = Skill.objects.select_for_update().filter(pk__in=list(ids)).order_by("id")
+    return dict(rows.values_list("id", "status"))

@@ -356,3 +356,117 @@ def test_a_cancelled_job_writes_nothing(api, world, jobs, model):
     jobs.run()
     assert rows(api, world) == []
     assert jobs.job()["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("groups", [None, "groups", {"a": 1}, 3])
+def test_groups_that_are_not_a_list_fail_with_the_clear_message(
+    world, jobs, model, groups
+):
+    model.reply = {"groups": groups}
+    with pytest.raises(RuntimeError, match=NO_VALID):
+        start_and_run(jobs, world)
+    job = jobs.job()
+    assert (job["status"], job["message"]) == ("failed", NO_VALID)
+
+
+def test_a_basis_that_moves_while_the_skills_are_read_is_read_again(
+    api, world, jobs, model, monkeypatch
+):
+    from modules.specializations import recommend
+
+    stable = {"run_id": world.run.pk, "settings_version": 3, "syllabus_state": None}
+    moved = {**stable, "run_id": world.run.pk - 1}
+    answers = iter([moved, stable, stable, stable])
+    monkeypatch.setattr(recommend, "latest_basis", lambda department: next(answers))
+    model.reply = {"groups": [GOOD]}
+    start_and_run(jobs, world)
+    assert jobs.job()["status"] == "succeeded"
+    [row] = rows(api, world)
+    assert row["basis"] == stable
+
+
+def test_a_basis_that_never_settles_fails_the_job_clearly(
+    api, world, jobs, model, monkeypatch
+):
+    from modules.specializations import recommend
+
+    counter = iter(range(1000))
+    monkeypatch.setattr(
+        recommend,
+        "latest_basis",
+        lambda department: {"run_id": next(counter), "settings_version": 1},
+    )
+    model.reply = {"groups": [GOOD]}
+    with pytest.raises(RuntimeError, match="kept changing"):
+        start_and_run(jobs, world)
+    job = jobs.job()
+    assert job["status"] == "failed"
+    assert "kept changing" in job["message"]
+    assert model.calls == [] and rows(api, world) == []
+
+
+def test_a_re_run_keeps_a_row_someone_asked_to_improve(api, world, jobs, model):
+    model.reply = {"groups": [group("k01", "k02", name="Asked")]}
+    start_and_run(jobs, world)
+    [asked] = rows(api, world)
+    jobs.start(
+        f"/{asked['id']}/improve", {"version": asked["version"], "instruction": "Tidy"}
+    )
+    # The improve job is still queued: the row is touched and kept.
+    model.reply = {"groups": [group("k03", "k04", name="Fresh")]}
+    start_and_run(jobs, world)
+    assert {r["name"] for r in rows(api, world)} == {"Asked", "Fresh"}
+
+
+def test_a_re_run_keeps_a_row_with_a_stored_suggestion(api, world, jobs, model):
+    model.reply = {"groups": [group("k01", "k02", name="Asked")]}
+    start_and_run(jobs, world)
+    [asked] = rows(api, world)
+    jobs.start(
+        f"/{asked['id']}/improve", {"version": asked["version"], "instruction": "Tidy"}
+    )
+    model.reply = {"name": "Asked", "summary": "S.", "reason": "R."}
+    jobs.run()
+    assert jobs.job()["status"] == "succeeded"
+    model.reply = {"groups": [group("k03", "k04", name="Fresh")]}
+    start_and_run(jobs, world)
+    assert {r["name"] for r in rows(api, world)} == {"Asked", "Fresh"}
+
+
+def test_a_skill_retired_while_the_model_answers_drops_its_group(
+    api, world, jobs, monkeypatch
+):
+    def answer(stage, purpose, fields):
+        Skill = apps.get_model("skills", "Skill")
+        Skill.objects.filter(pk=world.skills["k02"].pk).update(status="retired")
+        return {
+            "groups": [
+                group("k01", "k02", name="Holds retired"),
+                group("k03", "k04", name="Fine"),
+            ]
+        }
+
+    monkeypatch.setattr(ai, "complete", answer)
+    start_and_run(jobs, world)
+    assert jobs.job()["status"] == "succeeded"
+    assert [r["name"] for r in rows(api, world)] == ["Fine"]
+
+
+def test_when_every_group_holds_a_retired_skill_nothing_is_replaced(
+    api, world, jobs, model, monkeypatch
+):
+    model.reply = {"groups": [group("k05", "k06", name="Old")]}
+    start_and_run(jobs, world)
+    [old] = rows(api, world)
+
+    def answer(stage, purpose, fields):
+        Skill = apps.get_model("skills", "Skill")
+        Skill.objects.filter(pk=world.skills["k01"].pk).update(status="retired")
+        return {"groups": [group("k01", "k02", name="New")]}
+
+    monkeypatch.setattr(ai, "complete", answer)
+    with pytest.raises(RuntimeError, match=NO_VALID):
+        start_and_run(jobs, world)
+    job = jobs.job()
+    assert (job["status"], job["message"]) == ("failed", NO_VALID)
+    assert rows(api, world) == [old]

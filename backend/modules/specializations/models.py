@@ -28,6 +28,8 @@ class Specialization(models.Model):
     # Ids of the specializations a merge or split produced from this one.
     replaced_by = models.JSONField(default=list)
     version = models.PositiveIntegerField(default=1)
+    # True once a person changed it or asked to improve it; a re-run keeps it.
+    edited = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

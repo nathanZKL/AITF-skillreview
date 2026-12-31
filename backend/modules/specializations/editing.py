@@ -10,8 +10,10 @@ from modules.history.services import (
     changed_fields,
     emit,
     record_change,
+    resolve_flags,
 )
-from modules.skills.services import latest_basis, skills_for
+from modules.jobs.services import enqueue
+from modules.skills.services import latest_basis, lock_skills, skills_for
 
 from .models import DEPTHS, LEVELS, TYPES, Module, ModuleSkill, Specialization
 from .queries import get_specialization
@@ -139,7 +141,7 @@ def _place(spec, layout):
     ModuleSkill.objects.bulk_create(rows)
 
 
-def new_specialization(department_id, user, layout, note="", **fields):
+def new_specialization(department_id, user, layout, note="", log=None, **fields):
     """Insert a proposed specialization with its modules, and record it."""
     if "basis" not in fields:
         fields["basis"] = latest_basis(department_id)
@@ -152,7 +154,7 @@ def new_specialization(department_id, user, layout, note="", **fields):
         department_id,
         "create",
         {},
-        {**_state(spec), "version": 1},
+        {**_state(spec), **(log or {}), "version": 1},
         note,
     )
     return spec
@@ -173,7 +175,11 @@ def check_writable(spec):
         _fail("status", REJECTED)
 
 
-def _confirm_errors(spec):
+def _confirm_errors(spec, retired_ok=frozenset()):
+    """What stops `spec` being confirmed; skills in `retired_ok` may be retired.
+
+    Locks the skills after the specialization, so a retirement waits or is seen.
+    """
     errors = {}
     if not spec.name.strip():
         errors["name"] = ["A name is required."]
@@ -183,6 +189,7 @@ def _confirm_errors(spec):
     problems = []
     modules = Module.objects.filter(specialization=spec)
     modules = list(modules.prefetch_related("skills__skill"))
+    status = lock_skills([ms.skill_id for m in modules for ms in m.skills.all()])
     if not modules:
         problems.append("At least one module is required.")
     for module in modules:
@@ -191,24 +198,22 @@ def _confirm_errors(spec):
         problems += [
             f"Skill {ms.skill.name} is retired."
             for ms in module.skills.all()
-            if ms.skill.status == "retired"
+            if status.get(ms.skill_id) == "retired" and ms.skill_id not in retired_ok
         ]
     if problems:
         errors["modules"] = problems
     return errors
 
 
-def _check_confirmable(spec):
-    if spec.status == "confirmed":
-        errors = _confirm_errors(spec)
-        if errors:
-            raise ValidationError(errors)
+def _skill_ids(layout):
+    return {skill["skill"] for module in layout for skill in module["skills"]}
 
 
 def _save(spec, before, action, user, note=""):
     """Bump the version, record the change and tell consumers about a confirmed one."""
     old_version = spec.version
     spec.version = old_version + 1
+    spec.edited = True
     spec.save()
     old, new = changed_fields(before, _state(spec))
     record_change(
@@ -263,9 +268,13 @@ def update(specialization_id, version, changes, user, note=""):
             _fail("type", "A module-type specialization needs exactly one module.")
         if all(getattr(spec, field) == value for field, value in fields.items()):
             return get_specialization(spec.pk)
+        if spec.status == "confirmed":
+            # Only what this edit breaks; a skill retired since is for confirm.
+            for field in CHOICES:
+                if field in fields and not fields[field]:
+                    _fail(field, f"A confirmed specialization needs a {field}.")
         for field, value in fields.items():
             setattr(spec, field, value)
-        _check_confirmable(spec)
         _save(spec, before, "update", user, note)
     return get_specialization(spec.pk)
 
@@ -324,8 +333,15 @@ def set_modules(specialization_id, version, modules, user):
         spec = _locked(specialization_id, version)
         check_writable(spec)
         before = _state(spec)
-        _place(spec, _clean_modules(spec, modules))
-        _check_confirmable(spec)
+        layout = _clean_modules(spec, modules)
+        if layout == before["modules"]:
+            return get_specialization(spec.pk)
+        _place(spec, layout)
+        if spec.status == "confirmed":
+            # Skills already there may have been retired since; new ones may not.
+            errors = _confirm_errors(spec, _skill_ids(before["modules"]))
+            if errors:
+                raise ValidationError(errors)
         _save(spec, before, "modules", user)
     return get_specialization(spec.pk)
 
@@ -348,6 +364,7 @@ def delete(specialization_id, version, user):
             {**_state(spec), "version": version},
             {},
         )
+        resolve_flags("specialization", spec.pk, user)
         spec.delete()
 
 
@@ -409,6 +426,14 @@ def _flat(layout):
     return [skill for module in layout for skill in module["skills"]]
 
 
+def _newest(bases):
+    """The one basis all share, else the one of the newest run."""
+    bases = list(bases)
+    if all(basis == bases[0] for basis in bases):
+        return bases[0]
+    return max(bases, key=lambda basis: basis.get("run_id") or 0)
+
+
 def merge(department_id, items, name, type, user):
     if type not in TYPES:
         _fail("type", f"Must be one of {', '.join(TYPES)}.")
@@ -433,11 +458,11 @@ def merge(department_id, items, name, type, user):
         by_id = {spec.pk: spec for spec in rows}
         if len(by_id) != len(ids):
             raise Http404
-        if any(spec.status == "rejected" for spec in by_id.values()):
-            _fail("items", "A rejected specialization cannot be merged.")
         for item in items:
             if by_id[item["id"]].version != item["version"]:
                 raise VersionConflict(get_specialization(item["id"]))
+        if any(spec.status == "rejected" for spec in by_id.values()):
+            _fail("items", "A rejected specialization cannot be merged.")
         layout, placed = [], set()
         for spec_id in ids:
             for module in _layout(by_id[spec_id]):
@@ -447,14 +472,19 @@ def merge(department_id, items, name, type, user):
                     layout.append({"title": module["title"], "skills": skills})
         if type == "module":
             layout = [{"title": name, "skills": _flat(layout)}]
+        if len(layout) > MAX_MODULES:
+            _fail("items", f"The result would have more than {MAX_MODULES} modules.")
         first = by_id[ids[0]]
+        bases = {str(spec_id): by_id[spec_id].basis for spec_id in ids}
         names = ", ".join(by_id[spec_id].name for spec_id in ids)
         result = new_specialization(
             department_id,
             user,
             layout,
             f"Merged from {', '.join(f'#{spec_id}' for spec_id in ids)}",
+            log={"merged_bases": bases},
             source="merge",
+            basis=_newest(bases.values()),
             type=type,
             name=name,
             summary=first.summary,
@@ -506,6 +536,8 @@ def split(specialization_id, version, skill_ids, name, user):
             "level": spec.level,
             "depth": spec.depth,
             "source": "split",
+            # The halves say what the original was based on, not the latest run.
+            "basis": spec.basis,
         }
         note = f"Split from #{spec.pk}"
         first = new_specialization(
@@ -562,3 +594,23 @@ def accept_suggestion(
         )
         resolve_suggestion(suggestion_id, "accepted", user, suggestion_version)
         return result
+
+
+def request_improve(specialization_id, version, instruction, user):
+    """Queue an improve job; the row then counts as touched and a re-run keeps it."""
+    with transaction.atomic():
+        spec = _locked(specialization_id, version)
+        check_writable(spec)
+        if not spec.edited:
+            spec.edited = True
+            spec.save(update_fields=["edited"])
+        return enqueue(
+            "specializations.improve",
+            spec.department_id,
+            {
+                "specialization_id": spec.pk,
+                "version": version,
+                "instruction": instruction,
+            },
+            user,
+        )
