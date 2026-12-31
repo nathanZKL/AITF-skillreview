@@ -32,6 +32,7 @@ from .models import Coverage, CoverageState, MatchCache, Skill
 logger = logging.getLogger(__name__)
 
 TOP_COURSES = 26
+PURPOSE = "syllabus_skill_match"
 ANSWERS = ("covered", "needs verification", "potential gap")
 COUNTING = ("active", "watch")
 RETRY_AFTER_FAILURE = timedelta(minutes=15)
@@ -52,10 +53,15 @@ def _skills(department_id):
 
 
 def department_state(department_id):
-    """Changes when the syllabi, the model or the skills a refresh depends on do."""
+    """Changes with the syllabi, model, prompt or skills a refresh depends on."""
     skills = sorted(f"{s.id}:{skill_sha(s)}" for s in _skills(department_id))
-    parts = [syllabus_state(department_id), ai.stage_model("skills")["model"], skills]
+    parts = [syllabus_state(department_id), *_matcher(), skills]
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def _matcher():
+    """The model and prompt that answer; a change to either asks again."""
+    return ai.stage_model("skills")["model"], ai.prompt_sha(PURPOSE)
 
 
 def coverage_values(department_id, skill_ids=None):
@@ -285,10 +291,10 @@ def _write(execution, department_id, items):
             )
 
 
-def _ask(execution, skill, skill_hash, model, passage):
+def _ask(execution, skill, skill_hash, matcher, passage):
     reply = ai.complete(
         "skills",
-        "syllabus_skill_match",
+        PURPOSE,
         {
             "skill": skill.name,
             "skill_description": skill.description,
@@ -301,16 +307,20 @@ def _ask(execution, skill, skill_hash, model, passage):
         cached, _ = MatchCache.objects.get_or_create(
             skill_sha=skill_hash,
             passage_sha=passage["sha256"],
-            model=model,
+            model=matcher[0],
+            prompt_sha=matcher[1],
             defaults=answer,
         )
     return {f: getattr(cached, f) for f in answer}
 
 
-def _cached(skill_hash, model, ranked):
+def _cached(skill_hash, matcher, ranked):
     shas = {p["sha256"] for pair in ranked for p in pair["passages"]}
     rows = MatchCache.objects.filter(
-        skill_sha=skill_hash, model=model, passage_sha__in=shas
+        skill_sha=skill_hash,
+        model=matcher[0],
+        prompt_sha=matcher[1],
+        passage_sha__in=shas,
     )
     return {
         r.passage_sha: {
@@ -326,7 +336,7 @@ def _refresh(execution, department_id, start):
     skills = list(_skills(department_id))
     if not skills or not indexed_courses(department_id):
         return
-    model = ai.stage_model("skills")["model"]
+    matcher = _matcher()
     execution.progress(5, "Embedding the skills")
     vectors = ai.embed([f"{QUERY_PREFIX}{s.name}: {s.description}" for s in skills])
     items, waiting, caches = [], [], {}
@@ -334,7 +344,7 @@ def _refresh(execution, department_id, start):
         ranked = rank_courses(department_id, vector)
         top = ranked[:TOP_COURSES]
         skill_hash = skill_sha(skill)
-        caches[skill.id] = cache = _cached(skill_hash, model, top)
+        caches[skill.id] = cache = _cached(skill_hash, matcher, top)
         for pair in top:
             result = _walk(pair["passages"], lambda p: cache.get(p["sha256"]))
             if result is None:
@@ -359,7 +369,7 @@ def _refresh(execution, department_id, start):
         def answer_for(passage, skill=skill, skill_hash=skill_hash, cache=cache):
             if passage["sha256"] not in cache:
                 cache[passage["sha256"]] = _ask(
-                    execution, skill, skill_hash, model, passage
+                    execution, skill, skill_hash, matcher, passage
                 )
             return cache[passage["sha256"]]
 

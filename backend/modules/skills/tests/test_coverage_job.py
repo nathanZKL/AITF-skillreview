@@ -251,3 +251,22 @@ def test_a_failed_model_call_records_the_failure(desk, python_skill, complete, e
 
     state = CoverageState.objects.get(department=desk.cs)
     assert state.failed_state
+
+
+def test_a_changed_prompt_queues_a_refresh_that_asks_the_model_again(
+    desk, python_skill, complete, embed, monkeypatch
+):
+    three_courses(desk.cs)
+    desk.run()
+    sent = len(complete.calls)
+    jobs = job_model().objects.filter(kind="skills.coverage", department=desk.cs)
+    done = jobs.count()
+    monkeypatch.setattr(coverage.ai, "prompt_sha", lambda purpose: "0" * 64)
+
+    coverage.check_departments()
+    assert jobs.count() == done + 1
+
+    desk.run()
+    # Answers stored under the old prompt are never reused.
+    assert len(complete.calls) == 2 * sent
+    assert MatchCache.objects.filter(prompt_sha="0" * 64).count() == sent

@@ -99,11 +99,13 @@ class Score(models.Model):
 
 
 class MatchCache(models.Model):
-    """One model answer per skill text, passage and model, so it is asked once."""
+    """One model answer per skill text, passage, model and prompt: asked once."""
 
     skill_sha = models.CharField(max_length=64)
     passage_sha = models.CharField(max_length=64)
     model = models.CharField(max_length=255)
+    # Answers given under an earlier prompt are never reused.
+    prompt_sha = models.CharField(max_length=64, default="")
     status = models.CharField(max_length=32)
     quote = models.TextField(blank=True)
     assessment_quote = models.TextField(blank=True)
@@ -112,8 +114,8 @@ class MatchCache(models.Model):
     class Meta:
         constraints = [
             models.UniqueConstraint(
-                fields=["skill_sha", "passage_sha", "model"],
-                name="skills_matchcache_skill_passage_model",
+                fields=["skill_sha", "passage_sha", "model", "prompt_sha"],
+                name="skills_matchcache_skill_passage_model_prompt",
             )
         ]
 

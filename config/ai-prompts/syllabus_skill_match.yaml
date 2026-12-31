@@ -9,7 +9,9 @@ instructions: |
      list counts as teaching evidence.
   2. "needs verification": the evidence is indirect, such as only a textbook or
      reading on the skill, or a project the skill may be used in.
-  3. "potential gap": nothing in the passage teaches this skill.
+  3. "potential gap": nothing in the passage teaches this skill. A prerequisite, a
+     required earlier course or knowledge students must already have is taught
+     elsewhere, not in this course: potential gap, unless the passage also teaches it.
   4. The evidence must be about this skill itself, not a neighbouring field. General
      cybersecurity is not AI security. General engineering or research ethics is not
      responsible AI. Rules about how students may use ChatGPT or other AI tools on
@@ -17,14 +19,22 @@ instructions: |
   5. The text may come from a PDF with missing spaces between words; read through it.
   6. The quote must be copied exactly, character for character, from the passage, at
      most 300 characters. Use an empty quote for "potential gap".
-  7. If the passage names an exam, project, lab or graded assignment on this skill,
-     copy that text exactly, character for character, as assessment_quote, at most
-     300 characters. Otherwise use an empty assessment_quote.
+  7. If the passage names an exam, project, lab or graded assignment that clearly
+     concerns this skill, copy that text exactly, character for character, as
+     assessment_quote, at most 300 characters. A grading rule or due date that does
+     not name the skill's work is not assessment evidence. Otherwise use an empty
+     assessment_quote.
 
   Made-up examples:
   - Skill "computer vision"; passage "Week 6: image filtering, edge detection and
     object detection with convolutional networks." -> covered, quote "object
     detection with convolutional networks".
+  - Skill "speech recognition"; passage "Unit 3: acoustic models and decoding.
+    Graded project: build a speech-to-text system for voice commands." -> covered,
+    quote "acoustic models and decoding", assessment_quote "Graded project: build a
+    speech-to-text system for voice commands".
+  - Skill "probability"; passage "Required background: STAT 2000 Probability." ->
+    potential gap.
   - Skill "time series forecasting"; passage "Optional reading: a chapter on ARIMA
     models." -> needs verification.
   - Skill "MLOps"; passage "Module 5: intrusion detection and network hardening." ->
